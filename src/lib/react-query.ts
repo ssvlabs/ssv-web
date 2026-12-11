@@ -21,11 +21,11 @@ const storageKey = "ssv:query-client-offline-cache";
 const versionKey = "ssv:web-app-version";
 
 const prevVersion = window.localStorage.getItem(versionKey);
-if (prevVersion !== "random-version-so-we-can-clear-the-cache") {
+if (prevVersion !== "hoodi-contracts-redeployed-2026-12-10") {
   window.localStorage.removeItem(storageKey);
   window.localStorage.setItem(
     versionKey,
-    "random-version-so-we-can-clear-the-cache",
+    "hoodi-contracts-redeployed-2026-12-10",
   );
   console.log("cleared cache");
 }

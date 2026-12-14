@@ -24,6 +24,7 @@ import {
   pbkdf2Sync,
 } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { beforeEach, describe, expect, it } from "vitest";
 import { fileURLToPath } from "node:url";
 import { KeyShares, KeySharesItem, SSVKeys } from "@ssv-labs/ssv-sdk/keys";
 import { keysharesSchema } from "@/lib/zod/keyshares";
@@ -1333,12 +1334,12 @@ describe("registration session", () => {
         // matrix invariants
         if (c.mode === "pop") {
           expect(
-            c.observation.finalizedTimestamp,
+            c.observation!.finalizedTimestamp,
             where,
           ).toBeGreaterThanOrEqual(ACTIVATION);
         }
         if (c.deployment !== "mainnet" && c.mode === "legacy") {
-          expect(c.observation.headTimestamp, where).toBeLessThan(HOLD_START);
+          expect(c.observation!.headTimestamp, where).toBeLessThan(HOLD_START);
         }
         expect(ctx.canRequestWallet(c), where).toBe(c.mode !== "hold");
       }

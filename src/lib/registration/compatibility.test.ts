@@ -1,0 +1,1570 @@
+/**
+ * Registration context: the SSV deployment, signing mode and owner that a
+ * validator registration is bound to, and the legacy registration path that
+ * must keep working unchanged.
+ *
+ * Expected values come from outside the code under test:
+ * - the reviewed deployment addresses (production Hoodi registry and views,
+ *   stage Hoodi registry and views, and the previous Hoodi contracts that
+ *   must no longer be accepted),
+ * - the build configuration in the deployment workflow, read from the file,
+ * - the node's fork schedule: the share proof of possession activates at the
+ *   start of Hoodi epoch 143616 (genesis 1742213400, 32 slots of 12 seconds),
+ *   placed by the block timestamp of the registration,
+ * - the legacy SDK output and ABI measured on the base revision.
+ *
+ * Tests named "legacy: ..." use only modules that already exist before the
+ * registration context, so the same file also measures the base revision.
+ * The registration modules are imported dynamically for that reason.
+ */
+import {
+  createCipheriv,
+  createHash,
+  generateKeyPairSync,
+  pbkdf2Sync,
+} from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { KeyShares, KeySharesItem, SSVKeys } from "@ssv-labs/ssv-sdk/keys";
+import { keysharesSchema } from "@/lib/zod/keyshares";
+import { SetterABI } from "@/lib/abi/setter";
+import {
+  getAddress,
+  toFunctionSelector,
+  type AbiFunction,
+  type Address,
+} from "viem";
+
+// Type-only: erased at runtime, the modules are loaded in the suites below.
+import type * as ContextExports from "./context";
+import type * as AccountExports from "./context-account";
+import type * as SessionExports from "./context-session";
+import type * as ChainExports from "./context-chain";
+
+type ContextModule = typeof ContextExports;
+type AccountModule = typeof AccountExports;
+type SessionModule = typeof SessionExports;
+type ChainModule = typeof ChainExports;
+
+const repoFile = (relative: string) =>
+  fileURLToPath(new URL(`../../../${relative}`, import.meta.url));
+
+const sha256Hex = (value: string | Uint8Array) =>
+  createHash("sha256").update(value).digest("hex");
+
+// ---------------------------------------------------------------------------
+// Independent expectations
+// ---------------------------------------------------------------------------
+
+const HOODI_CHAIN_ID = 560048;
+const PROD_API = "https://api.ssv.network/api";
+const PROD_REGISTRY = "0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2";
+const PROD_VIEWS = "0x1CF2b0faf2137CeEfC308D79b0f5ed5EF8025D64";
+const STAGE_REGISTRY = "0xA1563c18f5d95E82c5BA0512416722EA8243Ae27";
+const STAGE_VIEWS = "0xC3FB0e84883C0634E5B34186880F697a969DF58D";
+// Previous Hoodi contracts: a build still pointing at them must not resolve.
+const OLD_PROD_REGISTRY = "0x58410Bef803ECd7E63B23664C586A6DB72DAf59c";
+const OLD_PROD_VIEWS = "0x5AdDb3f1529C5ec70D77400499eE4bbF328368fe";
+const OLD_STAGE_REGISTRY = "0xc07B3E9671f884FDa67E1e7D43d952E0e1369fd8";
+const OLD_STAGE_VIEWS = "0x3234e84b7d1eE1AF8b586E26814d4e268336D142";
+
+const HOODI_GENESIS = 1742213400;
+const SECONDS_PER_EPOCH = 32 * 12;
+const FORK_EPOCH = 143616;
+const ACTIVATION = HOODI_GENESIS + FORK_EPOCH * SECONDS_PER_EPOCH;
+const HOLD_START = ACTIVATION - 2 * SECONDS_PER_EPOCH;
+const MAX_HEAD_AGE = 120;
+
+const OWNER_A = getAddress("0x1111111111111111111111111111111111111111");
+const OWNER_B = getAddress("0x2222222222222222222222222222222222222222");
+
+type Entry = {
+  networkId: number;
+  api: string;
+  apiVersion: string;
+  apiNetwork: string;
+  setterContractAddress?: string;
+  getterContractAddress?: string;
+  [key: string]: unknown;
+};
+
+/**
+ * Reads the network arrays the deployment workflow builds for production and
+ * stage. Secrets become a placeholder; the stage addresses come from the
+ * workflow's own variables.
+ */
+const readWorkflowNetworks = () => {
+  const text = readFileSync(repoFile(".github/workflows/build_deploy.yml"), {
+    encoding: "utf8",
+  });
+  const variable = (name: string) => {
+    const match = text.match(new RegExp(`${name}:\\s*"(0x[0-9a-fA-F]{40})"`));
+    if (!match) throw new Error(`workflow variable ${name} not found`);
+    return match[1];
+  };
+  const substitute = (json: string) =>
+    json
+      .replace(/\$\{\{\s*env\.(\w+)\s*\}\}/g, (_, name: string) =>
+        variable(name),
+      )
+      .replace(/\$\{\{[^}]*\}\}/g, "placeholder");
+
+  const prodBlock = text.match(/PROD_SSV_NETWORKS: >\n([\s\S]*?\])\n/);
+  if (!prodBlock) throw new Error("production network array not found");
+  const prod = JSON.parse(
+    substitute(prodBlock[1].replace(/\\"/g, '"').replace(/\s+/g, " ")),
+  ) as Entry[];
+
+  const stageLine = text.match(/STAGE_SSV_NETWORKS=(\[.*\])' >> \$GITHUB_ENV/);
+  if (!stageLine) throw new Error("stage network array not found");
+  const stage = JSON.parse(substitute(stageLine[1])) as Entry[];
+  return { prod, stage };
+};
+
+const workflow = readWorkflowNetworks();
+const PROD_HOODI = workflow.prod.find((n) => n.networkId === HOODI_CHAIN_ID)!;
+const PROD_MAINNET = workflow.prod.find((n) => n.networkId === 1)!;
+const STAGE_HOODI = workflow.stage.find((n) => n.networkId === HOODI_CHAIN_ID)!;
+
+const apiBase = (entry: Entry) =>
+  `${entry.api.replace(/\/+$/, "")}/${entry.apiVersion}/${entry.apiNetwork}`;
+
+const observation = (
+  headTimestamp: number,
+  finalizedTimestamp: number,
+  chainId = HOODI_CHAIN_ID,
+) => ({
+  chainId,
+  headNumber: BigInt(headTimestamp - HOODI_GENESIS) / 12n,
+  headTimestamp,
+  finalizedNumber: BigInt(finalizedTimestamp - HOODI_GENESIS) / 12n,
+  finalizedTimestamp,
+});
+
+const inputsFor = (
+  entry: Entry | undefined,
+  overrides: Record<string, unknown> = {},
+) => ({
+  entry,
+  walletChainId: entry?.networkId,
+  owner: OWNER_A as Address | undefined,
+  isConnected: true,
+  observation: observation(HOLD_START - 1000, HOLD_START - 1100),
+  chainReadFailed: false,
+  hostNow: HOLD_START - 1000 + 5,
+  ...overrides,
+});
+
+// ---------------------------------------------------------------------------
+// Legacy path, measured identically on the base revision
+// ---------------------------------------------------------------------------
+
+const DISPOSABLE_PASSWORD = "disposable-keystore-password";
+
+/** EIP-2335 keystore (pbkdf2, aes-128-ctr) for a disposable secret key. */
+const disposableKeystore = (label: string) => {
+  const secret = createHash("sha256").update(`validator:${label}`).digest();
+  secret[0] &= 0x3f; // below the BLS12-381 group order
+  const salt = createHash("sha256").update(`salt:${label}`).digest();
+  const iv = createHash("sha256")
+    .update(`iv:${label}`)
+    .digest()
+    .subarray(0, 16);
+  const key = pbkdf2Sync(
+    Buffer.from(DISPOSABLE_PASSWORD),
+    salt,
+    1024,
+    32,
+    "sha256",
+  );
+  const cipher = createCipheriv("aes-128-ctr", key.subarray(0, 16), iv);
+  const message = Buffer.concat([cipher.update(secret), cipher.final()]);
+  const checksum = sha256Hex(Buffer.concat([key.subarray(16, 32), message]));
+  return {
+    secretHex: `0x${secret.toString("hex")}`,
+    json: JSON.stringify({
+      crypto: {
+        kdf: {
+          function: "pbkdf2",
+          params: {
+            dklen: 32,
+            c: 1024,
+            prf: "hmac-sha256",
+            salt: salt.toString("hex"),
+          },
+          message: "",
+        },
+        checksum: { function: "sha256", params: {}, message: checksum },
+        cipher: {
+          function: "aes-128-ctr",
+          params: { iv: iv.toString("hex") },
+          message: message.toString("hex"),
+        },
+      },
+      pubkey: "",
+      path: "m/12381/3600/0/0/0",
+      uuid: "00000000-0000-4000-8000-000000000000",
+      version: 4,
+    }),
+  };
+};
+
+const disposableOperators = (count: number, firstId = 1) =>
+  Array.from({ length: count }, (_, i) => {
+    const { publicKey } = generateKeyPairSync("rsa", {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: "pkcs1", format: "pem" },
+      privateKeyEncoding: { type: "pkcs1", format: "pem" },
+    });
+    return {
+      id: firstId + i, // ascending, as the wizard supplies them
+      operatorKey: Buffer.from(publicKey).toString("base64"),
+    };
+  });
+
+const legacySplit = async (label: string, operatorCount: number, nonce = 7) => {
+  const keystore = disposableKeystore(label);
+  const ssvKeys = new SSVKeys();
+  const { privateKey, publicKey } = await ssvKeys.extractKeys(
+    keystore.json,
+    DISPOSABLE_PASSWORD,
+  );
+  const operators = disposableOperators(operatorCount, 100);
+  const threshold = await ssvKeys.createThreshold(privateKey, operators);
+  const encryptedShares = await ssvKeys.encryptShares(
+    operators,
+    threshold.shares,
+  );
+  const item = new KeySharesItem();
+  const payload = (await item.buildPayload(
+    { publicKey: threshold.publicKey, operators, encryptedShares },
+    { ownerAddress: OWNER_A, ownerNonce: nonce, privateKey },
+  )) as { sharesData: string; publicKey: string; operatorIds: number[] };
+  return {
+    keystore,
+    privateKey,
+    publicKey,
+    threshold,
+    operators,
+    item,
+    payload,
+  };
+};
+
+describe("legacy registration path", () => {
+  it("legacy: existing call sites keep the legacy SDK pinned at 0.1.3", () => {
+    const pkg = JSON.parse(readFileSync(repoFile("package.json"), "utf8"));
+    expect(pkg.dependencies["@ssv-labs/ssv-sdk"]).toBe("0.1.3");
+    const installed = JSON.parse(
+      readFileSync(
+        repoFile("node_modules/@ssv-labs/ssv-sdk/package.json"),
+        "utf8",
+      ),
+    );
+    expect(installed.version).toBe("0.1.3");
+  });
+
+  it("legacy: a mainnet keystore splits into the legacy shares layout for 4, 7, 10 and 13 operators", async () => {
+    for (const count of [4, 7, 10, 13]) {
+      const split = await legacySplit(`mainnet-${count}`, count);
+      expect(split.privateKey).toBe(split.keystore.secretHex);
+      expect(split.payload.publicKey).toBe(split.publicKey);
+      expect(split.payload.operatorIds).toEqual(
+        split.operators.map((o) => o.id).sort((a, b) => a - b),
+      );
+      // signature ‖ share public keys ‖ encrypted shares, no proofs
+      expect(split.payload.sharesData).toMatch(/^0x[0-9a-f]+$/);
+      expect((split.payload.sharesData.length - 2) / 2).toBe(
+        96 + (48 + 256) * count,
+      );
+    }
+  }, 120_000);
+
+  it("legacy: the registration signature binds the owner and the full nonce", async () => {
+    for (const nonce of [0, 1, 65535]) {
+      const split = await legacySplit(`nonce-${nonce}`, 4, nonce);
+      const check = (ownerAddress: string, ownerNonce: number) =>
+        split.item.validateSingleShares(split.payload.sharesData, {
+          ownerAddress,
+          ownerNonce,
+          publicKey: split.publicKey,
+        });
+      await expect(check(OWNER_A, nonce)).resolves.toBeUndefined();
+      await expect(
+        check(OWNER_A.toLowerCase(), nonce),
+      ).resolves.toBeUndefined();
+      await expect(check(OWNER_A, nonce + 1)).rejects.toThrow();
+      await expect(check(OWNER_A, nonce + 65536)).rejects.toThrow();
+      await expect(check(OWNER_B, nonce)).rejects.toThrow();
+    }
+  }, 120_000);
+
+  it("legacy: a keyshares file written by the legacy SDK reads back through the file schema", async () => {
+    const split = await legacySplit("file", 4, 3);
+    split.item.update({
+      ownerAddress: OWNER_A,
+      ownerNonce: 3,
+      operators: split.operators,
+      publicKey: split.publicKey,
+    });
+    const share = JSON.parse(split.item.toJson());
+    for (const version of ["v1.1.0", "v1.2.0"]) {
+      const file = {
+        version,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        shares: [share],
+      };
+      expect(keysharesSchema.safeParse(file).success).toBe(true);
+      const items = (await KeyShares.fromJson(file)).list();
+      expect(items).toHaveLength(1);
+      expect(items[0].payload.sharesData).toBe(split.payload.sharesData);
+      expect(items[0].data.ownerNonce).toBe(3);
+      expect(getAddress(items[0].data.ownerAddress!)).toBe(OWNER_A);
+    }
+    expect(
+      keysharesSchema.safeParse({ version: "v1.1.0", shares: [share] }).success,
+    ).toBe(false);
+  }, 120_000);
+
+  it("legacy: registration ABI files and call selectors are unchanged", () => {
+    expect(sha256Hex(readFileSync(repoFile("src/lib/abi/setter.ts")))).toBe(
+      "c26d1e0e874da43eba2ca99991c99c6dccf5e11889d48e36ae69b60ea406c02f",
+    );
+    expect(sha256Hex(readFileSync(repoFile("src/lib/abi/getter.ts")))).toBe(
+      "b96ab99c1cb7dac9de59c847dc4b734258144dc9d772549b96c19c02eda8328b",
+    );
+    expect(sha256Hex(readFileSync(repoFile("src/lib/abi/token.ts")))).toBe(
+      "4672ba873e1a62dc119eaa95fd7e30194228e98cd57fe379217540dcd7454bb2",
+    );
+    const fn = (name: string) =>
+      SetterABI.find(
+        (item) => item.type === "function" && item.name === name,
+      ) as AbiFunction;
+    expect(toFunctionSelector(fn("registerValidator"))).toBe("0xb84319fd");
+    expect(toFunctionSelector(fn("bulkRegisterValidator"))).toBe("0xa1b483ca");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Deployment resolution
+// ---------------------------------------------------------------------------
+
+describe("registration deployment", () => {
+  let ctx: ContextModule;
+  beforeEach(async () => {
+    ctx = await import("./context");
+  });
+
+  it("reads the expected tuples from the deployment workflow", () => {
+    expect(PROD_HOODI).toMatchObject({
+      api: PROD_API,
+      apiNetwork: "hoodi",
+      setterContractAddress: PROD_REGISTRY,
+      getterContractAddress: PROD_VIEWS,
+    });
+    expect(STAGE_HOODI).toMatchObject({
+      apiNetwork: "hoodi",
+      apiVersion: PROD_HOODI.apiVersion,
+      setterContractAddress: STAGE_REGISTRY,
+      getterContractAddress: STAGE_VIEWS,
+    });
+    expect(STAGE_HOODI.api).not.toBe(PROD_API);
+    expect(PROD_MAINNET).toBeDefined();
+  });
+
+  it("resolves the production and stage builds to distinct deployments on the same chain and API label", () => {
+    const prod = ctx.resolveDeployment(PROD_HOODI);
+    const stage = ctx.resolveDeployment(STAGE_HOODI);
+    expect(prod).toMatchObject({
+      ok: true,
+      deployment: {
+        name: "hoodi",
+        chainId: HOODI_CHAIN_ID,
+        registry: PROD_REGISTRY,
+        views: PROD_VIEWS,
+        activationTimestamp: ACTIVATION,
+      },
+    });
+    expect(stage).toMatchObject({
+      ok: true,
+      deployment: {
+        name: "hoodi-stage",
+        chainId: HOODI_CHAIN_ID,
+        registry: STAGE_REGISTRY,
+        views: STAGE_VIEWS,
+        activationTimestamp: ACTIVATION,
+      },
+    });
+  });
+
+  it("rejects a build whose views contract belongs to the other deployment", () => {
+    expect(
+      ctx.resolveDeployment({
+        ...PROD_HOODI,
+        getterContractAddress: STAGE_VIEWS,
+      }),
+    ).toEqual({ ok: false, reason: "views-mismatch" });
+    expect(
+      ctx.resolveDeployment({
+        ...STAGE_HOODI,
+        getterContractAddress: PROD_VIEWS,
+      }),
+    ).toEqual({ ok: false, reason: "views-mismatch" });
+  });
+
+  it("rejects a build whose API belongs to the other deployment", () => {
+    expect(
+      ctx.resolveDeployment({ ...PROD_HOODI, api: STAGE_HOODI.api }),
+    ).toEqual({ ok: false, reason: "api-mismatch" });
+    expect(ctx.resolveDeployment({ ...STAGE_HOODI, api: PROD_API })).toEqual({
+      ok: false,
+      reason: "api-mismatch",
+    });
+    expect(
+      ctx.resolveDeployment({ ...PROD_HOODI, apiNetwork: "mainnet" }),
+    ).toEqual({ ok: false, reason: "api-mismatch" });
+    expect(ctx.resolveDeployment({ ...PROD_HOODI, apiVersion: "v3" })).toEqual({
+      ok: false,
+      reason: "api-mismatch",
+    });
+  });
+
+  it("rejects a build whose registry belongs to the other or a previous deployment", () => {
+    const cases: [Entry, string][] = [
+      [
+        { ...PROD_HOODI, setterContractAddress: STAGE_REGISTRY },
+        "views-mismatch",
+      ],
+      [
+        { ...STAGE_HOODI, setterContractAddress: PROD_REGISTRY },
+        "views-mismatch",
+      ],
+      [
+        {
+          ...PROD_HOODI,
+          setterContractAddress: OLD_PROD_REGISTRY,
+          getterContractAddress: OLD_PROD_VIEWS,
+        },
+        "registry-mismatch",
+      ],
+      [
+        {
+          ...STAGE_HOODI,
+          setterContractAddress: OLD_STAGE_REGISTRY,
+          getterContractAddress: OLD_STAGE_VIEWS,
+        },
+        "registry-mismatch",
+      ],
+    ];
+    for (const [entry, reason] of cases) {
+      expect(ctx.resolveDeployment(entry)).toEqual({ ok: false, reason });
+    }
+  });
+
+  it("rejects missing addresses, unknown chains and an absent build entry", () => {
+    expect(
+      ctx.resolveDeployment({
+        ...PROD_HOODI,
+        setterContractAddress: undefined,
+      }),
+    ).toEqual({ ok: false, reason: "registry-mismatch" });
+    expect(
+      ctx.resolveDeployment({
+        ...PROD_HOODI,
+        getterContractAddress: undefined,
+      }),
+    ).toEqual({ ok: false, reason: "views-mismatch" });
+    expect(ctx.resolveDeployment({ ...PROD_HOODI, networkId: 17000 })).toEqual({
+      ok: false,
+      reason: "unknown-network",
+    });
+    expect(ctx.resolveDeployment(undefined)).toEqual({
+      ok: false,
+      reason: "unknown-network",
+    });
+  });
+
+  it("compares addresses by value, not by letter case", () => {
+    const lower = ctx.resolveDeployment({
+      ...STAGE_HOODI,
+      setterContractAddress: STAGE_REGISTRY.toLowerCase(),
+      getterContractAddress: STAGE_VIEWS.toLowerCase(),
+    });
+    expect(lower).toMatchObject({
+      ok: true,
+      deployment: { name: "hoodi-stage", registry: STAGE_REGISTRY },
+    });
+  });
+
+  it("keeps mainnet on the legacy mode with its existing build entry", () => {
+    const result = ctx.createRegistrationContext(
+      inputsFor(PROD_MAINNET, { observation: undefined }),
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      context: { deployment: "mainnet", chainId: 1, mode: "legacy" },
+    });
+    if (!result.ok) throw new Error("unreachable");
+    expect(ctx.canRequestWallet(result.context)).toBe(true);
+    expect(ctx.popSdkNetwork(result.context)).toBeNull();
+  });
+
+  it("names the proof SDK network only for an active proof deployment", () => {
+    const at = (entry: Entry, head: number, finalized: number) => {
+      const result = ctx.createRegistrationContext(
+        inputsFor(entry, {
+          observation: observation(head, finalized),
+          hostNow: head,
+        }),
+      );
+      if (!result.ok) throw new Error(result.reason);
+      return ctx.popSdkNetwork(result.context);
+    };
+    expect(at(PROD_HOODI, ACTIVATION + 900, ACTIVATION)).toBe("hoodi");
+    expect(at(STAGE_HOODI, ACTIVATION + 900, ACTIVATION)).toBe("hoodi-stage");
+    expect(at(PROD_HOODI, HOLD_START - 1, HOLD_START - 800)).toBeNull();
+    expect(at(STAGE_HOODI, ACTIVATION + 10, ACTIVATION - 1)).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Activation timing
+// ---------------------------------------------------------------------------
+
+describe("activation timing", () => {
+  let ctx: ContextModule;
+  beforeEach(async () => {
+    ctx = await import("./context");
+  });
+
+  const modeAt = (
+    entry: Entry,
+    head: number,
+    finalized: number,
+    hostNow = head,
+  ) => {
+    const result = ctx.createRegistrationContext(
+      inputsFor(entry, { observation: observation(head, finalized), hostNow }),
+    );
+    return result.ok ? result.context.mode : `blocked:${result.reason}`;
+  };
+
+  it("activates at the start of Hoodi epoch 143616", () => {
+    expect(ACTIVATION).toBe(1797361944);
+    expect(new Date(ACTIVATION * 1000).toISOString()).toBe(
+      "2026-12-15T19:12:24.000Z",
+    );
+  });
+
+  it("enters the hold two epochs before activation, by the observed head", () => {
+    for (const entry of [PROD_HOODI, STAGE_HOODI]) {
+      expect(modeAt(entry, HOLD_START - 1, HOLD_START - 400)).toBe("legacy");
+      expect(modeAt(entry, HOLD_START, HOLD_START - 400)).toBe("hold");
+      expect(modeAt(entry, HOLD_START + 1, HOLD_START - 400)).toBe("hold");
+    }
+  });
+
+  it("leaves the hold at the first finalized block at or after activation", () => {
+    for (const entry of [PROD_HOODI, STAGE_HOODI]) {
+      expect(modeAt(entry, ACTIVATION + 800, ACTIVATION - 1)).toBe("hold");
+      expect(modeAt(entry, ACTIVATION + 800, ACTIVATION)).toBe("pop");
+      expect(modeAt(entry, ACTIVATION + 800, ACTIVATION + 1)).toBe("pop");
+      // head one second before, at and after activation, finality behind
+      expect(modeAt(entry, ACTIVATION - 1, ACTIVATION - 800)).toBe("hold");
+      expect(modeAt(entry, ACTIVATION, ACTIVATION - 800)).toBe("hold");
+      expect(modeAt(entry, ACTIVATION + 1, ACTIVATION - 800)).toBe("hold");
+    }
+  });
+
+  it("keeps the hold while finality is delayed after the fork epoch", () => {
+    expect(modeAt(PROD_HOODI, ACTIVATION + 6 * 3600, ACTIVATION - 12)).toBe(
+      "hold",
+    );
+  });
+
+  it("blocks on a stalled head instead of using the host clock", () => {
+    const head = HOLD_START - 600;
+    expect(modeAt(PROD_HOODI, head, head - 800, head + MAX_HEAD_AGE)).toBe(
+      "legacy",
+    );
+    expect(modeAt(PROD_HOODI, head, head - 800, head + MAX_HEAD_AGE + 1)).toBe(
+      "blocked:stalled-head",
+    );
+    // host clock past activation with a legacy head: blocked, never legacy
+    expect(modeAt(PROD_HOODI, head, head - 800, ACTIVATION + 10)).toBe(
+      "blocked:stalled-head",
+    );
+  });
+
+  it("never lets the host clock select the mode", () => {
+    // host clock far behind the chain: the chain still decides
+    expect(
+      modeAt(PROD_HOODI, ACTIVATION + 800, ACTIVATION, HOODI_GENESIS),
+    ).toBe("pop");
+    expect(
+      modeAt(PROD_HOODI, HOLD_START + 5, HOLD_START - 400, HOODI_GENESIS),
+    ).toBe("hold");
+    // host clock past the hold start, chain fresh and still before it
+    expect(
+      modeAt(
+        PROD_HOODI,
+        HOLD_START - 2,
+        HOLD_START - 400,
+        HOLD_START - 2 + MAX_HEAD_AGE,
+      ),
+    ).toBe("legacy");
+  });
+
+  it("blocks on missing, failed, contradictory or foreign chain data", () => {
+    const blocked = (overrides: Record<string, unknown>) => {
+      const result = ctx.createRegistrationContext(
+        inputsFor(PROD_HOODI, overrides),
+      );
+      return result.ok ? "ok" : result.reason;
+    };
+    expect(blocked({ observation: undefined })).toBe("no-chain-data");
+    expect(blocked({ chainReadFailed: true })).toBe("chain-data-invalid");
+    expect(
+      blocked({
+        observation: observation(HOLD_START - 100, HOLD_START - 50),
+        hostNow: HOLD_START - 100,
+      }),
+    ).toBe("chain-data-invalid");
+    expect(
+      blocked({
+        observation: {
+          ...observation(HOLD_START - 100, HOLD_START - 400),
+          headTimestamp: 1.5,
+        },
+      }),
+    ).toBe("chain-data-invalid");
+    expect(
+      blocked({
+        observation: observation(HOLD_START - 100, HOLD_START - 400, 1),
+        hostNow: HOLD_START - 100,
+      }),
+    ).toBe("chain-data-other-chain");
+  });
+
+  it("allows no wallet request during the hold", () => {
+    const hold = ctx.createRegistrationContext(
+      inputsFor(PROD_HOODI, {
+        observation: observation(HOLD_START, HOLD_START - 400),
+        hostNow: HOLD_START,
+      }),
+    );
+    if (!hold.ok) throw new Error(hold.reason);
+    expect(hold.context.mode).toBe("hold");
+    expect(ctx.canRequestWallet(hold.context)).toBe(false);
+  });
+
+  it("keeps the highest observed head and finality so a reorg or a late reply cannot leave the hold", () => {
+    const newer = observation(HOLD_START + 30, HOLD_START - 300);
+    const older = observation(HOLD_START - 30, HOLD_START - 500);
+    const merged = ctx.mergeObservation(newer, older);
+    expect(merged.headTimestamp).toBe(HOLD_START + 30);
+    expect(merged.finalizedTimestamp).toBe(HOLD_START - 300);
+    const reverse = ctx.mergeObservation(older, newer);
+    expect(reverse).toEqual(merged);
+    // another chain replaces the observation instead of mixing
+    const other = observation(HOLD_START - 30, HOLD_START - 500, 1);
+    expect(ctx.mergeObservation(newer, other)).toEqual(other);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Chain observation
+// ---------------------------------------------------------------------------
+
+describe("chain observation", () => {
+  let chain: ChainModule;
+  beforeEach(async () => {
+    chain = await import("./context-chain");
+  });
+
+  const block = (timestamp: number) => ({
+    number: BigInt(timestamp - HOODI_GENESIS) / 12n,
+    timestamp: BigInt(timestamp),
+  });
+
+  const client = (
+    overrides: {
+      chainId?: () => Promise<number>;
+      latest?: () => Promise<unknown>;
+      finalized?: () => Promise<unknown>;
+    } = {},
+  ) => ({
+    getChainId: overrides.chainId ?? (async () => HOODI_CHAIN_ID),
+    getBlock: async ({ blockTag }: { blockTag: "latest" | "finalized" }) =>
+      blockTag === "latest"
+        ? (overrides.latest ?? (async () => block(HOLD_START - 10)))()
+        : (overrides.finalized ?? (async () => block(HOLD_START - 400)))(),
+  });
+
+  it("reads the RPC chain id, head and finalized block into one observation", async () => {
+    const result = await chain.readChainObservation(client() as never);
+    expect(result).toEqual({
+      ok: true,
+      observation: observation(HOLD_START - 10, HOLD_START - 400),
+    });
+  });
+
+  it("reports the RPC chain id rather than the wallet's", async () => {
+    const result = await chain.readChainObservation(
+      client({ chainId: async () => 1 }) as never,
+    );
+    expect(result).toMatchObject({ ok: true, observation: { chainId: 1 } });
+  });
+
+  it("fails closed when the RPC fails, stalls or returns incomplete blocks", async () => {
+    const failing = [
+      client({ latest: () => Promise.reject(new Error("rpc down")) }),
+      client({ chainId: () => Promise.reject(new Error("rpc down")) }),
+      client({ finalized: () => new Promise(() => undefined) }),
+    ];
+    for (const c of failing) {
+      expect(
+        await chain.readChainObservation(c as never, { timeoutMs: 50 }),
+      ).toEqual({ ok: false, reason: "unavailable" });
+    }
+    const malformed = [
+      client({ finalized: async () => null }),
+      client({ latest: async () => ({ number: 5n }) }),
+      client({ latest: async () => ({ number: null, timestamp: 5n }) }),
+      client({ latest: async () => ({ number: 5n, timestamp: 2n ** 60n }) }),
+    ];
+    for (const c of malformed) {
+      expect(await chain.readChainObservation(c as never)).toEqual({
+        ok: false,
+        reason: "malformed",
+      });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Context snapshot
+// ---------------------------------------------------------------------------
+
+describe("registration context snapshot", () => {
+  let ctx: ContextModule;
+  beforeEach(async () => {
+    ctx = await import("./context");
+  });
+
+  it("blocks when disconnected or without an owner even though the chain is known", () => {
+    for (const overrides of [
+      { isConnected: false },
+      { owner: undefined },
+      { owner: "0x1234" },
+    ]) {
+      const result = ctx.createRegistrationContext(
+        inputsFor(PROD_HOODI, overrides),
+      );
+      expect(result).toEqual({ ok: false, reason: "disconnected" });
+    }
+  });
+
+  it("blocks when the wallet chain differs from the build entry", () => {
+    expect(
+      ctx.createRegistrationContext(
+        inputsFor(PROD_HOODI, { walletChainId: 1 }),
+      ),
+    ).toEqual({ ok: false, reason: "wrong-chain" });
+  });
+
+  it("binds deployment, mode, owner and request destination in one frozen snapshot", () => {
+    const result = ctx.createRegistrationContext(inputsFor(STAGE_HOODI));
+    if (!result.ok) throw new Error(result.reason);
+    const context = result.context;
+    expect(context).toMatchObject({
+      deployment: "hoodi-stage",
+      chainId: HOODI_CHAIN_ID,
+      registry: STAGE_REGISTRY,
+      views: STAGE_VIEWS,
+      owner: OWNER_A,
+      mode: "legacy",
+      apiBase: apiBase(STAGE_HOODI),
+      apiNetwork: "hoodi",
+    });
+    expect(Object.isFrozen(context)).toBe(true);
+    expect(Object.isFrozen(context.observation)).toBe(true);
+    expect(() => {
+      (context as { registry: string }).registry = PROD_REGISTRY;
+    }).toThrow();
+  });
+
+  it("gives the production and stage snapshots different identities", () => {
+    const prod = ctx.createRegistrationContext(inputsFor(PROD_HOODI));
+    const stage = ctx.createRegistrationContext(inputsFor(STAGE_HOODI));
+    if (!prod.ok || !stage.ok) throw new Error("expected both to resolve");
+    expect(prod.context.key).not.toBe(stage.context.key);
+  });
+
+  it("rechecks a snapshot against the current selection", () => {
+    const first = ctx.createRegistrationContext(inputsFor(PROD_HOODI));
+    if (!first.ok) throw new Error(first.reason);
+    const snapshot = first.context;
+    expect(ctx.recheckContext(snapshot, inputsFor(PROD_HOODI))).toMatchObject({
+      ok: true,
+    });
+    const changes: Record<string, unknown>[] = [
+      { owner: OWNER_B },
+      { entry: STAGE_HOODI },
+      {
+        observation: observation(HOLD_START, HOLD_START - 400),
+        hostNow: HOLD_START,
+      },
+    ];
+    for (const change of changes) {
+      expect(
+        ctx.recheckContext(snapshot, inputsFor(PROD_HOODI, change)),
+      ).toEqual({ ok: false, reason: "context-changed" });
+    }
+    expect(
+      ctx.recheckContext(
+        snapshot,
+        inputsFor(PROD_HOODI, { isConnected: false }),
+      ),
+    ).toEqual({ ok: false, reason: "disconnected" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Account request
+// ---------------------------------------------------------------------------
+
+type FetchCall = { url: string; init: RequestInit | undefined };
+
+const fakeFetch = (
+  respond: (url: string) => Promise<Response> | Response,
+  calls: FetchCall[] = [],
+) => {
+  const fn = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    calls.push({ url, init });
+    return respond(url);
+  }) as typeof fetch;
+  return { fn, calls };
+};
+
+const accountBody = (overrides: Record<string, unknown> = {}) => ({
+  type: "account",
+  data: {
+    id: 1,
+    ownerAddress: OWNER_A,
+    recipientAddress: OWNER_A,
+    network: "hoodi",
+    version: "v4",
+    nonce: 0,
+    ...overrides,
+  },
+});
+
+const jsonResponse = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+describe("account request", () => {
+  let ctx: ContextModule;
+  let account: AccountModule;
+  beforeEach(async () => {
+    ctx = await import("./context");
+    account = await import("./context-account");
+  });
+
+  const contextFor = (entry: Entry, owner: Address = OWNER_A) => {
+    const result = ctx.createRegistrationContext(inputsFor(entry, { owner }));
+    if (!result.ok) throw new Error(result.reason);
+    return result.context;
+  };
+
+  it("requests the snapshot's account directly from the deployment API, bypassing the HTTP cache", async () => {
+    for (const entry of [PROD_HOODI, STAGE_HOODI]) {
+      const context = contextFor(entry);
+      const { fn, calls } = fakeFetch(() => jsonResponse(accountBody()));
+      const result = await account.readRegistrationAccount(context, {
+        fetch: fn,
+        isCurrent: () => true,
+      });
+      expect(result).toEqual({
+        ok: true,
+        contextKey: context.key,
+        owner: OWNER_A,
+        nonce: 0,
+        exists: true,
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toBe(`${apiBase(entry)}/accounts/${OWNER_A}`);
+      expect(calls[0].init?.cache).toBe("no-store");
+      expect(calls[0].init?.credentials).toBe("omit");
+    }
+    expect(account.registrationAccountUrl(contextFor(PROD_HOODI))).toBe(
+      `${PROD_API}/v4/hoodi/accounts/${OWNER_A}`,
+    );
+  });
+
+  it("returns the full nonce without wrapping", async () => {
+    for (const nonce of [0, 1, 65535, 65536, 65537]) {
+      const { fn } = fakeFetch(() => jsonResponse(accountBody({ nonce })));
+      const result = await account.readRegistrationAccount(
+        contextFor(PROD_HOODI),
+        { fetch: fn, isCurrent: () => true },
+      );
+      expect(result).toMatchObject({ ok: true, nonce });
+    }
+  });
+
+  it("rejects unsafe or malformed nonces", async () => {
+    for (const nonce of [-1, 1.5, "5", 2 ** 53, null, undefined]) {
+      const { fn } = fakeFetch(() => jsonResponse(accountBody({ nonce })));
+      const result = await account.readRegistrationAccount(
+        contextFor(PROD_HOODI),
+        { fetch: fn, isCurrent: () => true },
+      );
+      expect(result).toEqual({ ok: false, reason: "invalid-nonce" });
+    }
+    const { fn } = fakeFetch(
+      () =>
+        new Response(
+          `{"type":"account","data":{"id":1,"ownerAddress":"${OWNER_A}","recipientAddress":"${OWNER_A}","network":"hoodi","version":"x","nonce":9007199254740993}}`,
+          { status: 200 },
+        ),
+    );
+    expect(
+      await account.readRegistrationAccount(contextFor(PROD_HOODI), {
+        fetch: fn,
+        isCurrent: () => true,
+      }),
+    ).toEqual({ ok: false, reason: "invalid-nonce" });
+  });
+
+  it("rejects a reply for another owner or network", async () => {
+    const owner = await account.readRegistrationAccount(
+      contextFor(PROD_HOODI),
+      {
+        fetch: fakeFetch(() =>
+          jsonResponse(accountBody({ ownerAddress: OWNER_B })),
+        ).fn,
+        isCurrent: () => true,
+      },
+    );
+    expect(owner).toEqual({ ok: false, reason: "owner-mismatch" });
+    const network = await account.readRegistrationAccount(
+      contextFor(PROD_HOODI),
+      {
+        fetch: fakeFetch(() =>
+          jsonResponse(accountBody({ network: "mainnet" })),
+        ).fn,
+        isCurrent: () => true,
+      },
+    );
+    expect(network).toEqual({ ok: false, reason: "network-mismatch" });
+  });
+
+  it("accepts the owner address in any letter case", async () => {
+    const result = await account.readRegistrationAccount(
+      contextFor(PROD_HOODI),
+      {
+        fetch: fakeFetch(() =>
+          jsonResponse(
+            accountBody({ ownerAddress: OWNER_A.toLowerCase(), nonce: 4 }),
+          ),
+        ).fn,
+        isCurrent: () => true,
+      },
+    );
+    expect(result).toMatchObject({ ok: true, nonce: 4 });
+  });
+
+  it("reports an owner without an account as nonce zero and no account", async () => {
+    const result = await account.readRegistrationAccount(
+      contextFor(PROD_HOODI),
+      {
+        fetch: fakeFetch(() => jsonResponse({ error: "not found" }, 404)).fn,
+        isCurrent: () => true,
+      },
+    );
+    expect(result).toMatchObject({ ok: true, nonce: 0, exists: false });
+  });
+
+  it("fails closed on server errors, timeouts, network errors and malformed bodies", async () => {
+    const run = (respond: (url: string) => Promise<Response> | Response) =>
+      account.readRegistrationAccount(contextFor(PROD_HOODI), {
+        fetch: fakeFetch(respond).fn,
+        isCurrent: () => true,
+        timeoutMs: 50,
+      });
+    expect(await run(() => jsonResponse({}, 500))).toEqual({
+      ok: false,
+      reason: "unavailable",
+    });
+    expect(await run(() => new Response("not json", { status: 200 }))).toEqual({
+      ok: false,
+      reason: "malformed",
+    });
+    expect(await run(() => jsonResponse({ type: "account" }))).toEqual({
+      ok: false,
+      reason: "malformed",
+    });
+    expect(await run(() => jsonResponse([]))).toEqual({
+      ok: false,
+      reason: "malformed",
+    });
+    expect(
+      await run(() => Promise.reject(new TypeError("Failed to fetch"))),
+    ).toEqual({ ok: false, reason: "unavailable" });
+    const hanging = await account.readRegistrationAccount(
+      contextFor(PROD_HOODI),
+      {
+        fetch: ((_: RequestInfo | URL, init?: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () =>
+              reject(new DOMException("aborted", "AbortError")),
+            );
+          })) as typeof fetch,
+        isCurrent: () => true,
+        timeoutMs: 50,
+      },
+    );
+    expect(hanging).toEqual({ ok: false, reason: "unavailable" });
+  });
+
+  it("rejects the reply when the selection changed before or during the request", async () => {
+    const context = contextFor(PROD_HOODI);
+    const before = fakeFetch(() => jsonResponse(accountBody()));
+    expect(
+      await account.readRegistrationAccount(context, {
+        fetch: before.fn,
+        isCurrent: () => false,
+      }),
+    ).toEqual({ ok: false, reason: "context-changed" });
+    expect(before.calls).toHaveLength(0);
+
+    let current = true;
+    const during = fakeFetch(() => {
+      current = false; // the user switches account while the reply travels
+      return jsonResponse(accountBody({ nonce: 9 }));
+    });
+    expect(
+      await account.readRegistrationAccount(context, {
+        fetch: during.fn,
+        isCurrent: () => current,
+      }),
+    ).toEqual({ ok: false, reason: "context-changed" });
+  });
+
+  it("never requests an account for a build with a swapped API or views contract", () => {
+    for (const entry of [
+      { ...PROD_HOODI, api: STAGE_HOODI.api },
+      { ...STAGE_HOODI, api: PROD_API },
+      { ...PROD_HOODI, getterContractAddress: STAGE_VIEWS },
+      { ...STAGE_HOODI, getterContractAddress: PROD_VIEWS },
+    ]) {
+      expect(ctx.createRegistrationContext(inputsFor(entry)).ok).toBe(false);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Session transitions: exhaustive pairs and seeded traces
+// ---------------------------------------------------------------------------
+
+type Target = "hoodi" | "hoodi-stage" | "mainnet";
+type BuildVariant =
+  | "reviewed"
+  | "swapped-api"
+  | "swapped-views"
+  | "previous-registry";
+
+type Action =
+  | { kind: "owner"; owner: Address | undefined }
+  | { kind: "connect"; connected: boolean }
+  | { kind: "wallet-chain"; chainId: number }
+  | { kind: "build"; variant: BuildVariant }
+  | { kind: "observe"; head: number; finalized: number; chainId: number }
+  | { kind: "chain-failed" }
+  | { kind: "clock"; hostNow: number }
+  | { kind: "request" }
+  | { kind: "reply"; which: "latest" | "oldest"; nonce: number; ok: boolean };
+
+const TARGET_ENTRY: Record<Target, Entry> = {
+  hoodi: PROD_HOODI,
+  "hoodi-stage": STAGE_HOODI,
+  mainnet: PROD_MAINNET,
+};
+
+const variantEntry = (target: Target, variant: BuildVariant): Entry => {
+  const base = TARGET_ENTRY[target];
+  if (target === "mainnet" || variant === "reviewed") return base;
+  const other = target === "hoodi" ? STAGE_HOODI : PROD_HOODI;
+  if (variant === "swapped-api") return { ...base, api: other.api };
+  if (variant === "swapped-views")
+    return { ...base, getterContractAddress: other.getterContractAddress };
+  return target === "hoodi"
+    ? {
+        ...base,
+        setterContractAddress: OLD_PROD_REGISTRY,
+        getterContractAddress: OLD_PROD_VIEWS,
+      }
+    : {
+        ...base,
+        setterContractAddress: OLD_STAGE_REGISTRY,
+        getterContractAddress: OLD_STAGE_VIEWS,
+      };
+};
+
+/**
+ * Reference model, written from the rules rather than from the
+ * implementation: which deployment and mode a registration may use, and
+ * whether an account reply may be shown, after any sequence of actions.
+ */
+class ReferenceModel {
+  owner: Address | undefined = OWNER_A;
+  connected = true;
+  walletChain: number;
+  variant: BuildVariant = "reviewed";
+  maxHead: number | undefined;
+  maxFinal: number | undefined;
+  clockChain: number | undefined;
+  failed = false;
+  hostNow: number;
+  pending: { id: number; identity: string } | undefined;
+  ready: { identity: string; nonce: number } | undefined;
+  identityAtLastChange: string;
+
+  constructor(
+    readonly target: Target,
+    start: { head: number; finalized: number },
+  ) {
+    this.walletChain = TARGET_ENTRY[target].networkId;
+    this.observe(start.head, start.finalized, HOODI_CHAIN_ID);
+    this.hostNow = start.head;
+    this.identityAtLastChange = this.identity();
+  }
+
+  observe(head: number, finalized: number, chainId: number) {
+    if (finalized > head) {
+      this.failed = true;
+      return;
+    }
+    if (this.clockChain !== chainId) {
+      this.clockChain = chainId;
+      this.maxHead = head;
+      this.maxFinal = finalized;
+    } else {
+      this.maxHead = Math.max(this.maxHead!, head);
+      this.maxFinal = Math.max(this.maxFinal!, finalized);
+    }
+    this.failed = false;
+  }
+
+  /** "blocked" or "<deployment>|<owner>|<mode>" */
+  identity(): string {
+    const entry = variantEntry(this.target, this.variant);
+    if (!this.connected || !this.owner) return "blocked";
+    if (this.walletChain !== entry.networkId) return "blocked";
+    if (this.target === "mainnet") return `mainnet|${this.owner}|legacy`;
+    if (this.variant !== "reviewed") return "blocked";
+    if (this.failed || this.maxHead === undefined) return "blocked";
+    if (this.clockChain !== HOODI_CHAIN_ID) return "blocked";
+    if (this.hostNow - this.maxHead > MAX_HEAD_AGE) return "blocked";
+    const mode =
+      this.maxFinal! >= ACTIVATION
+        ? "pop"
+        : this.maxHead >= HOLD_START
+          ? "hold"
+          : "legacy";
+    return `${this.target}|${this.owner}|${mode}`;
+  }
+
+  settle() {
+    const now = this.identity();
+    if (now !== this.identityAtLastChange) {
+      this.pending = undefined;
+      this.ready = undefined;
+      this.identityAtLastChange = now;
+    }
+  }
+
+  request(id: number) {
+    const now = this.identity();
+    if (now === "blocked") return false;
+    this.pending = { id, identity: now };
+    this.ready = undefined;
+    return true;
+  }
+
+  reply(id: number, nonce: number, ok: boolean) {
+    if (!this.pending || this.pending.id !== id) return;
+    if (this.pending.identity !== this.identity()) return;
+    this.pending = undefined;
+    this.ready = ok ? { identity: this.identity(), nonce } : undefined;
+  }
+
+  expectedReady() {
+    const now = this.identity();
+    if (!this.ready || now.endsWith("|hold") || now === "blocked") return null;
+    return { identity: now, nonce: this.ready.nonce };
+  }
+}
+
+const mulberry32 = (seed: number) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = seed;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+
+const SWEEP_SEED = 560048;
+const TIMES = [
+  HOLD_START - 1000,
+  HOLD_START - 1,
+  HOLD_START,
+  HOLD_START + 1,
+  ACTIVATION - 1,
+  ACTIVATION,
+  ACTIVATION + 1,
+  ACTIVATION + 700,
+];
+const NONCES = [0, 1, 65535, 65536, 65537];
+
+const randomAction = (rand: () => number, target: Target): Action => {
+  const pick = <T>(values: readonly T[]) =>
+    values[Math.floor(rand() * values.length)];
+  switch (Math.floor(rand() * 9)) {
+    case 0:
+      return { kind: "owner", owner: pick([OWNER_A, OWNER_B, undefined]) };
+    case 1:
+      return { kind: "connect", connected: rand() < 0.7 };
+    case 2:
+      return {
+        kind: "wallet-chain",
+        chainId: pick([TARGET_ENTRY[target].networkId, 1, HOODI_CHAIN_ID]),
+      };
+    case 3:
+      return {
+        kind: "build",
+        variant: pick([
+          "reviewed",
+          "reviewed",
+          "swapped-api",
+          "swapped-views",
+          "previous-registry",
+        ] as const),
+      };
+    case 4: {
+      const head = pick(TIMES);
+      const finalized =
+        rand() < 0.15 ? head + 12 : head - pick([0, 1, 384, 768, 900]);
+      return {
+        kind: "observe",
+        head,
+        finalized,
+        chainId: rand() < 0.1 ? 1 : HOODI_CHAIN_ID,
+      };
+    }
+    case 5:
+      return { kind: "chain-failed" };
+    case 6:
+      return {
+        kind: "clock",
+        hostNow: pick(TIMES) + pick([0, 60, 120, 121, 600]),
+      };
+    case 7:
+      return { kind: "request" };
+    default:
+      return {
+        kind: "reply",
+        which: rand() < 0.7 ? "latest" : "oldest",
+        nonce: pick(NONCES),
+        ok: rand() < 0.85,
+      };
+  }
+};
+
+describe("registration session", () => {
+  let ctx: ContextModule;
+  let session: SessionModule;
+  beforeEach(async () => {
+    ctx = await import("./context");
+    session = await import("./context-session");
+  });
+
+  const runTrace = (
+    target: Target,
+    start: { head: number; finalized: number },
+    actions: Action[],
+    label: string,
+  ) => {
+    const ref = new ReferenceModel(target, start);
+    const entry0 = TARGET_ENTRY[target];
+    let state = session.initialSession({
+      entry: entry0,
+      walletChainId: entry0.networkId,
+      owner: OWNER_A,
+      isConnected: true,
+      observation: observation(start.head, start.finalized),
+      chainReadFailed: false,
+      hostNow: start.head,
+    });
+    let requestId = 0;
+    const issued: { id: number; contextKey: string }[] = [];
+
+    const check = (step: number, action: Action | undefined) => {
+      const where = `${label} step ${step} ${JSON.stringify(action ?? "start")}`;
+      const expectedIdentity = ref.identity();
+      const result = state.result;
+      if (expectedIdentity === "blocked") {
+        expect(result.ok, where).toBe(false);
+      } else {
+        expect(result.ok, where).toBe(true);
+        if (!result.ok) return;
+        const c = result.context;
+        expect(`${c.deployment}|${c.owner}|${c.mode}`, where).toBe(
+          expectedIdentity,
+        );
+        // the snapshot always equals a fresh derivation from current inputs
+        const fresh = ctx.createRegistrationContext(state.inputs);
+        expect(fresh.ok && fresh.context.key === c.key, where).toBe(true);
+        // matrix invariants
+        if (c.mode === "pop") {
+          expect(
+            c.observation.finalizedTimestamp,
+            where,
+          ).toBeGreaterThanOrEqual(ACTIVATION);
+        }
+        if (c.deployment !== "mainnet" && c.mode === "legacy") {
+          expect(c.observation.headTimestamp, where).toBeLessThan(HOLD_START);
+        }
+        expect(ctx.canRequestWallet(c), where).toBe(c.mode !== "hold");
+      }
+      const ready = session.sessionReady(state);
+      const expected = ref.expectedReady();
+      if (expected === null) {
+        expect(ready, where).toBeNull();
+      } else {
+        expect(ready, where).not.toBeNull();
+        expect(ready!.nonce, where).toBe(expected.nonce);
+        expect(
+          result.ok && ready!.context.key === result.context.key,
+          where,
+        ).toBe(true);
+      }
+    };
+
+    check(0, undefined);
+    actions.forEach((action, index) => {
+      switch (action.kind) {
+        case "owner":
+          ref.owner = action.owner;
+          state = session.sessionReducer(state, {
+            type: "inputs",
+            inputs: { owner: action.owner },
+          });
+          break;
+        case "connect":
+          ref.connected = action.connected;
+          state = session.sessionReducer(state, {
+            type: "inputs",
+            inputs: { isConnected: action.connected },
+          });
+          break;
+        case "wallet-chain":
+          ref.walletChain = action.chainId;
+          state = session.sessionReducer(state, {
+            type: "inputs",
+            inputs: { walletChainId: action.chainId },
+          });
+          break;
+        case "build":
+          ref.variant = action.variant;
+          state = session.sessionReducer(state, {
+            type: "inputs",
+            inputs: { entry: variantEntry(target, action.variant) },
+          });
+          break;
+        case "observe":
+          ref.observe(action.head, action.finalized, action.chainId);
+          state = session.sessionReducer(state, {
+            type: "observe",
+            observation: observation(
+              action.head,
+              action.finalized,
+              action.chainId,
+            ),
+          });
+          break;
+        case "chain-failed":
+          ref.failed = true;
+          state = session.sessionReducer(state, { type: "chain-failed" });
+          break;
+        case "clock":
+          ref.hostNow = action.hostNow;
+          state = session.sessionReducer(state, {
+            type: "inputs",
+            inputs: { hostNow: action.hostNow },
+          });
+          break;
+        case "request": {
+          ref.settle();
+          requestId += 1;
+          const accepted = ref.request(requestId);
+          const contextKey = state.result.ok
+            ? state.result.context.key
+            : "none";
+          issued.push({ id: requestId, contextKey });
+          state = session.sessionReducer(state, {
+            type: "account-requested",
+            requestId,
+            contextKey,
+          });
+          if (!accepted) expect(state.account.status).not.toBe("loading");
+          break;
+        }
+        case "reply": {
+          const target =
+            action.which === "latest" ? issued.at(-1) : issued.at(0);
+          if (!target) break;
+          ref.settle();
+          ref.reply(target.id, action.nonce, action.ok);
+          state = session.sessionReducer(state, {
+            type: "account-result",
+            requestId: target.id,
+            result: action.ok
+              ? {
+                  ok: true,
+                  contextKey: target.contextKey,
+                  owner: OWNER_A,
+                  nonce: action.nonce,
+                  exists: true,
+                }
+              : { ok: false, reason: "unavailable" },
+          });
+          break;
+        }
+      }
+      ref.settle();
+      check(index + 1, action);
+    });
+  };
+
+  it("keeps the context invariants for every applicable state and event pair", () => {
+    // states: blocked, legacy, hold and active proof context, each with no
+    // account, an outstanding request and a received account
+    const starts = [
+      { head: HOLD_START - 1000, finalized: HOLD_START - 1800 },
+      { head: HOLD_START + 10, finalized: HOLD_START - 700 },
+      { head: ACTIVATION + 800, finalized: ACTIVATION },
+    ];
+    const prefixes: Action[][] = [
+      [],
+      [{ kind: "request" }],
+      [
+        { kind: "request" },
+        { kind: "reply", which: "latest", nonce: 65536, ok: true },
+      ],
+      [{ kind: "connect", connected: false }],
+    ];
+    const events: Action[] = [
+      { kind: "owner", owner: OWNER_B },
+      { kind: "owner", owner: undefined },
+      { kind: "connect", connected: false },
+      { kind: "wallet-chain", chainId: 1 },
+      { kind: "build", variant: "swapped-api" },
+      { kind: "build", variant: "swapped-views" },
+      { kind: "build", variant: "previous-registry" },
+      {
+        kind: "observe",
+        head: HOLD_START,
+        finalized: HOLD_START - 800,
+        chainId: HOODI_CHAIN_ID,
+      },
+      {
+        kind: "observe",
+        head: ACTIVATION + 1,
+        finalized: ACTIVATION,
+        chainId: HOODI_CHAIN_ID,
+      },
+      {
+        kind: "observe",
+        head: HOLD_START - 1000,
+        finalized: HOLD_START - 1800,
+        chainId: HOODI_CHAIN_ID,
+      },
+      {
+        kind: "observe",
+        head: HOLD_START - 10,
+        finalized: HOLD_START + 2,
+        chainId: HOODI_CHAIN_ID,
+      },
+      {
+        kind: "observe",
+        head: HOLD_START - 1000,
+        finalized: HOLD_START - 1800,
+        chainId: 1,
+      },
+      { kind: "chain-failed" },
+      { kind: "clock", hostNow: ACTIVATION + 3600 },
+      { kind: "request" },
+      { kind: "reply", which: "latest", nonce: 1, ok: true },
+      { kind: "reply", which: "oldest", nonce: 65537, ok: true },
+      { kind: "reply", which: "latest", nonce: 0, ok: false },
+    ];
+    let pairs = 0;
+    for (const target of ["hoodi", "hoodi-stage", "mainnet"] as const) {
+      starts.forEach((start, s) =>
+        prefixes.forEach((prefix, p) =>
+          events.forEach((event, e) => {
+            runTrace(
+              target,
+              start,
+              [...prefix, event],
+              `${target} s${s} p${p} e${e}`,
+            );
+            // the event followed by a fresh request and reply
+            runTrace(
+              target,
+              start,
+              [
+                ...prefix,
+                event,
+                { kind: "request" },
+                { kind: "reply", which: "latest", nonce: 65535, ok: true },
+              ],
+              `${target} s${s} p${p} e${e} then request`,
+            );
+            pairs += 1;
+          }),
+        ),
+      );
+    }
+    expect(pairs).toBe(3 * starts.length * prefixes.length * events.length);
+  });
+
+  it("keeps the context invariants over 32 seeded traces per deployment (seed 560048)", () => {
+    let traces = 0;
+    (["hoodi", "hoodi-stage", "mainnet"] as const).forEach((target, t) => {
+      const rand = mulberry32(SWEEP_SEED + t);
+      for (let trace = 0; trace < 32; trace += 1) {
+        const length = 1 + Math.floor(rand() * 12);
+        const head = TIMES[Math.floor(rand() * TIMES.length)];
+        const start = { head, finalized: head - 800 };
+        const actions = Array.from({ length }, () =>
+          randomAction(rand, target),
+        );
+        runTrace(
+          target,
+          start,
+          actions,
+          `seed ${SWEEP_SEED + t} ${target} trace ${trace}`,
+        );
+        traces += 1;
+      }
+    });
+    expect(traces).toBe(96);
+  });
+});

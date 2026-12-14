@@ -25,6 +25,7 @@ import {
 } from "node:crypto";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, vi } from "vitest";
 import { fileURLToPath } from "node:url";
 import { KeyShares, KeySharesItem, SSVKeys } from "@ssv-labs/ssv-sdk/keys";
 import { keysharesSchema } from "@/lib/zod/keyshares";
@@ -42,12 +43,18 @@ import type * as AccountExports from "./context-account";
 import type * as SessionExports from "./context-session";
 import type * as ChainExports from "./context-chain";
 import type * as SdkExports from "./sdk";
+import type * as ReactExports from "react";
+import type * as ReactDomClientExports from "react-dom/client";
+import type * as HookExports from "@/hooks/use-registration-context";
 
 type ContextModule = typeof ContextExports;
 type AccountModule = typeof AccountExports;
 type SessionModule = typeof SessionExports;
 type ChainModule = typeof ChainExports;
 type SdkModule = typeof SdkExports;
+type ReactModule = typeof ReactExports;
+type ReactDomClientModule = typeof ReactDomClientExports;
+type HookModule = typeof HookExports;
 
 const repoFile = (relative: string) =>
   fileURLToPath(new URL(`../../../${relative}`, import.meta.url));
@@ -2175,4 +2182,415 @@ describe("proof shares SDK", () => {
       }),
     ).resolves.toBeUndefined();
   }, 120_000);
+});
+
+// ---------------------------------------------------------------------------
+// Mounted hook
+// ---------------------------------------------------------------------------
+
+/**
+ * The registration hook mounted in React, with the wallet, the build's
+ * network entry and the chain client replaced by plain values. Every commit
+ * is recorded together with the inputs of the render that produced it, so a
+ * value built from earlier inputs is visible even when the next commit
+ * corrects it. React needs no document for a component that renders nothing;
+ * the window stub only answers React's own focus bookkeeping.
+ */
+describe("registration hook", () => {
+  type Wallet = {
+    address: Address | undefined;
+    chainId: number | undefined;
+    isConnected: boolean;
+  };
+  type Seen = { wallet: Wallet; entry: Entry | undefined };
+  type HookValue = ReturnType<HookModule["useRegistrationContext"]>;
+  type Commit = { seen: Seen; value: HookValue };
+  type PendingFetch = {
+    url: string;
+    reply: (body: unknown, status?: number) => void;
+  };
+  type Read = {
+    owner: string;
+    key: string;
+    result: Awaited<ReturnType<AccountModule["readRegistrationAccount"]>>;
+  };
+
+  const NOW = HOLD_START - 1000;
+  const CONNECTED_A: Wallet = {
+    address: OWNER_A,
+    chainId: HOODI_CHAIN_ID,
+    isConnected: true,
+  };
+
+  let React: ReactModule;
+  let createRoot: ReactDomClientModule["createRoot"];
+  let useRegistrationContext: HookModule["useRegistrationContext"];
+  let wallet: Wallet;
+  let entry: Entry | undefined;
+  let commits: Commit[];
+  let onCommit: ((value: HookValue) => void) | undefined;
+  let fetches: PendingFetch[];
+  let reads: Read[];
+  const clients = new Map<number, unknown>();
+  const realFetch = globalThis.fetch;
+  const realWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+
+  const block = (timestamp: number) => ({
+    number: BigInt(timestamp - HOODI_GENESIS) / 12n,
+    timestamp: BigInt(timestamp),
+  });
+  const clientFor = (chainId: number) => {
+    if (!clients.has(chainId)) {
+      clients.set(chainId, {
+        getChainId: async () => chainId,
+        getBlock: async ({ blockTag }: { blockTag: string }) =>
+          block(blockTag === "latest" ? NOW : NOW - 400),
+      });
+    }
+    return clients.get(chainId);
+  };
+
+  beforeAll(async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime((NOW + 5) * 1000);
+    Object.assign(globalThis, {
+      IS_REACT_ACT_ENVIRONMENT: true,
+      window: {
+        event: undefined,
+        HTMLIFrameElement: class {},
+        document: { activeElement: null },
+      },
+    });
+    vi.resetModules();
+    vi.doMock("wagmi", () => ({
+      useAccount: () => wallet,
+      usePublicClient: ({ chainId }: { chainId?: number } = {}) =>
+        chainId === undefined ? undefined : clientFor(chainId),
+    }));
+    vi.doMock("@/hooks/use-ssv-network-details", () => ({
+      useSSVNetworkDetails: () => entry,
+    }));
+    vi.doMock(
+      "@/lib/registration/context-account",
+      async (importOriginal: () => Promise<AccountModule>) => {
+        const real = await importOriginal();
+        return {
+          ...real,
+          readRegistrationAccount: async (
+            ...args: Parameters<AccountModule["readRegistrationAccount"]>
+          ) => {
+            const result = await real.readRegistrationAccount(...args);
+            reads.push({ owner: args[0].owner, key: args[0].key, result });
+            return result;
+          },
+        };
+      },
+    );
+    React = await import("react");
+    ({ createRoot } = await import("react-dom/client"));
+    ({ useRegistrationContext } = await import(
+      "@/hooks/use-registration-context"
+    ));
+  });
+
+  afterAll(() => {
+    vi.doUnmock("wagmi");
+    vi.doUnmock("@/hooks/use-ssv-network-details");
+    vi.doUnmock("@/lib/registration/context-account");
+    vi.resetModules();
+    vi.useRealTimers();
+    globalThis.fetch = realFetch;
+    if (realWindow) Object.defineProperty(globalThis, "window", realWindow);
+    else delete (globalThis as { window?: unknown }).window;
+    delete (globalThis as { IS_REACT_ACT_ENVIRONMENT?: unknown })
+      .IS_REACT_ACT_ENVIRONMENT;
+  });
+
+  beforeEach(() => {
+    wallet = { ...CONNECTED_A };
+    entry = PROD_HOODI;
+    commits = [];
+    onCommit = undefined;
+    fetches = [];
+    reads = [];
+    globalThis.fetch = ((input: RequestInfo | URL) =>
+      new Promise<Response>((resolve) => {
+        fetches.push({
+          url: String(input),
+          reply: (body, status = 200) => resolve(jsonResponse(body, status)),
+        });
+      })) as typeof fetch;
+  });
+
+  afterEach(() => {
+    for (const pending of fetches.splice(0)) pending.reply({}, 404);
+  });
+
+  const act = async (work: () => unknown) => {
+    await (
+      React as unknown as { act: (cb: () => Promise<void>) => Promise<void> }
+    ).act(async () => {
+      await work();
+    });
+  };
+  /** Lets pending chain reads, replies and effects finish. */
+  const settle = () => act(() => new Promise((r) => setTimeout(r, 10)));
+
+  const mount = async () => {
+    const container = {
+      nodeType: 1,
+      nodeName: "DIV",
+      tagName: "DIV",
+      namespaceURI: "http://www.w3.org/1999/xhtml",
+      ownerDocument: null,
+      firstChild: null,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      appendChild: () => undefined,
+      removeChild: () => undefined,
+    };
+    const root = createRoot(container as never);
+    let latest: HookValue | undefined;
+    const Probe = () => {
+      const value = useRegistrationContext({ pollMs: 3_600_000 });
+      const seen: Seen = { wallet: { ...wallet }, entry };
+      React.useLayoutEffect(() => {
+        commits.push({ seen, value });
+        latest = value;
+        onCommit?.(value);
+      });
+      return null;
+    };
+    const render = async () => {
+      await act(() => root.render(React.createElement(Probe)));
+      await settle();
+    };
+    await render();
+    return {
+      render,
+      last: () => latest!,
+      unmount: () => act(() => root.unmount()),
+    };
+  };
+
+  const replyBody = (owner: string, nonce: number, network = "hoodi") =>
+    accountBody({
+      ownerAddress: owner,
+      recipientAddress: owner,
+      network,
+      nonce,
+    });
+
+  /** Owner A on production Hoodi, with one account read answered. */
+  const mountReady = async (nonce = 7) => {
+    wallet = { ...CONNECTED_A };
+    entry = PROD_HOODI;
+    const hook = await mount();
+    expect(hook.last().result).toMatchObject({
+      ok: true,
+      context: { owner: OWNER_A, mode: "legacy" },
+    });
+    await act(() => void hook.last().requestAccount());
+    fetches.shift()!.reply(replyBody(OWNER_A, nonce));
+    await settle();
+    expect(hook.last().ready).toMatchObject({ nonce });
+    commits = [];
+    return hook;
+  };
+
+  const CHANGES: {
+    label: string;
+    apply: () => void;
+    /** Account URL a request made for the new inputs goes to, if any. */
+    requestTo: string | null;
+    network?: string;
+  }[] = [
+    {
+      label: "the wallet disconnects",
+      apply: () => {
+        wallet = { address: undefined, chainId: undefined, isConnected: false };
+      },
+      requestTo: null,
+    },
+    {
+      label: "the wallet reports no connection for the same account",
+      apply: () => {
+        wallet = { ...wallet, isConnected: false };
+      },
+      requestTo: null,
+    },
+    {
+      label: "the wallet switches owner",
+      apply: () => {
+        wallet = { ...wallet, address: OWNER_B };
+      },
+      requestTo: `${apiBase(PROD_HOODI)}/accounts/${OWNER_B}`,
+    },
+    {
+      label: "the wallet switches chain",
+      apply: () => {
+        wallet = { ...wallet, chainId: 1 };
+      },
+      requestTo: null,
+    },
+    {
+      label: "the network entry changes",
+      apply: () => {
+        entry = STAGE_HOODI;
+      },
+      requestTo: `${apiBase(STAGE_HOODI)}/accounts/${OWNER_A}`,
+    },
+    {
+      label: "the wallet and the network entry move to mainnet",
+      apply: () => {
+        wallet = { ...wallet, chainId: 1 };
+        entry = PROD_MAINNET;
+      },
+      requestTo: `${apiBase(PROD_MAINNET)}/accounts/${OWNER_A}`,
+      network: PROD_MAINNET.apiNetwork,
+    },
+  ];
+
+  /** What a commit shows, next to what its own render's inputs allow. */
+  const mismatch = ({ seen, value }: Commit) => {
+    const owner = seen.wallet.isConnected ? seen.wallet.address : undefined;
+    const { result, account, ready, canRequestWallet } = value;
+    const problems: string[] = [];
+    if (!owner && (result.ok || result.reason !== "disconnected")) {
+      problems.push("not disconnected");
+    }
+    if (result.ok) {
+      const c = result.context;
+      if (c.owner !== owner) problems.push(`owner ${c.owner}`);
+      if (c.chainId !== seen.wallet.chainId)
+        problems.push(`chain ${c.chainId}`);
+      if (
+        c.registry.toLowerCase() !==
+        String(seen.entry?.setterContractAddress).toLowerCase()
+      ) {
+        problems.push(`registry ${c.registry}`);
+      }
+      if (account.status !== "idle" && account.contextKey !== c.key) {
+        problems.push("account of another snapshot");
+      }
+      if (ready && ready.context.key !== c.key)
+        problems.push("ready elsewhere");
+    } else {
+      if (ready !== null) problems.push(`ready nonce ${ready.nonce}`);
+      if (canRequestWallet) problems.push("wallet request allowed");
+      if (account.status !== "idle") problems.push(`account ${account.status}`);
+    }
+    return problems.length
+      ? {
+          owner: owner ?? null,
+          entry: seen.entry?.setterContractAddress,
+          problems,
+        }
+      : null;
+  };
+
+  it("shows nothing built from earlier inputs in any commit after the wallet disconnects, switches owner or chain, or the network entry changes", async () => {
+    const observed: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const change of CHANGES) {
+      const hook = await mountReady();
+      change.apply();
+      await hook.render();
+      observed[change.label] = {
+        committed: commits.length > 0,
+        mismatches: commits.map(mismatch).filter(Boolean),
+        ready: commits.map((c) => c.value.ready?.nonce ?? null),
+      };
+      expected[change.label] = {
+        committed: true,
+        mismatches: [],
+        ready: commits.map(() => null),
+      };
+      await hook.unmount();
+    }
+    expect(observed).toEqual(expected);
+  });
+
+  it("sends an account request made from the first commit after such a change for that commit's own inputs", async () => {
+    const observed: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const change of CHANGES) {
+      const hook = await mountReady();
+      let calls = 0;
+      onCommit = (value) => {
+        if (calls++ === 0) void value.requestAccount();
+      };
+      change.apply();
+      await hook.render();
+      onCommit = undefined;
+      const urls = fetches.map((f) => f.url);
+      let ready: unknown = null;
+      for (const pending of fetches.splice(0)) {
+        const owner = pending.url.slice(pending.url.lastIndexOf("/") + 1);
+        pending.reply(replyBody(owner, 3, change.network));
+      }
+      await settle();
+      const last = hook.last().ready;
+      if (last) ready = { owner: last.context.owner, nonce: last.nonce };
+      observed[change.label] = {
+        urls,
+        ready,
+        mismatch: mismatch(commits[commits.length - 1]),
+      };
+      expected[change.label] = {
+        urls: change.requestTo ? [change.requestTo] : [],
+        ready: change.requestTo ? { owner: wallet.address, nonce: 3 } : null,
+        mismatch: null,
+      };
+      await hook.unmount();
+    }
+    expect(observed).toEqual(expected);
+  });
+
+  it("has the account reader drop a reply that arrives after such a change", async () => {
+    const observed: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const change of CHANGES) {
+      const hook = await mountReady();
+      await act(() => void hook.last().requestAccount());
+      const requested = fetches.length;
+      change.apply();
+      await hook.render();
+      for (const pending of fetches.splice(0)) {
+        pending.reply(replyBody(OWNER_A, 9));
+      }
+      await settle();
+      const read = reads[reads.length - 1];
+      observed[change.label] = {
+        requested,
+        read: { owner: read.owner, result: read.result },
+        readyNine: commits.some((c) => c.value.ready?.nonce === 9),
+      };
+      expected[change.label] = {
+        requested: 1,
+        read: {
+          owner: OWNER_A,
+          result: { ok: false, reason: "context-changed" },
+        },
+        readyNine: false,
+      };
+      await hook.unmount();
+    }
+    expect(observed).toEqual(expected);
+  });
+
+  it("uses only the reply to the latest request made through the hook", async () => {
+    const hook = await mount();
+    await act(() => void hook.last().requestAccount());
+    await act(() => void hook.last().requestAccount());
+    expect(fetches.length).toBe(2);
+    const [first, second] = fetches.splice(0);
+    first.reply(replyBody(OWNER_A, 7));
+    await settle();
+    second.reply(replyBody(OWNER_A, 8));
+    await settle();
+    expect(commits.filter((c) => c.value.ready?.nonce === 7)).toEqual([]);
+    expect(hook.last().ready).toMatchObject({ nonce: 8 });
+    await hook.unmount();
+  });
 });

@@ -1624,8 +1624,8 @@ const sourceFiles = (dir: string): string[] =>
   });
 
 /** Flips one bit inside the last share proof (the payload's final bytes). */
-const flipLastProofBit = (sharesData: string) =>
-  `${sharesData.slice(0, -2)}${(parseInt(sharesData.slice(-2), 16) ^ 1)
+const flipLastProofBit = (sharesData: string): `0x${string}` =>
+  `0x${sharesData.slice(2, -2)}${(parseInt(sharesData.slice(-2), 16) ^ 1)
     .toString(16)
     .padStart(2, "0")}`;
 

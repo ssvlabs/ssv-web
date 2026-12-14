@@ -1062,7 +1062,7 @@ describe("sensitive values", () => {
         const e = error as Error & { reason?: string };
         expect(e.reason).toBe("generation-failed");
         texts.push(
-          `${e.name} ${e.message} ${String(e.cause ?? "")} ${JSON.stringify(e)}`,
+          `${e.name} ${e.message} ${String((error as { cause?: unknown }).cause ?? "")} ${JSON.stringify(e)}`,
         );
         texts.push(gen.describeGenerationError(error));
       }
@@ -1359,8 +1359,15 @@ describe("generation session", () => {
     label: string,
   ) => {
     if (s.status === "generated") {
+      // mainnet shares are unbound; Hoodi shares carry the context they
+      // were started for
+      const unbound =
+        s.contextKey === null || s.contextKey.startsWith("mainnet");
       const key = s.shares.binding ? s.shares.binding.context.key : null;
-      expect({ label, key }).toEqual({ label, key: s.contextKey });
+      expect({ label, key }).toEqual({
+        label,
+        key: unbound ? null : s.contextKey,
+      });
       expect({ label, run: s.shares.binding?.nonce ?? s.run }).toEqual({
         label,
         run: s.run,

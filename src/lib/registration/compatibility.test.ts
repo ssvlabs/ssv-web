@@ -1129,13 +1129,15 @@ class ReferenceModel {
   connected = true;
   walletChain: number;
   variant: BuildVariant = "reviewed";
-  maxHead: number | undefined;
-  maxFinal: number | undefined;
+  // highest head and finalized timestamp observed, per chain
+  marks = new Map<number, { head: number; final: number }>();
   clockChain: number | undefined;
   failed = false;
   hostNow: number;
   pending: { id: number; identity: string } | undefined;
   ready: { identity: string; nonce: number } | undefined;
+  // highest nonce read, per deployment and owner
+  nonceMarks = new Map<string, number>();
   identityAtLastChange: string;
 
   constructor(
@@ -1148,19 +1150,42 @@ class ReferenceModel {
     this.identityAtLastChange = this.identity();
   }
 
+  get maxHead() {
+    return this.marks.get(this.clockChain!)?.head;
+  }
+
+  get maxFinal() {
+    return this.marks.get(this.clockChain!)?.final;
+  }
+
   observe(head: number, finalized: number, chainId: number) {
     if (finalized > head) {
       this.failed = true;
       return;
     }
-    if (this.clockChain !== chainId) {
-      this.clockChain = chainId;
-      this.maxHead = head;
-      this.maxFinal = finalized;
-    } else {
-      this.maxHead = Math.max(this.maxHead!, head);
-      this.maxFinal = Math.max(this.maxFinal!, finalized);
+    const mark = this.marks.get(chainId);
+    // A lower head or finality than already seen on this chain, or another
+    // block at an already seen height, is lag or a reorg: an account read
+    // made before it is not used, a fresh one is needed.
+    const blockAt = (t: number) => Math.floor((t - HOODI_GENESIS) / 12);
+    if (
+      mark &&
+      (head < mark.head ||
+        finalized < mark.final ||
+        (blockAt(head) === blockAt(mark.head) && head !== mark.head) ||
+        (blockAt(finalized) === blockAt(mark.final) &&
+          finalized !== mark.final))
+    ) {
+      this.pending = undefined;
+      this.ready = undefined;
     }
+    // Each chain keeps its own highest head and finality; observing another
+    // chain in between does not lower them.
+    this.marks.set(chainId, {
+      head: Math.max(mark?.head ?? head, head),
+      final: Math.max(mark?.final ?? finalized, finalized),
+    });
+    this.clockChain = chainId;
     this.failed = false;
   }
 
@@ -1204,7 +1229,15 @@ class ReferenceModel {
     if (!this.pending || this.pending.id !== id) return;
     if (this.pending.identity !== this.identity()) return;
     this.pending = undefined;
-    this.ready = ok ? { identity: this.identity(), nonce } : undefined;
+    this.ready = undefined;
+    if (!ok) return;
+    // deployment and owner, without the mode
+    const account = this.identity().split("|").slice(0, 2).join("|");
+    const highest = this.nonceMarks.get(account);
+    // a nonce below one already read is a lagging reply: hold
+    if (highest !== undefined && nonce < highest) return;
+    this.nonceMarks.set(account, nonce);
+    this.ready = { identity: this.identity(), nonce };
   }
 
   expectedReady() {
@@ -1569,6 +1602,230 @@ describe("registration session", () => {
       }
     });
     expect(traces).toBe(96);
+  });
+
+  // Observed lag or a reorg before finality: the account read made before it
+  // is not used, a fresh read is needed, and the mode never moves back.
+  type Session = ReturnType<SessionModule["initialSession"]>;
+  type Observed = ReturnType<typeof observation>;
+  const SESSION_TARGETS = [
+    ["hoodi", PROD_HOODI],
+    ["hoodi-stage", STAGE_HOODI],
+  ] as const;
+
+  const sessionAt = (entry: Entry, seen: Observed) =>
+    session.initialSession({
+      entry,
+      walletChainId: entry.networkId,
+      owner: OWNER_A,
+      isConnected: true,
+      observation: seen,
+      chainReadFailed: false,
+      hostNow: seen.headTimestamp,
+    });
+  const keyOf = (state: Session) =>
+    state.result.ok ? state.result.context.key : "none";
+  const read = (state: Session, requestId: number, nonce: number) => {
+    const contextKey = keyOf(state);
+    const loading = session.sessionReducer(state, {
+      type: "account-requested",
+      requestId,
+      contextKey,
+    });
+    return session.sessionReducer(loading, {
+      type: "account-result",
+      requestId,
+      result: { ok: true, contextKey, owner: OWNER_A, nonce, exists: true },
+    });
+  };
+  const observe = (state: Session, seen: Observed) =>
+    session.sessionReducer(state, {
+      type: "observe",
+      observation: seen,
+      hostNow: seen.headTimestamp,
+    });
+  const modeOf = (state: Session) =>
+    state.result.ok ? state.result.context.mode : state.result.reason;
+
+  it("needs a fresh account read after a lower head, lower finality or another block at a seen height", () => {
+    const starts = [
+      { head: HOLD_START - 1000, finalized: HOLD_START - 1800, mode: "legacy" },
+      { head: HOLD_START + 10, finalized: HOLD_START - 700, mode: "hold" },
+      { head: ACTIVATION + 800, finalized: ACTIVATION, mode: "pop" },
+    ];
+    for (const [name, entry] of SESSION_TARGETS) {
+      for (const start of starts) {
+        const seen = observation(start.head, start.finalized);
+        const regressions: [string, Observed][] = [
+          ["lower head", observation(start.head - 12, start.finalized)],
+          ["lower finality", observation(start.head, start.finalized - 12)],
+          [
+            "another head block at the same height",
+            { ...seen, headTimestamp: seen.headTimestamp + 1 },
+          ],
+          [
+            "another finalized block at the same height",
+            { ...seen, finalizedTimestamp: seen.finalizedTimestamp + 1 },
+          ],
+        ];
+        for (const [what, lower] of regressions) {
+          const where = `${name} ${start.mode} ${what}`;
+          const ready = read(sessionAt(entry, seen), 1, 7);
+          expect(modeOf(ready), where).toBe(start.mode);
+          if (start.mode !== "hold") {
+            expect(session.sessionReady(ready)?.nonce, where).toBe(7);
+          }
+          const after = observe(ready, lower);
+          expect(modeOf(after), where).toBe(start.mode);
+          expect(session.sessionReady(after), where).toBeNull();
+          expect(after.account.status, where).toBe("idle");
+
+          // a reply to a request made before the observation is not used
+          const asked = session.sessionReducer(ready, {
+            type: "account-requested",
+            requestId: 2,
+            contextKey: keyOf(ready),
+          });
+          const late = session.sessionReducer(observe(asked, lower), {
+            type: "account-result",
+            requestId: 2,
+            result: {
+              ok: true,
+              contextKey: keyOf(ready),
+              owner: OWNER_A,
+              nonce: 7,
+              exists: true,
+            },
+          });
+          expect(session.sessionReady(late), where).toBeNull();
+
+          // a fresh read after it is used, outside the hold
+          const fresh = read(after, 3, 7);
+          expect(session.sessionReady(fresh)?.nonce ?? null, where).toBe(
+            start.mode === "hold" ? null : 7,
+          );
+        }
+
+        // an advancing or repeated observation keeps the account read
+        const where = `${name} ${start.mode} advancing`;
+        const ready = read(sessionAt(entry, seen), 1, 7);
+        const same = observe(ready, seen);
+        const ahead = observe(
+          same,
+          observation(start.head + 12, start.finalized + 12),
+        );
+        if (start.mode !== "hold" && modeOf(ahead) === start.mode) {
+          expect(session.sessionReady(same)?.nonce, where).toBe(7);
+          expect(session.sessionReady(ahead)?.nonce, where).toBe(7);
+        }
+      }
+    }
+  });
+
+  it("keeps the hold when another chain was observed between two observations of Hoodi", () => {
+    for (const [name, entry] of SESSION_TARGETS) {
+      const hold = sessionAt(
+        entry,
+        observation(HOLD_START + 10, HOLD_START - 700),
+      );
+      expect(modeOf(hold), name).toBe("hold");
+      const foreign = observe(
+        hold,
+        observation(HOLD_START - 1000, HOLD_START - 1800, 1),
+      );
+      expect(modeOf(foreign), name).toBe("chain-data-other-chain");
+      const back = session.sessionReducer(foreign, {
+        type: "observe",
+        observation: observation(HOLD_START - 1000, HOLD_START - 1800),
+        hostNow: HOLD_START - 1000 + 5,
+      });
+      expect(modeOf(back), name).toBe("hold");
+      expect(session.sessionReady(read(back, 1, 7)), name).toBeNull();
+    }
+  });
+
+  it("holds an account read whose nonce is below one already read for the same owner and deployment", () => {
+    for (const [name, entry] of SESSION_TARGETS) {
+      const start = sessionAt(
+        entry,
+        observation(HOLD_START - 1000, HOLD_START - 1800),
+      );
+      const seven = read(start, 1, 7);
+      expect(session.sessionReady(seven)?.nonce, name).toBe(7);
+      const lagging = read(seven, 2, 6);
+      expect(session.sessionReady(lagging), name).toBeNull();
+      expect(lagging.account.status, name).toBe("failed");
+      const again = read(lagging, 3, 7);
+      expect(session.sessionReady(again)?.nonce, name).toBe(7);
+      // an advanced nonce replaces the earlier one
+      const advanced = read(again, 4, 8);
+      expect(session.sessionReady(advanced)?.nonce, name).toBe(8);
+      // another owner has its own nonce
+      const other = session.sessionReducer(advanced, {
+        type: "inputs",
+        inputs: { owner: OWNER_B },
+      });
+      const otherKey = keyOf(other);
+      const otherAsked = session.sessionReducer(other, {
+        type: "account-requested",
+        requestId: 5,
+        contextKey: otherKey,
+      });
+      const otherRead = session.sessionReducer(otherAsked, {
+        type: "account-result",
+        requestId: 5,
+        result: {
+          ok: true,
+          contextKey: otherKey,
+          owner: OWNER_B,
+          nonce: 0,
+          exists: false,
+        },
+      });
+      expect(session.sessionReady(otherRead)?.nonce, name).toBe(0);
+      // and the first owner's highest read still applies on return
+      const back = session.sessionReducer(otherRead, {
+        type: "inputs",
+        inputs: { owner: OWNER_A },
+      });
+      expect(session.sessionReady(read(back, 6, 7)), name).toBeNull();
+      expect(session.sessionReady(read(back, 7, 8))?.nonce, name).toBe(8);
+    }
+  });
+
+  it("uses only the reply to the latest account request", () => {
+    for (const [name, entry] of SESSION_TARGETS) {
+      const start = sessionAt(
+        entry,
+        observation(HOLD_START - 1000, HOLD_START - 1800),
+      );
+      const contextKey = keyOf(start);
+      let state = session.sessionReducer(start, {
+        type: "account-requested",
+        requestId: 1,
+        contextKey,
+      });
+      state = session.sessionReducer(state, {
+        type: "account-requested",
+        requestId: 2,
+        contextKey,
+      });
+      const reply = (requestId: number, nonce: number) => ({
+        type: "account-result" as const,
+        requestId,
+        result: {
+          ok: true as const,
+          contextKey,
+          owner: OWNER_A,
+          nonce,
+          exists: true,
+        },
+      });
+      state = session.sessionReducer(state, reply(1, 5));
+      expect(session.sessionReady(state), name).toBeNull();
+      state = session.sessionReducer(state, reply(2, 9));
+      expect(session.sessionReady(state)?.nonce, name).toBe(9);
+    }
   });
 });
 

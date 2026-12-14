@@ -6,12 +6,11 @@ import { useClusterPageParams } from "@/hooks/cluster/use-cluster-page-params";
 import { sortNumbers } from "@/lib/utils/number";
 import { getOperatorIds } from "@/lib/utils/operator";
 import { useKeysharesSchemaValidation } from "@/hooks/keyshares/use-keyshares-schema-validation";
-import type { KeySharesItem } from "@ssv-labs/ssv-sdk/keys";
 import { getOSName } from "@/lib/utils/os";
 import { createFileSetter } from "@/lib/utils/valtio";
 import { isFrom } from "@/lib/utils/router.ts";
-
-type KeySharesPayload = KeySharesItem["payload"];
+import type { KeySharesItem } from "@ssv-labs/ssv-sdk/keys";
+import type { ShareBinding, SharePayload } from "@/lib/registration/generate";
 
 const startingRoutes = ["online", "offline", "keyshares", "select-operators"];
 
@@ -21,7 +20,13 @@ export const [RegisterValidatorGuard, useRegisterValidatorContext] =
       started: false,
 
       clusterSize: 4 as ClusterSize,
-      shares: [] as KeySharesPayload[],
+      /** From an uploaded keyshares file or generated in the browser. */
+      shares: [] as (KeySharesItem["payload"] | SharePayload)[],
+      /**
+       * What shares generated in the browser were made for: the registration
+       * context, mode and nonce. Null for shares from an uploaded file.
+       */
+      sharesBinding: null as ShareBinding | null,
 
       selectedValidatorsCount: 0,
       depositAmount: 0n,
@@ -63,9 +68,11 @@ export const [RegisterValidatorGuard, useRegisterValidatorContext] =
       },
       "/join/validator/:clusterHash/keyshares": (state) => {
         state.keysharesFile = createFileSetter();
+        state.sharesBinding = null;
       },
       "/join/validator/keyshares": (state) => {
         state.keysharesFile = createFileSetter();
+        state.sharesBinding = null;
       },
       "/join/validator/:nested/*": (state, { match }) => {
         if (state.started) return;

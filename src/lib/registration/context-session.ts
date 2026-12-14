@@ -17,6 +17,14 @@ import type { AccountReadFailure, AccountReadResult } from "./context-account";
  * Any change of the snapshot discards the account read, and a reply is used
  * only for the request that is outstanding for the current snapshot, so a
  * late or superseded reply can never fill in another context.
+ *
+ * Observed lag or a reorg before finality also discards it: when the chain
+ * shows a lower head or finality than already seen, or another block at a
+ * height already seen, the account read made before is not used and a fresh
+ * read is needed. The mode keeps using the highest head and finality seen on
+ * each chain, so it never moves back. Likewise an account reply whose nonce
+ * is below one already read for the same owner and deployment is lagging and
+ * is not used.
  */
 
 export type AccountState =
@@ -28,12 +36,20 @@ export type AccountState =
       nonce: number;
       exists: boolean;
     }
-  | { status: "failed"; contextKey: string; reason: AccountReadFailure };
+  | {
+      status: "failed";
+      contextKey: string;
+      reason: AccountReadFailure | "nonce-behind";
+    };
 
 export interface SessionState {
   inputs: ContextInputs;
   result: ContextResult;
   account: AccountState;
+  /** Highest head and finality observed, per chain id. */
+  chainMarks: Readonly<Record<number, ChainObservation>>;
+  /** Highest nonce read, per chain, registry and owner. */
+  nonceMarks: Readonly<Record<string, number>>;
 }
 
 export type SessionEvent =
@@ -58,6 +74,7 @@ const withInputs = (
   const result = createRegistrationContext(inputs);
   const changed = keyOf(result) !== keyOf(state.result) || !result.ok;
   return {
+    ...state,
     inputs,
     result,
     account: changed ? IDLE : state.account,
@@ -68,10 +85,51 @@ export const initialSession = (inputs: ContextInputs): SessionState => ({
   inputs,
   result: createRegistrationContext(inputs),
   account: IDLE,
+  chainMarks: inputs.observation
+    ? { [inputs.observation.chainId]: inputs.observation }
+    : {},
+  nonceMarks: {},
 });
 
 const consistent = (o: ChainObservation) =>
   o.finalizedTimestamp <= o.headTimestamp && o.finalizedNumber <= o.headNumber;
+
+/** Another block at a height: same number with a different timestamp, or the reverse. */
+const otherBlock = (
+  numberA: bigint,
+  timestampA: number,
+  numberB: bigint,
+  timestampB: number,
+) => (numberA === numberB) !== (timestampA === timestampB);
+
+/**
+ * Whether `next` shows lag or a reorg against the highest observation of
+ * its chain: a lower head or finality, or another block at a seen height.
+ */
+const regressed = (mark: ChainObservation, next: ChainObservation) =>
+  next.headNumber < mark.headNumber ||
+  next.headTimestamp < mark.headTimestamp ||
+  next.finalizedNumber < mark.finalizedNumber ||
+  next.finalizedTimestamp < mark.finalizedTimestamp ||
+  otherBlock(
+    next.headNumber,
+    next.headTimestamp,
+    mark.headNumber,
+    mark.headTimestamp,
+  ) ||
+  otherBlock(
+    next.finalizedNumber,
+    next.finalizedTimestamp,
+    mark.finalizedNumber,
+    mark.finalizedTimestamp,
+  );
+
+const accountOf = (context: RegistrationContext) =>
+  [
+    context.chainId,
+    context.registry.toLowerCase(),
+    context.owner.toLowerCase(),
+  ].join("|");
 
 export const sessionReducer = (
   state: SessionState,
@@ -89,15 +147,21 @@ export const sessionReducer = (
           hostNow,
         });
       }
-      return withInputs(state, {
-        ...state.inputs,
-        observation: mergeObservation(
-          state.inputs.observation,
-          event.observation,
-        ),
-        chainReadFailed: false,
-        hostNow,
-      });
+      const { chainId } = event.observation;
+      const mark = state.chainMarks[chainId];
+      const merged = mergeObservation(mark, event.observation);
+      const next = withInputs(
+        { ...state, chainMarks: { ...state.chainMarks, [chainId]: merged } },
+        {
+          ...state.inputs,
+          observation: merged,
+          chainReadFailed: false,
+          hostNow,
+        },
+      );
+      return mark && regressed(mark, event.observation)
+        ? { ...next, account: IDLE }
+        : next;
     }
     case "chain-failed":
       return withInputs(state, {
@@ -139,8 +203,21 @@ export const sessionReducer = (
         };
       }
       if (result.contextKey !== account.contextKey) return state;
+      const owner = accountOf(state.result.context);
+      const highest = state.nonceMarks[owner];
+      if (highest !== undefined && result.nonce < highest) {
+        return {
+          ...state,
+          account: {
+            status: "failed",
+            contextKey: account.contextKey,
+            reason: "nonce-behind",
+          },
+        };
+      }
       return {
         ...state,
+        nonceMarks: { ...state.nonceMarks, [owner]: result.nonce },
         account: {
           status: "ready",
           contextKey: account.contextKey,

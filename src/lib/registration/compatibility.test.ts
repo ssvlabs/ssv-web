@@ -23,7 +23,7 @@ import {
   generateKeyPairSync,
   pbkdf2Sync,
 } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync, statSync } from "node:fs";
 import { beforeEach, describe, expect, it } from "vitest";
 import { fileURLToPath } from "node:url";
 import { KeyShares, KeySharesItem, SSVKeys } from "@ssv-labs/ssv-sdk/keys";
@@ -41,11 +41,13 @@ import type * as ContextExports from "./context";
 import type * as AccountExports from "./context-account";
 import type * as SessionExports from "./context-session";
 import type * as ChainExports from "./context-chain";
+import type * as SdkExports from "./sdk";
 
 type ContextModule = typeof ContextExports;
 type AccountModule = typeof AccountExports;
 type SessionModule = typeof SessionExports;
 type ChainModule = typeof ChainExports;
+type SdkModule = typeof SdkExports;
 
 const repoFile = (relative: string) =>
   fileURLToPath(new URL(`../../../${relative}`, import.meta.url));
@@ -1568,4 +1570,352 @@ describe("registration session", () => {
     });
     expect(traces).toBe(96);
   });
+});
+
+// ---------------------------------------------------------------------------
+// Proof shares SDK, beside the legacy SDK
+// ---------------------------------------------------------------------------
+
+/**
+ * The proof SDK is the Hoodi pre-release, installed under its own name so
+ * that the legacy SDK keeps serving every existing call site. Its expected
+ * proof domain is the node's: chain 560048 with the production or the stage
+ * registry. The SDK modules are loaded dynamically, as above.
+ */
+const PROOF_SDK_ALIAS = "ssv-sdk-hoodi";
+const PROOF_SDK_SPECIFIER = "npm:@ssv-labs/ssv-sdk@2.0.0-hoodi.0";
+const PROOF_DOMAIN: Record<"hoodi" | "hoodi-stage", [number, string]> = {
+  hoodi: [HOODI_CHAIN_ID, PROD_REGISTRY],
+  "hoodi-stage": [HOODI_CHAIN_ID, STAGE_REGISTRY],
+};
+const PROOF_TARGETS = [
+  ["hoodi", PROD_HOODI],
+  ["hoodi-stage", STAGE_HOODI],
+] as const;
+
+const contextAt = (
+  ctx: ContextModule,
+  entry: Entry,
+  head: number,
+  finalized: number,
+  owner: Address = OWNER_A,
+) => {
+  const result = ctx.createRegistrationContext(
+    inputsFor(entry, {
+      owner,
+      observation: observation(head, finalized),
+      hostNow: head,
+    }),
+  );
+  if (!result.ok) throw new Error(`context blocked: ${result.reason}`);
+  return result.context;
+};
+const proofContext = (ctx: ContextModule, entry: Entry, owner?: Address) =>
+  contextAt(ctx, entry, ACTIVATION + 900, ACTIVATION, owner);
+
+const sourceFiles = (dir: string): string[] =>
+  readdirSync(repoFile(dir)).flatMap((name) => {
+    const rel = `${dir}/${name}`;
+    return statSync(repoFile(rel)).isDirectory()
+      ? sourceFiles(rel)
+      : /\.(ts|tsx)$/.test(name)
+        ? [rel]
+        : [];
+  });
+
+/** Flips one bit inside the last share proof (the payload's final bytes). */
+const flipLastProofBit = (sharesData: string) =>
+  `${sharesData.slice(0, -2)}${(parseInt(sharesData.slice(-2), 16) ^ 1)
+    .toString(16)
+    .padStart(2, "0")}`;
+
+describe("proof shares SDK", () => {
+  let ctx: ContextModule;
+  let sdk: SdkModule;
+  beforeEach(async () => {
+    ctx = await import("./context");
+    sdk = await import("./sdk");
+  });
+
+  it("is installed under its own name beside the legacy SDK, which every existing call site keeps", () => {
+    const pkg = JSON.parse(readFileSync(repoFile("package.json"), "utf8"));
+    expect(pkg.dependencies["@ssv-labs/ssv-sdk"]).toBe("0.1.3");
+    expect(pkg.dependencies[PROOF_SDK_ALIAS]).toBe(PROOF_SDK_SPECIFIER);
+    const installed = JSON.parse(
+      readFileSync(
+        repoFile(`node_modules/${PROOF_SDK_ALIAS}/package.json`),
+        "utf8",
+      ),
+    );
+    expect([installed.name, installed.version]).toEqual([
+      "@ssv-labs/ssv-sdk",
+      "2.0.0-hoodi.0",
+    ]);
+    // The lockfile carries only what a public publish gives: name, version
+    // and integrity, with no tarball location. Every other resolution is a
+    // registry integrity or a public GitHub tarball, and every specifier a
+    // registry range, a registry alias or a GitHub shorthand, so no local
+    // path, link or private registry reaches the delivered metadata.
+    const lock = readFileSync(repoFile("pnpm-lock.yaml"), "utf8");
+    const entry = lock.match(
+      /\n {2}'@ssv-labs\/ssv-sdk@2\.0\.0-hoodi\.0':\n {4}resolution: \{([^}]*)\}/,
+    );
+    expect(entry?.[1]).toMatch(/^integrity: sha512-[A-Za-z0-9+/=]+$/);
+    const resolutions = [...lock.matchAll(/resolution: \{([^}]*)\}/g)].map(
+      (m) => m[1],
+    );
+    expect(resolutions.length).toBeGreaterThan(1000);
+    expect(
+      resolutions.filter(
+        (r) =>
+          !/^integrity: sha512-[A-Za-z0-9+/=]+$/.test(r) &&
+          !/^tarball: https:\/\/codeload\.github\.com\/[\w.-]+\/[\w.-]+\/tar\.gz\/[0-9a-f]{40}$/.test(
+            r,
+          ),
+      ),
+    ).toEqual([]);
+    const registrySpecifier =
+      /^(npm:(@[\w.-]+\/)?[\w.-]+@)?[~^]?\d+(\.\d+){0,2}([-+][\w.-]+)?$|^github:[\w.-]+\/[\w.-]+$/;
+    const specifiers = [
+      ...Object.values<string>(pkg.dependencies),
+      ...Object.values<string>(pkg.devDependencies),
+      ...[...lock.matchAll(/^ +specifier: (.+)$/gm)].map((m) =>
+        m[1].replace(/^['"]|['"]$/g, ""),
+      ),
+    ];
+    expect(specifiers.filter((s) => !registrySpecifier.test(s))).toEqual([]);
+
+    // Only the proof adapter imports the proof SDK, and it does not import
+    // the legacy SDK; the legacy SDK's importers are unchanged in kind.
+    const files = sourceFiles("src").filter((f) => !/\.test\.tsx?$/.test(f));
+    const importing = (name: string) =>
+      files.filter((f) =>
+        new RegExp(
+          `from\\s+["']${name}(/[^"']*)?["']|import\\(\\s*["']${name}(/[^"']*)?["']`,
+        ).test(readFileSync(repoFile(f), "utf8")),
+      );
+    const proofImporters = importing(PROOF_SDK_ALIAS);
+    expect(proofImporters.length).toBeGreaterThan(0);
+    for (const f of proofImporters)
+      expect(f).toMatch(/^src\/lib\/registration\/sdk[^/]*\.ts$/);
+    const legacyImporters = importing("@ssv-labs/ssv-sdk");
+    expect(legacyImporters.length).toBeGreaterThanOrEqual(10);
+    for (const f of legacyImporters)
+      expect(f).not.toMatch(/^src\/lib\/registration\//);
+  });
+
+  it("creates proof shares in the node's layout for both deployments and 4, 7, 10 and 13 operators", async () => {
+    const legacy = new SSVKeys();
+    for (const [name, entry] of PROOF_TARGETS) {
+      const context = proofContext(ctx, entry);
+      for (const count of [4, 7, 10, 13]) {
+        const keystore = disposableKeystore(`proof-${name}-${count}`);
+        const { publicKey } = await legacy.extractKeys(
+          keystore.json,
+          DISPOSABLE_PASSWORD,
+        );
+        // supplied out of order; the payload uses ascending IDs
+        const operators = disposableOperators(count, 200).reverse();
+        const nonce = count === 13 ? 65536 : count;
+        const shares = await sdk.createProofShares(context, {
+          validatorSecretKey: keystore.secretHex,
+          operators,
+          nonce,
+        });
+        expect(shares.contextKey).toBe(context.key);
+        expect(shares.deployment).toBe(name);
+        expect([shares.chainId, shares.registry]).toEqual(PROOF_DOMAIN[name]);
+        expect(shares.owner).toBe(OWNER_A);
+        expect(shares.nonce).toBe(nonce);
+        expect(shares.publicKey).toBe(publicKey);
+        expect(shares.operatorIds).toEqual(
+          operators.map((o) => o.id).sort((a, b) => a - b),
+        );
+        // signature ‖ share public keys ‖ encrypted shares ‖ share proofs
+        expect((shares.sharesData.length - 2) / 2).toBe(
+          96 + (48 + 256 + 96) * count,
+        );
+        await expect(sdk.validateProofShares(context, shares)).resolves.toEqual(
+          { ok: true },
+        );
+      }
+    }
+  }, 300_000);
+
+  it("binds the proofs to the deployment's own domain: the other deployment rejects them", async () => {
+    const keystore = disposableKeystore("proof-domain");
+    const operators = disposableOperators(4, 300);
+    const made = {} as Record<
+      string,
+      Awaited<ReturnType<SdkModule["createProofShares"]>>
+    >;
+    for (const [name, entry] of PROOF_TARGETS) {
+      made[name] = await sdk.createProofShares(proofContext(ctx, entry), {
+        validatorSecretKey: keystore.secretHex,
+        operators,
+        nonce: 5,
+      });
+      expect([made[name].chainId, made[name].registry]).toEqual(
+        PROOF_DOMAIN[name],
+      );
+    }
+    expect(made.hoodi.sharesData).not.toBe(made["hoodi-stage"].sharesData);
+    const prod = proofContext(ctx, PROD_HOODI);
+    const stage = proofContext(ctx, STAGE_HOODI);
+    expect(await sdk.validateProofShares(prod, made.hoodi)).toEqual({
+      ok: true,
+    });
+    expect(await sdk.validateProofShares(stage, made["hoodi-stage"])).toEqual({
+      ok: true,
+    });
+    expect((await sdk.validateProofShares(stage, made.hoodi)).ok).toBe(false);
+    expect((await sdk.validateProofShares(prod, made["hoodi-stage"])).ok).toBe(
+      false,
+    );
+  }, 120_000);
+
+  it("validates a matching fixture and rejects another owner, nonce, operator order, a damaged proof or the legacy layout", async () => {
+    const keystore = disposableKeystore("proof-validate");
+    const operators = disposableOperators(4, 400);
+    const context = proofContext(ctx, PROD_HOODI);
+    const shares = await sdk.createProofShares(context, {
+      validatorSecretKey: keystore.secretHex,
+      operators,
+      nonce: 9,
+    });
+    const check = (c: typeof context, overrides: Partial<typeof shares> = {}) =>
+      sdk.validateProofShares(c, { ...shares, ...overrides });
+    expect(await check(context)).toEqual({ ok: true });
+    expect((await check(proofContext(ctx, PROD_HOODI, OWNER_B))).ok).toBe(
+      false,
+    );
+    expect((await check(context, { nonce: 10 })).ok).toBe(false);
+    // the node reads the registry nonce modulo 65536, and so do the proofs
+    expect(await check(context, { nonce: 9 + 65536 })).toEqual({ ok: true });
+    expect(
+      (await check(context, { operatorIds: [...shares.operatorIds].reverse() }))
+        .ok,
+    ).toBe(false);
+    expect(
+      (
+        await check(context, {
+          sharesData: flipLastProofBit(shares.sharesData),
+        })
+      ).ok,
+    ).toBe(false);
+    const legacyLayout = await legacySplit("proof-validate-legacy", 4, 9);
+    expect(
+      (
+        await check(context, {
+          sharesData: legacyLayout.payload.sharesData as `0x${string}`,
+          publicKey: legacyLayout.payload.publicKey as `0x${string}`,
+          operatorIds: legacyLayout.payload.operatorIds,
+        })
+      ).ok,
+    ).toBe(false);
+  }, 120_000);
+
+  it("refuses mainnet, the legacy period, the hold and a context outside the reviewed deployments", async () => {
+    const keystore = disposableKeystore("proof-refuse");
+    const operators = disposableOperators(4, 500);
+    const input = {
+      validatorSecretKey: keystore.secretHex,
+      operators,
+      nonce: 1,
+    };
+    const reference = await sdk.createProofShares(
+      proofContext(ctx, PROD_HOODI),
+      input,
+    );
+    const mainnetResult = ctx.createRegistrationContext(
+      inputsFor(PROD_MAINNET, { observation: undefined }),
+    );
+    if (!mainnetResult.ok) throw new Error(mainnetResult.reason);
+    const pop = proofContext(ctx, PROD_HOODI);
+    const refused = {
+      mainnet: mainnetResult.context,
+      "before the hold": contextAt(
+        ctx,
+        PROD_HOODI,
+        HOLD_START - 1,
+        HOLD_START - 800,
+      ),
+      "at the hold start": contextAt(
+        ctx,
+        STAGE_HOODI,
+        HOLD_START,
+        HOLD_START - 800,
+      ),
+      "after the fork, before finality": contextAt(
+        ctx,
+        PROD_HOODI,
+        ACTIVATION + 60,
+        ACTIVATION - 1,
+      ),
+      "previous registry": Object.freeze({
+        ...pop,
+        registry: OLD_PROD_REGISTRY as Address,
+      }),
+      "stage registry under the production name": Object.freeze({
+        ...pop,
+        registry: STAGE_REGISTRY as Address,
+      }),
+      "other chain": Object.freeze({ ...pop, chainId: 1 }),
+    };
+    expect(refused.mainnet.mode).toBe("legacy");
+    expect(refused["before the hold"].mode).toBe("legacy");
+    expect(refused["at the hold start"].mode).toBe("hold");
+    expect(refused["after the fork, before finality"].mode).toBe("hold");
+    for (const [label, context] of Object.entries(refused)) {
+      await expect(
+        sdk.createProofShares(context, input),
+        label,
+      ).rejects.toBeInstanceOf(sdk.ProofSharesError);
+      expect(
+        (await sdk.validateProofShares(context, reference)).ok,
+        label,
+      ).toBe(false);
+    }
+  }, 120_000);
+
+  it("returns nothing for a context that changed while the shares were made", async () => {
+    const keystore = disposableKeystore("proof-current");
+    const operators = disposableOperators(4, 600);
+    const context = proofContext(ctx, STAGE_HOODI);
+    let calls = 0;
+    await expect(
+      sdk.createProofShares(
+        context,
+        { validatorSecretKey: keystore.secretHex, operators, nonce: 2 },
+        { isCurrent: () => (calls += 1) === 1 },
+      ),
+    ).rejects.toMatchObject({ reason: "context-changed" });
+    expect(calls).toBeGreaterThanOrEqual(2);
+    await expect(
+      sdk.createProofShares(
+        context,
+        { validatorSecretKey: keystore.secretHex, operators, nonce: 2 },
+        { isCurrent: () => false },
+      ),
+    ).rejects.toMatchObject({ reason: "context-changed" });
+  }, 120_000);
+
+  it("leaves the legacy path working in the same process after the proof SDK ran", async () => {
+    const context = proofContext(ctx, PROD_HOODI);
+    await sdk.createProofShares(context, {
+      validatorSecretKey: disposableKeystore("proof-then-legacy").secretHex,
+      operators: disposableOperators(4, 700),
+      nonce: 0,
+    });
+    expect(typeof new SSVKeys().createThreshold).toBe("function");
+    const split = await legacySplit("legacy-after-proof", 7, 4);
+    expect((split.payload.sharesData.length - 2) / 2).toBe(96 + 304 * 7);
+    await expect(
+      split.item.validateSingleShares(split.payload.sharesData, {
+        ownerAddress: OWNER_A,
+        ownerNonce: 4,
+        publicKey: split.publicKey,
+      }),
+    ).resolves.toBeUndefined();
+  }, 120_000);
 });

@@ -1405,11 +1405,9 @@ const inputOf = (c: Case) => ({
   operators: c.oldIds.map(operatorRecord),
   newOperators: c.newIds === null ? undefined : c.newIds.map(operatorRecord),
   validators: c.validators.map((v) => {
-    const proofs = proofsOf(
-      c.ownerKind as "eoa" | "contract",
-      v,
-      c.oldIds as number[],
-    );
+    const proofs = proofsOf(c.ownerKind as "eoa" | "contract", v, [
+      ...c.oldIds,
+    ]);
     return { publicKey: `0x${proofs[0].proof.validator}`, proofs };
   }),
 });
@@ -1560,7 +1558,7 @@ describe("ceremony request", () => {
       ]),
     );
     expect([...counts].sort((a, b) => a - b)).toEqual([4, 7, 10, 13]);
-    const nonces = new Set(TOOL_CASES.map((c) => c.nonce));
+    const nonces = new Set<string>(TOOL_CASES.map((c) => c.nonce));
     for (const n of [
       "0",
       "1",
@@ -1925,7 +1923,7 @@ describe("a field changed after signing", () => {
       ["credential type", { ...original, compounding: true }],
       [
         "new operators",
-        { ...original, newOperators: original.newOperators!.slice(0, 10) },
+        { ...original, newOperators: original.newOperators!.slice(3, 13) },
       ],
       [
         "old operators",
@@ -1992,7 +1990,7 @@ describe("a field changed after signing", () => {
         },
       ],
     ];
-    const seen = new Set([message]);
+    const seen = new Set<string>([message]);
     for (const [name, input] of variants) {
       const m = msg(input);
       expect(m, name).not.toBe(message);
@@ -2722,7 +2720,7 @@ describe("copy and Next of the signed command", () => {
       shownNow: command,
       copiedNow: command,
     };
-    const hold = (patch: Partial<typeof ok>) =>
+    const hold = (patch: Partial<Record<keyof typeof ok, unknown>>) =>
       dkg.decideCeremonyStep({ ...ok, ...patch } as never);
     expect(
       hold({ account: { ok: false, reason: "unavailable" } as never }),

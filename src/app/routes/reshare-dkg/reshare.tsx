@@ -12,8 +12,12 @@ import { motion } from "framer-motion";
 import { cn } from "@/lib/utils/tw.ts";
 import { isContractWallet } from "@/hooks/account/use-account.ts";
 import { useClusterPageParams } from "@/hooks/cluster/use-cluster-page-params.ts";
+import { useRegistrationContext } from "@/hooks/use-registration-context";
+import { ceremonyKindFor } from "@/lib/utils/dkg.ts";
+import ProofReshare from "@/app/routes/reshare-dkg/proof-reshare.tsx";
 
-const Reshare = () => {
+/** Today's resign and reshare (mainnet, and Hoodi before share proofs). */
+const LegacyReshare = () => {
   const context = useBulkActionContext();
   const operators = context.dkgReshareState.newOperators.length
     ? context.dkgReshareState.newOperators
@@ -82,6 +86,19 @@ const Reshare = () => {
       </Card>
     </Container>
   );
+};
+
+/**
+ * Resign and reshare follow the registration context: today's flow on
+ * mainnet and on Hoodi before the pause; with share proofs once a Hoodi
+ * deployment requires them, paused around the switch, and not offered while
+ * the network, wallet or registry cannot be confirmed.
+ */
+const Reshare = () => {
+  const registration = useRegistrationContext();
+  const kind = ceremonyKindFor(registration.result);
+  if (kind === "legacy") return <LegacyReshare />;
+  return <ProofReshare registration={registration} />;
 };
 
 export default Reshare;

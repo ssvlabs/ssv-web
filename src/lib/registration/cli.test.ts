@@ -1826,3 +1826,39 @@ describe("offline command page", () => {
     });
   });
 });
+
+// ---------------------------------------------------------------------------
+// Today's command is the same text on mainnet and on Hoodi before the pause:
+// a copy made in one of them must not count in the other
+// ---------------------------------------------------------------------------
+
+describe("command copy across contexts", () => {
+  beforeAll(async () => {
+    await loadFor("mac");
+  });
+
+  it("asks for a new copy when another context shows the same command text", () => {
+    const mainnet = okContext(PROD_MAINNET, "legacy");
+    const hoodi = okContext(PROD_HOODI, "legacy");
+    const onMainnet = targetOf(mainnet, ready(mainnet, 7));
+    const onHoodi = targetOf(hoodi, ready(hoodi, 7));
+    expect(onMainnet.kind).toBe("legacy");
+    expect(onHoodi.kind).toBe("legacy");
+    expect(onMainnet.contextKey).not.toBe(onHoodi.contextKey);
+    expect(onMainnet.nonce).toBe(onHoodi.nonce);
+    const operators = OPERATORS.slice(0, 4);
+    const shownOnMainnet = keyshares.ssvKeysCommandFor(
+      onMainnet,
+      operators,
+      "mac",
+    );
+    const shownOnHoodi = keyshares.ssvKeysCommandFor(onHoodi, operators, "mac");
+    expect(shownOnHoodi).toBe(shownOnMainnet);
+    expect(keyshares.offlineCommandKey(onHoodi, shownOnHoodi)).not.toBe(
+      keyshares.offlineCommandKey(onMainnet, shownOnMainnet),
+    );
+    expect(keyshares.offlineCommandKey(onHoodi, shownOnHoodi)).toBe(
+      keyshares.offlineCommandKey(onHoodi, shownOnMainnet),
+    );
+  });
+});

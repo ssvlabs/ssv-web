@@ -54,10 +54,13 @@ import {
   ceremonyInputsKey,
   ceremonyReducer,
   ceremonySigningMessage,
+  copyCeremonyCommand,
   decideCeremonyStep,
   initialCeremonyState,
+  parseCeremonySignature,
   ReshareSteps,
   verifyCeremonyProofs,
+  type CeremonyClipboard,
   type CeremonyEvent,
   type CeremonyRequest,
   type CeremonyRequestError,
@@ -67,7 +70,6 @@ import {
 import {
   checkPopDkgOperators,
   DKG_VERSIONS,
-  isFurtherCheckCurrent,
   type FurtherCheckResult,
   type PopDkgOperatorIssue,
 } from "@/lib/utils/keyshares.ts";
@@ -84,7 +86,9 @@ import type { Operator } from "@/types/api.ts";
  * proof release. Any change after signing asks for a new signature, and a
  * copy or Next acts only on what is still current when it takes effect: the
  * same signed request and inputs, a fresh account read with the same
- * nonce, a fresh operators' health reply and the command still shown.
+ * nonce, a fresh operators' health reply and the command still shown. For a
+ * copy that is when the browser's clipboard write has taken effect; a write
+ * that lands later than that is cleared again and does not count.
  */
 
 type Registration = ReturnType<typeof useRegistrationContext>;
@@ -169,6 +173,8 @@ const NOTICE = {
       ? "The command changed while it was being copied, so nothing was copied. Copy the command shown now."
       : "The command changed while it was being checked, so you cannot continue yet. Copy the command shown now.",
   clipboard: "The browser did not let the command be copied. Copy it again.",
+  notRemoved:
+    "The browser wrote the command to your clipboard only after its checks had expired and did not let it be removed: do not run what you have copied.",
 };
 
 const REQUEST_TEXT: Partial<Record<CeremonyRequestError["reason"], string>> = {
@@ -191,39 +197,23 @@ const requestNotice = (error: unknown) =>
   "This request cannot be signed for the selected cluster.";
 
 /**
- * Writes `text` to the clipboard once it resolves, as one write started by
- * the click, so the browser keeps it a user action while the checks are
- * made; when the text resolves to null nothing is written. A browser that
- * takes text only writes it later, and only while `stillCurrent` holds.
+ * The browser's clipboard: a ClipboardItem write whose text is given when the
+ * click's checks are in, where the browser has one, and text writes.
  */
-const writeClipboard = async (
-  text: Promise<string | null>,
-  stillCurrent: () => boolean,
-) => {
-  const blob = text.then((t) => {
-    if (t === null) throw new Error("not copied");
-    return new Blob([t], { type: "text/plain" });
-  });
-  blob.catch(() => undefined);
-  if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
-    try {
-      await navigator.clipboard.write([
-        new ClipboardItem({ "text/plain": blob }),
-      ]);
-      return true;
-    } catch {
-      // the text was refused, or this browser takes text only: below
-    }
-  }
-  const t = await text;
-  if (t === null || !stillCurrent()) return false;
-  try {
-    await navigator.clipboard.writeText(t);
-    return true;
-  } catch {
-    return false;
-  }
-};
+const browserClipboard = (): CeremonyClipboard => ({
+  ...(typeof ClipboardItem !== "undefined" && navigator.clipboard?.write
+    ? {
+        writeLater: (text: Promise<string>) => {
+          const blob = text.then((t) => new Blob([t], { type: "text/plain" }));
+          blob.catch(() => undefined);
+          return navigator.clipboard.write([
+            new ClipboardItem({ "text/plain": blob }),
+          ]);
+        },
+      }
+    : {}),
+  writeText: (text: string) => navigator.clipboard.writeText(text),
+});
 
 const unionOf = (a: Operator[], b: Operator[]) => {
   const all = new Map<number, Operator>();
@@ -443,6 +433,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
           request: signed.request,
           message: signed.message,
           signature: signed.signature,
+          signer: signed.signer,
         },
         os,
       );
@@ -560,7 +551,12 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         });
         return false;
       }
-      const next = send({ type: "signature", id: prepared.id, signature });
+      const next = send({
+        type: "signature",
+        id: prepared.id,
+        signature,
+        signer: check.signer,
+      });
       if (next.step.status !== "signed" || next.step.id !== prepared.id) {
         return false;
       }
@@ -603,9 +599,13 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasted, setPasted] = useState("");
   const submitPasted = useCallback(async () => {
-    const signature = pasted.trim() as Hex;
+    const signature = parseCeremonySignature(pasted);
     setPasteOpen(false);
     setPasted("");
+    if (!signature) {
+      setNotice({ text: NOTICE.signatureWrong });
+      return;
+    }
     setNotice(null);
     const s = stateRef.current;
     const current =
@@ -628,7 +628,8 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       started: { id: number; command: string },
     ): Promise<{
       decision: CeremonyStepDecision;
-      checked?: FurtherCheckResult;
+      /** Decides again on what is current now, with the same reads. */
+      atEffect: () => CeremonyStepDecision;
       operators?: OperatorsCheck;
     }> => {
       const ctx = contextRef.current;
@@ -654,20 +655,22 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         });
       const now = performance.now();
       const first = decide({ passed: true, receivedAt: now }, now);
-      if (first.action === "hold") return { decision: first };
+      if (first.action === "hold") {
+        return { decision: first, atEffect: () => first };
+      }
       // the operators' health is asked for once the account read is in, so
       // its reply is as new as it can be when the click takes effect
       const fresh = await health.readFresh(allOperators);
       const operators: OperatorsCheck = fresh.ok
         ? checkCeremonyOperators(allOperators, fresh.reply)
         : { ok: false, reason: "health-unavailable" };
-      const checked = {
+      const checked: FurtherCheckResult = {
         passed: operators.ok,
         receivedAt: fresh.ok ? fresh.receivedAt : performance.now(),
       };
       return {
         decision: decide(checked, performance.now()),
-        checked,
+        atEffect: () => decide(checked, performance.now()),
         operators,
       };
     },
@@ -728,34 +731,42 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     if (s.step.status !== "signed" || !shown) return;
     const click = ++copyClicks.current;
     const started = { id: s.step.id, command: shown };
-    let checked: FurtherCheckResult | undefined;
     let operators: OperatorsCheck | undefined;
+    let atEffect: (() => CeremonyStepDecision) | undefined;
     const decided = decideClick("copy", started).then((r) => {
-      checked = r.checked;
       operators = r.operators;
+      atEffect = r.atEffect;
       return r.decision;
     });
-    const written = await writeClipboard(
-      decided.then((d) => (d.action === "go" ? d.text : null)),
-      () =>
-        shownRef.current === started.command &&
-        (checked === undefined ||
-          isFurtherCheckCurrent(checked, performance.now())),
-    );
-    const d = await decided;
-    if (click !== copyClicks.current) return;
-    if (d.action === "go" && written) {
+    const outcome = await copyCeremonyCommand({
+      decided,
+      clipboard: browserClipboard(),
+      // called only once the click's decision is in
+      atEffect: () =>
+        atEffect ? atEffect() : { action: "hold", reason: "not-ready" },
+    });
+    // a write cleared after it took effect also clears what a later click
+    // copied meanwhile, so the page never shows Copied for an empty clipboard
+    const cleared =
+      outcome.status === "withdrawn" || outcome.status === "stuck";
+    if (click !== copyClicks.current && !cleared) return;
+    if (outcome.status === "copied") {
       setCopied(started.command);
       setNotice(null);
       return;
     }
     setCopied(null);
-    if (d.action === "go") {
+    if (outcome.status === "refused") {
       setNotice({ text: NOTICE.clipboard });
       return;
     }
-    setNotice(holdNotice(d, "copy", operators));
-    afterHold(d);
+    const notice = holdNotice(outcome.decision, "copy", operators);
+    setNotice(
+      outcome.status === "stuck" && notice
+        ? { ...notice, text: `${NOTICE.notRemoved} ${notice.text}` }
+        : notice,
+    );
+    afterHold(outcome.decision);
   }, [decideClick, holdNotice, afterHold, setCopied, setNotice]);
 
   const nextClicks = useRef(0);
@@ -764,11 +775,15 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     const shown = shownRef.current;
     if (s.step.status !== "signed" || !shown) return;
     const click = ++nextClicks.current;
-    const { decision: d, operators } = await decideClick("next", {
+    const decided = await decideClick("next", {
       id: s.step.id,
       command: shown,
     });
     if (click !== nextClicks.current) return;
+    // decided again at the moment the page goes on
+    const d =
+      decided.decision.action === "go" ? decided.atEffect() : decided.decision;
+    const { operators } = decided;
     if (d.action === "go") {
       setNotice(null);
       setProgress("remove");
@@ -1187,7 +1202,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
                   type="submit"
                   size="xl"
                   className="w-full"
-                  disabled={!/^0x([0-9a-fA-F]{2})+$/.test(pasted.trim())}
+                  disabled={parseCeremonySignature(pasted) === null}
                 >
                   Submit
                 </Button>

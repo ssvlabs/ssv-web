@@ -687,6 +687,46 @@ export const verifyCeremonyProofs = async (
   return { ok: true };
 };
 
+/**
+ * The longest owner signature a resign or reshare request carries: the
+ * ceremony tool refuses to send a request whose signature is longer.
+ */
+export const CEREMONY_SIGNATURE_MAX_BYTES = 2048;
+
+/** An account's own signature: one ECDSA signature. */
+const ACCOUNT_SIGNATURE_BYTES = 65;
+
+/**
+ * The length in bytes of `signature` when it is `0x` followed by whole bytes
+ * of hex, at least one and at most `CEREMONY_SIGNATURE_MAX_BYTES`; otherwise
+ * null.
+ */
+const signatureBytes = (signature: unknown) => {
+  if (
+    typeof signature !== "string" ||
+    !/^0x([0-9a-fA-F]{2})+$/.test(signature)
+  ) {
+    return null;
+  }
+  const bytes = (signature.length - 2) / 2;
+  return bytes <= CEREMONY_SIGNATURE_MAX_BYTES ? bytes : null;
+};
+
+/**
+ * Reads a signature as an owner pastes it: hex in either case, with or
+ * without a 0x prefix, surrounding blanks ignored. It takes what the ceremony
+ * tool takes (a whole number of bytes, at least one and at most
+ * `CEREMONY_SIGNATURE_MAX_BYTES`) and returns it as `0x` and the same digits;
+ * anything else is null. Whose signature it is (an account's 65 bytes, or
+ * any length a contract wallet accepts) is checked against the chain.
+ */
+export const parseCeremonySignature = (text: string): Hex | null => {
+  if (typeof text !== "string") return null;
+  const digits = text.trim().replace(/^0x/i, "");
+  const signature = `0x${digits}`;
+  return signatureBytes(signature) === null ? null : (signature as Hex);
+};
+
 export type CeremonySignatureCheck =
   | { ok: true; signer: "eoa" | "contract" }
   | { ok: false; reason: "malformed" | "wrong-signer" | "unavailable" };
@@ -701,8 +741,10 @@ const EIP1271_MAGIC = "0x1626ba7e";
 
 /**
  * Whether `signature` is the owner's signature of exactly `message`, as the
- * operators check it: an account's own signature, or, for a contract wallet,
- * the wallet's EIP-1271 answer for the message's EIP-191 hash.
+ * operators check it: an account's own 65-byte signature, or, for a contract
+ * wallet, the wallet's EIP-1271 answer for the message's EIP-191 hash, for a
+ * signature of any length the request can carry (the wallet decides its
+ * form).
  */
 export const checkCeremonySignature = async (
   {
@@ -712,12 +754,8 @@ export const checkCeremonySignature = async (
   }: { message: string; owner: Address; signature: Hex },
   chain: CeremonySignatureChain,
 ): Promise<CeremonySignatureCheck> => {
-  if (
-    typeof signature !== "string" ||
-    !/^0x([0-9a-fA-F]{2})+$/.test(signature)
-  ) {
-    return { ok: false, reason: "malformed" };
-  }
+  const bytes = signatureBytes(signature);
+  if (bytes === null) return { ok: false, reason: "malformed" };
   let code: Hex | undefined;
   try {
     code = await chain.getCode(owner);
@@ -725,7 +763,7 @@ export const checkCeremonySignature = async (
     return { ok: false, reason: "unavailable" };
   }
   if (!code || code === "0x") {
-    if (signature.length !== 2 + 65 * 2) {
+    if (bytes !== ACCOUNT_SIGNATURE_BYTES) {
       return { ok: false, reason: "malformed" };
     }
     try {
@@ -754,19 +792,29 @@ export const DKG_POP_IMAGE = `ssvlabs/ssv-dkg:v${DKG_VERSIONS.HOODI_POP}`;
 /**
  * The resign or reshare command for a signed request. It is given out only
  * for the request that was signed (the same message), with a well-formed
- * signature and usable endpoints for every operator it names.
+ * signature for its signer (an account's 65 bytes; a contract wallet's
+ * signature of any length the request can carry; an account's unless the
+ * signer is given as a contract) and usable endpoints for every operator it
+ * names. The signature goes to the tool as the same bytes, in plain hex.
  */
 export const ceremonyCommandFor = (
   {
     request,
     message,
     signature,
-  }: { request: CeremonyRequest; message: string; signature: Hex },
+    signer,
+  }: {
+    request: CeremonyRequest;
+    message: string;
+    signature: Hex;
+    signer?: "eoa" | "contract";
+  },
   os: ReturnType<typeof getOSName>,
 ) => {
+  const bytes = signatureBytes(signature);
   if (
-    typeof signature !== "string" ||
-    !/^0x([0-9a-fA-F]{2}){65,}$/.test(signature)
+    bytes === null ||
+    (signer !== "contract" && bytes !== ACCOUNT_SIGNATURE_BYTES)
   ) {
     refuseCeremony("signature", "The signature is not well formed");
   }
@@ -856,7 +904,12 @@ export type CeremonyStep =
   | { status: "empty" }
   | ({ status: "prepared" } & PreparedRequest)
   | ({ status: "awaiting" } & PreparedRequest)
-  | ({ status: "signed"; signature: Hex } & PreparedRequest);
+  | ({
+      status: "signed";
+      signature: Hex;
+      /** Whose signature it is, as the check found: a contract's may have any length. */
+      signer?: "eoa" | "contract";
+    } & PreparedRequest);
 
 export type CeremonyState = {
   /** Key of the inputs shown now. */
@@ -875,7 +928,12 @@ export type CeremonyEvent =
       message: string;
     }
   | { type: "request"; id: number }
-  | { type: "signature"; id: number; signature: Hex }
+  | {
+      type: "signature";
+      id: number;
+      signature: Hex;
+      signer?: "eoa" | "contract";
+    }
   | { type: "failed"; id: number }
   | { type: "reset" };
 
@@ -929,7 +987,12 @@ export const ceremonyReducer = (
       }
       return {
         ...state,
-        step: { ...step, status: "signed", signature: event.signature },
+        step: {
+          ...step,
+          status: "signed",
+          signature: event.signature,
+          ...(event.signer ? { signer: event.signer } : {}),
+        },
       };
     case "failed":
       if (step.status !== "awaiting" || step.id !== event.id) return state;
@@ -1010,6 +1073,92 @@ export const decideCeremonyStep = ({
     return hold("not-copied");
   }
   return { action: "go", text: started.command };
+};
+
+/** The browser's clipboard, as a copy of the signed command uses it. */
+export type CeremonyClipboard = {
+  /**
+   * Writes text given later, as one write started by the click, so the
+   * browser keeps it a user action while the click's checks are made
+   * (a ClipboardItem write); absent when the browser takes text only. It
+   * rejects when the text is not given or the browser refuses the write.
+   */
+  writeLater?: (text: Promise<string>) => Promise<void>;
+  writeText: (text: string) => Promise<void>;
+};
+
+type CeremonyHold = Extract<CeremonyStepDecision, { action: "hold" }>;
+
+export type CeremonyCopyOutcome =
+  /** The command is on the clipboard and everything was current when it got there. */
+  | { status: "copied" }
+  /** Nothing was written: the click held before the write. */
+  | { status: "held"; decision: CeremonyHold }
+  /** The browser refused the write. */
+  | { status: "refused" }
+  /**
+   * The write took effect when something the copy acts on was no longer
+   * current; the clipboard was cleared again.
+   */
+  | { status: "withdrawn"; decision: CeremonyHold }
+  /** As withdrawn, but the browser refused to clear the clipboard. */
+  | { status: "stuck"; decision: CeremonyHold };
+
+/**
+ * Copies the signed command for one click. `decided` is the click's
+ * decision (made once its checks are in); `atEffect` decides again on what
+ * is current at the moment it is called. The browser chooses when a
+ * clipboard write takes effect, so the copy counts only if `atEffect` still
+ * goes once the write has taken effect, on either path: the ClipboardItem
+ * write started by the click (its text given when the decision is in), or a
+ * text-only write (decided again before it starts, too). A write that took
+ * effect too late is cleared at once, so the command does not stay on the
+ * clipboard.
+ */
+export const copyCeremonyCommand = async ({
+  decided,
+  clipboard,
+  atEffect,
+}: {
+  decided: Promise<CeremonyStepDecision>;
+  clipboard: CeremonyClipboard;
+  atEffect: () => CeremonyStepDecision;
+}): Promise<CeremonyCopyOutcome> => {
+  const afterWrite = async (): Promise<CeremonyCopyOutcome> => {
+    const now = atEffect();
+    if (now.action === "go") return { status: "copied" };
+    try {
+      await clipboard.writeText("");
+      return { status: "withdrawn", decision: now };
+    } catch {
+      return { status: "stuck", decision: now };
+    }
+  };
+  if (clipboard.writeLater) {
+    const text = decided.then((d) => {
+      if (d.action !== "go") throw new Error("not copied");
+      return d.text;
+    });
+    text.catch(() => undefined);
+    let written = false;
+    try {
+      await clipboard.writeLater(text);
+      written = true;
+    } catch {
+      // held, refused, or a browser that takes text only: below
+    }
+    if (written) return afterWrite();
+  }
+  const d = await decided;
+  if (d.action !== "go") return { status: "held", decision: d };
+  const before = atEffect();
+  if (before.action !== "go") return { status: "held", decision: before };
+  try {
+    await clipboard.writeText(d.text);
+  } catch {
+    return { status: "refused" };
+  }
+  return afterWrite();
 };
 
 /**

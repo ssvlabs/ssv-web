@@ -20,14 +20,15 @@ import { NavigateBackBtn } from "@/components/ui/navigate-back-btn";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useRegistrationContext } from "@/hooks/use-registration-context";
 import { readRegistrationAccount } from "@/lib/registration/context-account";
+import type { AccountReadResult } from "@/lib/registration/context-account";
 import type {
-  CommandCopyDecision,
   OfflineCommandTarget,
   OfflineCommandTargetResult,
+  OfflineStepDecision,
 } from "@/lib/utils/keyshares";
 import {
   checkPopDkgOperators,
-  decideCommandCopy,
+  decideOfflineStep,
   offlineCommandKey,
   resolveOfflineCommandTarget,
 } from "@/lib/utils/keyshares";
@@ -35,9 +36,13 @@ import {
 /**
  * Writes the text once it is known. The write is started inside the click, so
  * the browser keeps it a user action while the account is read again; when
- * the text turns out to be null, nothing is written.
+ * the text turns out to be null, nothing is written. A browser that takes
+ * text only writes it later, and only while `stillShown` holds.
  */
-const writeClipboard = async (text: Promise<string | null>) => {
+const writeClipboard = async (
+  text: Promise<string | null>,
+  stillShown: () => boolean,
+) => {
   const blob = text.then((t) => {
     if (t === null) throw new Error("not copied");
     return new Blob([t], { type: "text/plain" });
@@ -54,7 +59,7 @@ const writeClipboard = async (text: Promise<string | null>) => {
     }
   }
   const t = await text;
-  if (t === null) return false;
+  if (t === null || !stillShown()) return false;
   try {
     await navigator.clipboard.writeText(t);
     return true;
@@ -72,20 +77,67 @@ export type OfflineCommandState = {
   kind: OfflineCommandTarget["kind"] | null;
   /** Key of the command whose copy still counts, if any. */
   copiedKey: string | null;
-  /** Why the last copy click copied nothing. */
-  notice: Exclude<CommandCopyDecision, { action: "copy" }>["reason"] | null;
+  /** Why the last copy or Next click did nothing, in the owner's words. */
+  notice: string | null;
   /**
    * Copies the shown command after a fresh account read. `ready`, when
    * given, is a further check made at the same moment; the command is copied
-   * only when it resolves true.
+   * only when it resolves true, and only if the page still shows the same
+   * command once both are in.
    */
   copy: (
     target: OfflineCommandTarget,
     command: string,
     ready?: () => Promise<boolean>,
   ) => Promise<void>;
+  /**
+   * For Next on a proof command: the same fresh checks as a copy, made at
+   * the click. Resolves true when the page may go on: the checks passed and
+   * the page still shows the command that was copied.
+   */
+  next: (
+    target: OfflineCommandTarget,
+    command: string,
+    ready?: () => Promise<boolean>,
+  ) => Promise<boolean>;
+  /**
+   * The page says which command it shows now (its `offlineCommandKey`, null
+   * for none), so that a copy or Next whose checks are still out can tell.
+   */
+  show: (key: string | null) => void;
   retry: () => void;
 };
+
+type HoldReason = Extract<OfflineStepDecision, { action: "hold" }>["reason"];
+
+/** What the owner is told when a copy or a Next click did nothing. */
+const noticeFor = (reason: HoldReason, at: "copy" | "next") => {
+  switch (reason) {
+    case "unavailable":
+      return at === "copy"
+        ? "We could not confirm your account nonce, so nothing was copied. Try again."
+        : "We could not confirm your account nonce, so you cannot continue yet. Try again.";
+    case "context-changed":
+    case "nonce-changed":
+      return at === "copy"
+        ? "Your account nonce changed, so the command was updated and nothing was copied. Copy the new command."
+        : "Your account nonce changed since the copy, so the command was updated. Copy the new command and run it instead of the earlier one.";
+    case "changed":
+    case "not-copied":
+      return at === "copy"
+        ? "The command changed while it was being copied, so nothing was copied. Copy the command shown now."
+        : "The command changed while it was being checked, so you cannot continue yet. Copy the command shown now.";
+    default:
+      // the further check shows its own notice
+      return null;
+  }
+};
+
+/** Whether a refused click calls for reading the account again. */
+const readsAccountAgain = (reason: HoldReason) =>
+  reason === "unavailable" ||
+  reason === "context-changed" ||
+  reason === "nonce-changed";
 
 /**
  * The registration context the offline commands are made for, with an
@@ -122,11 +174,41 @@ const useOfflineCommand = (): OfflineCommandState => {
     account: registration.account,
   });
 
-  const [copied, setCopied] = useState<string | null>(null);
-  const [notice, setNotice] = useState<OfflineCommandState["notice"]>(null);
+  // The command the page shows now and the one whose copy counts, read when
+  // the checks of a copy or Next click are in (the owner may have changed an
+  // input meanwhile).
+  const shownRef = useRef<string | null>(null);
+  const show = useCallback((key: string | null) => {
+    shownRef.current = key;
+  }, []);
+  const [copied, setCopiedState] = useState<string | null>(null);
+  const copiedRef = useRef<string | null>(null);
+  const setCopied = useCallback((key: string | null) => {
+    copiedRef.current = key;
+    setCopiedState(key);
+  }, []);
+  const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => setNotice(null), [contextKey]);
+  // only the latest click of each kind updates the page
+  const copyClicks = useRef(0);
+  const nextClicks = useRef(0);
 
   const result = registration.result;
+  /** The account read and the further check for one click, made at once. */
+  const checkNow = useCallback(
+    (ready?: () => Promise<boolean>) => {
+      const account: Promise<AccountReadResult> = result.ok
+        ? readRegistrationAccount(result.context, {
+            isCurrent: (c) => contextKeyRef.current === c.key,
+          }).catch(() => ({ ok: false, reason: "unavailable" }) as const)
+        : Promise.resolve({ ok: false, reason: "context-changed" } as const);
+      const allowed = ready
+        ? ready().catch(() => false)
+        : Promise.resolve(true);
+      return Promise.all([account, allowed]);
+    },
+    [result],
+  );
   const copy = useCallback(
     async (
       target: OfflineCommandTarget,
@@ -134,32 +216,68 @@ const useOfflineCommand = (): OfflineCommandState => {
       ready?: () => Promise<boolean>,
     ) => {
       if (!result.ok || result.context.key !== target.contextKey) return;
-      const decision = readRegistrationAccount(result.context, {
-        isCurrent: (c) => contextKeyRef.current === c.key,
-      }).then((fresh) => decideCommandCopy({ target, command }, fresh));
-      const allowed = ready
-        ? ready().catch(() => false)
-        : Promise.resolve(true);
-      const both = Promise.all([decision, allowed]);
-      const written = await writeClipboard(
-        both.then(([d, ok]) => (d.action === "copy" && ok ? d.text : null)),
+      const click = ++copyClicks.current;
+      const key = offlineCommandKey(target, command);
+      const decided = checkNow(ready).then(([account, ok]) =>
+        decideOfflineStep({
+          effect: "copy",
+          started: { target, command },
+          shownNow: shownRef.current,
+          copiedNow: copiedRef.current,
+          account,
+          ready: ok,
+        }),
       );
-      const [d, ok] = await both;
-      if (d.action === "copy" && ok && written) {
-        setCopied(offlineCommandKey(target, command));
+      const written = await writeClipboard(
+        decided.then((d) => (d.action === "go" ? d.text : null)),
+        () => shownRef.current === key,
+      );
+      const d = await decided;
+      if (click !== copyClicks.current) return;
+      if (d.action === "go" && written) {
+        setCopied(key);
         setNotice(null);
         return;
       }
       setCopied(null);
-      if (d.action === "copy" && !ok) {
-        // the further check refused; its own notice says why
-        setNotice(null);
+      if (d.action === "go") {
+        // the browser refused the write
+        setNotice(noticeFor("unavailable", "copy"));
+        void requestAccount();
         return;
       }
-      setNotice(d.action === "copy" ? "unavailable" : d.reason);
-      void requestAccount();
+      setNotice(noticeFor(d.reason, "copy"));
+      if (readsAccountAgain(d.reason)) void requestAccount();
     },
-    [result, requestAccount],
+    [result, checkNow, requestAccount, setCopied],
+  );
+  const next = useCallback(
+    async (
+      target: OfflineCommandTarget,
+      command: string,
+      ready?: () => Promise<boolean>,
+    ) => {
+      if (!result.ok || result.context.key !== target.contextKey) return false;
+      const click = ++nextClicks.current;
+      const [account, ok] = await checkNow(ready);
+      if (click !== nextClicks.current) return false;
+      const d = decideOfflineStep({
+        effect: "next",
+        started: { target, command },
+        shownNow: shownRef.current,
+        copiedNow: copiedRef.current,
+        account,
+        ready: ok,
+      });
+      if (d.action === "go") {
+        setNotice(null);
+        return true;
+      }
+      setNotice(noticeFor(d.reason, "next"));
+      if (readsAccountAgain(d.reason)) void requestAccount();
+      return false;
+    },
+    [result, checkNow, requestAccount],
   );
   const retry = useCallback(() => void requestAccount(), [requestAccount]);
 
@@ -170,7 +288,16 @@ const useOfflineCommand = (): OfflineCommandState => {
         ? "pop"
         : "legacy";
 
-  return { resolved, kind, copiedKey: copied, notice, copy, retry };
+  return {
+    resolved,
+    kind,
+    copiedKey: copied,
+    notice,
+    copy,
+    next,
+    show,
+    retry,
+  };
 };
 
 /** Why there is no command now, in the owner's terms. */
@@ -274,35 +401,40 @@ export const DistributeOffline: FC = () => {
     isPop && (operators.isLoading || health.isLoading || health.isFetching);
 
   // The health reply above may be old by the time the owner copies the proof
-  // ceremony command. The copy therefore asks the health service again for
-  // exactly the operators in the command and copies only when that reply is
-  // healthy for all of them. When the service gives no reply, the command
-  // waits behind a notice with Retry (the form keeps what was entered).
+  // ceremony command or goes on with Next. Both therefore ask the health
+  // service again for exactly the operators in the command and act only when
+  // that reply is healthy for all of them. When the service gives no reply,
+  // the command waits behind a notice with Retry (the form keeps what was
+  // entered).
   const operatorsKey = JSON.stringify(
     shownOperators.map(({ id, dkg_address }) => [id, dkg_address]),
   );
   const [healthHold, setHealthHold] = useState<{
     operatorsKey: string;
     checking: boolean;
+    at: "copy" | "next";
   } | null>(null);
   const held = healthHold?.operatorsKey === operatorsKey ? healthHold : null;
-  const confirmOperatorsNow = async () => {
+  const confirmOperatorsNow = (at: "copy" | "next") => async () => {
     const fresh = await health.readFresh(shownOperators);
     if (!fresh.ok) {
-      setHealthHold({ operatorsKey, checking: false });
+      setHealthHold({ operatorsKey, checking: false, at });
       return false;
     }
     return checkPopDkgOperators(shownOperators, fresh.reply).ok;
   };
   const retryOperatorsCheck = async () => {
-    setHealthHold({ operatorsKey, checking: true });
+    const at = held?.at ?? "copy";
+    setHealthHold({ operatorsKey, checking: true, at });
     const fresh = await health.readFresh(shownOperators);
-    setHealthHold(fresh.ok ? null : { operatorsKey, checking: false });
+    setHealthHold(fresh.ok ? null : { operatorsKey, checking: false, at });
   };
   const popOffline: OfflineCommandState = {
     ...offline,
     copy: (target, command) =>
-      offline.copy(target, command, confirmOperatorsNow),
+      offline.copy(target, command, confirmOperatorsNow("copy")),
+    next: (target, command) =>
+      offline.next(target, command, confirmOperatorsNow("next")),
   };
 
   // While the account is read again, the instructions stay on the page (with
@@ -414,8 +546,9 @@ export const DistributeOffline: FC = () => {
           ) : (
             <Alert variant="error">
               <AlertDescription className="flex items-center justify-between gap-4">
-                We could not check the selected operators&apos; DKG nodes, so
-                nothing was copied. Try again in a moment.
+                {held.at === "copy"
+                  ? "We could not check the selected operators' DKG nodes, so nothing was copied. Try again in a moment."
+                  : "We could not check the selected operators' DKG nodes, so you cannot continue yet. Try again in a moment."}
                 <Button
                   size="sm"
                   variant="secondary"

@@ -584,3 +584,57 @@ export const decideCommandCopy = (
   }
   return { action: "copy", text: shown.command };
 };
+
+export type OfflineStepInput = {
+  /** What the click acts on: the clipboard write, or going on to the next step. */
+  effect: "copy" | "next";
+  /** The command shown when the owner clicked. */
+  started: { target: OfflineCommandTarget; command: string };
+  /** Key of the command the page shows now (`offlineCommandKey`), null for none. */
+  shownNow: string | null;
+  /** Key of the command whose copy counts now, if any. */
+  copiedNow: string | null;
+  /** The account read made for this click. */
+  account: AccountReadResult;
+  /** Whether the further check made for this click passed (true when none). */
+  ready: boolean;
+};
+
+export type OfflineStepDecision =
+  | { action: "go"; text: string }
+  | {
+      action: "hold";
+      reason:
+        | Extract<CommandCopyDecision, { action: "refresh" }>["reason"]
+        | "not-ready"
+        | "changed"
+        | "not-copied";
+    };
+
+/**
+ * Whether a copy or a Next may take effect now that the checks made for the
+ * click are in. They take a moment, and meanwhile the owner may have changed
+ * the operators, the system or another input, or a later read may have
+ * changed the command; then the page shows another command (or none) and
+ * nothing happens. Next also needs the shown command to be the one copied.
+ */
+export const decideOfflineStep = ({
+  effect,
+  started,
+  shownNow,
+  copiedNow,
+  account,
+  ready,
+}: OfflineStepInput): OfflineStepDecision => {
+  const decision = decideCommandCopy(started, account);
+  if (decision.action !== "copy") {
+    return { action: "hold", reason: decision.reason };
+  }
+  if (!ready) return { action: "hold", reason: "not-ready" };
+  const key = offlineCommandKey(started.target, started.command);
+  if (shownNow !== key) return { action: "hold", reason: "changed" };
+  if (effect === "next" && copiedNow !== key) {
+    return { action: "hold", reason: "not-copied" };
+  }
+  return { action: "go", text: decision.text };
+};

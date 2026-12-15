@@ -1,4 +1,4 @@
-import { type FC, type ReactNode } from "react";
+import { type FC, type ReactNode, useLayoutEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Text } from "@/components/ui/text";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -85,12 +85,29 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
       return { error: (error as { reason?: string }).reason ?? "invalid" };
     }
   })();
-  const copied =
-    built.command !== undefined &&
-    target !== null &&
-    offline.copiedKey === offlineCommandKey(target, built.command);
+  const shownKey =
+    built.command !== undefined && target !== null
+      ? offlineCommandKey(target, built.command)
+      : null;
+  const copied = shownKey !== null && offline.copiedKey === shownKey;
+  const { show } = offline;
+  useLayoutEffect(() => {
+    show(shownKey);
+    return () => show(null);
+  }, [show, shownKey]);
 
-  const submit = form.handleSubmit((data) => {
+  // Next on a proof command checks again, at the click, what the copy
+  // checked: the account and the operators' DKG nodes
+  const [checkingNext, setCheckingNext] = useState(false);
+  const submit = form.handleSubmit(async (data) => {
+    if (target?.kind === "pop") {
+      if (built.command === undefined) return;
+      setCheckingNext(true);
+      const ok = await offline
+        .next(target, built.command)
+        .finally(() => setCheckingNext(false));
+      if (!ok) return;
+    }
     useRegisterValidatorContext.state.dkgCeremonyState.validatorsAmount =
       data.validators;
     useRegisterValidatorContext.state.dkgCeremonyState.withdrawalAddress =
@@ -197,11 +214,7 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
             )}
             {offline.notice && (
               <Alert variant="warning">
-                <AlertDescription>
-                  {offline.notice === "unavailable"
-                    ? "We could not confirm your account nonce, so nothing was copied. Try again."
-                    : "Your account nonce changed, so the command was updated and nothing was copied. Copy the new command."}
-                </AlertDescription>
+                <AlertDescription>{offline.notice}</AlertDescription>
               </Alert>
             )}
             {canGenerateCMD && !target && pending}
@@ -286,10 +299,16 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
               </div>
             )}
 
+            {checkingNext && (
+              <Text variant="body-2-medium">
+                Checking the selected operators&apos; DKG nodes and your account
+                nonce…
+              </Text>
+            )}
             <Button
               size="xl"
               className="w-full"
-              disabled={!copied}
+              disabled={!copied || checkingNext}
               type="submit"
             >
               Next

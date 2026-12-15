@@ -1,9 +1,10 @@
-import type { FC } from "react";
+import type { FC, MouseEvent } from "react";
+import { useLayoutEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Text } from "@/components/ui/text";
 import { Tooltip } from "@/components/ui/tooltip";
 import { Alert, AlertDescription } from "@/components/ui/alert";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { getOSName, OSName } from "@/lib/utils/os";
 import type { OfflineCommandTarget } from "@/lib/utils/keyshares";
 import {
@@ -39,9 +40,29 @@ export const SSVKeysInstructions: FC<SSVKeysInstructionsProps> = ({
   const isPop = target.kind === "pop";
   const built = commandFor(target, operators);
   const cmd = built.command ?? "";
-  const copied =
-    built.command !== undefined &&
-    offline.copiedKey === offlineCommandKey(target, cmd);
+  const shownKey =
+    built.command !== undefined ? offlineCommandKey(target, cmd) : null;
+  const copied = shownKey !== null && offline.copiedKey === shownKey;
+  const { show } = offline;
+  useLayoutEffect(() => {
+    show(shownKey);
+    return () => show(null);
+  }, [show, shownKey]);
+
+  // Next on a proof command reads the account again at the click, as the
+  // copy did, and goes on only for the command that is shown and copied
+  const navigate = useNavigate();
+  const [checkingNext, setCheckingNext] = useState(false);
+  const goNext = async () => {
+    if (built.command === undefined) return;
+    setCheckingNext(true);
+    const ok = await offline
+      .next(target, built.command)
+      .finally(() => setCheckingNext(false));
+    if (!ok) return;
+    useRegisterValidatorContext.state.keysharesFile.files = null;
+    navigate("../keyshares");
+  };
 
   if (built.error) {
     return (
@@ -81,11 +102,7 @@ export const SSVKeysInstructions: FC<SSVKeysInstructionsProps> = ({
       <li>Run the tool with the following command:</li>
       {offline.notice && (
         <Alert variant="warning">
-          <AlertDescription>
-            {offline.notice === "unavailable"
-              ? "We could not confirm your account nonce, so nothing was copied. Try again."
-              : "Your account nonce changed, so the command was updated and nothing was copied. Copy the new command."}
-          </AlertDescription>
+          <AlertDescription>{offline.notice}</AlertDescription>
         </Alert>
       )}
       <div className="flex bg-gray-700 text-gray-50 text-sm p-4 py-2 pr-2 rounded-lg items-center gap-4">
@@ -106,16 +123,24 @@ export const SSVKeysInstructions: FC<SSVKeysInstructionsProps> = ({
           )}
         </Button>
       </div>
+      {checkingNext && (
+        <Text variant="body-2-medium">Checking your account nonce…</Text>
+      )}
       <Tooltip content={copied ? undefined : "First, copy the command above"}>
         <Button
           as={Link}
-          onClick={() =>
-            (useRegisterValidatorContext.state.keysharesFile.files = null)
-          }
+          onClick={(event: MouseEvent) => {
+            if (isPop) {
+              event.preventDefault();
+              void goNext();
+              return;
+            }
+            useRegisterValidatorContext.state.keysharesFile.files = null;
+          }}
           to="../keyshares"
           size="xl"
           className="w-full"
-          disabled={!copied}
+          disabled={!copied || checkingNext}
         >
           Next
         </Button>

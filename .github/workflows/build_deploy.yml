@@ -16,19 +16,21 @@ jobs:
       pull-requests: write
     runs-on: ubuntu-latest
 
+    # Hoodi is temporarily removed from PROD_SSV_NETWORKS (app.ssv.network and
+    # preview.app.ssv.network) until the web app supports the Glamsterdam fork.
+    # To restore it, add this entry back after the mainnet one:
     # {
-    #   \"networkId\": 1,
+    #   \"networkId\": 560048,
     #   \"apiVersion\": \"v4\",
-    #   \"apiNetwork\": \"mainnet\",
+    #   \"apiNetwork\": \"hoodi\",
     #   \"api\": \"https://api.ssv.network/api\",
-    #   \"explorerUrl\": \"https://explorer.ssv.network\",
-    #   \"insufficientBalanceUrl\": \"https://coinmarketcap.com/currencies/ssv-network/#Markets\",
-    #   \"googleTagSecret\": \"${{ secrets.PROD_GOOGLE_TAG_SECRET }}\",
-    #   \"distributionContract\": \"${{ secrets.PROD_DISTRIBUTION_CONTRACT_ADDRESS_MAINNET }}\",
-    #   \"tokenAddress\": \"0x9D65fF81a3c488d585bBfb0Bfe3c7707c7917f54\",
-    #   \"setterContractAddress\": \"0xDD9BC35aE942eF0cFa76930954a156B3fF30a4E1\",
-    #   \"getterContractAddress\": \"0xafE830B6Ee262ba11cce5F32fDCd760FFE6a66e4\"
-    # },
+    #   \"explorerUrl\": \"https://explorer.ssv.network/\",
+    #   \"insufficientBalanceUrl\": \"https://faucet.ssv.network\",
+    #   \"googleTagSecret\": \"${{ secrets.STAGE_GOOGLE_TAG_SECRET }}\",
+    #   \"tokenAddress\": \"0x9F5d4Ec84fC4785788aB44F9de973cF34F7A038e\",
+    #   \"setterContractAddress\": \"0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2\",
+    #   \"getterContractAddress\": \"0x1CF2b0faf2137CeEfC308D79b0f5ed5EF8025D64\"
+    # }
     env:
       STAGE_SETTER_CONTRACT_ADDRESS: "0xc07B3E9671f884FDa67E1e7D43d952E0e1369fd8"
       STAGE_GETTER_CONTRACT_ADDRESS: "0x3234e84b7d1eE1AF8b586E26814d4e268336D142"
@@ -46,19 +48,7 @@ jobs:
              \"tokenAddress\": \"0x9D65fF81a3c488d585bBfb0Bfe3c7707c7917f54\",
              \"setterContractAddress\": \"0xDD9BC35aE942eF0cFa76930954a156B3fF30a4E1\",
              \"getterContractAddress\": \"0xafE830B6Ee262ba11cce5F32fDCd760FFE6a66e4\"
-          },
-          {
-            \"networkId\": 560048,
-            \"apiVersion\": \"v4\",
-            \"apiNetwork\": \"hoodi\",  
-            \"api\": \"https://api.ssv.network/api\",
-            \"explorerUrl\": \"https://explorer.ssv.network/\",
-            \"insufficientBalanceUrl\": \"https://faucet.ssv.network\",
-            \"googleTagSecret\": \"${{ secrets.STAGE_GOOGLE_TAG_SECRET }}\",
-            \"tokenAddress\": \"0x9F5d4Ec84fC4785788aB44F9de973cF34F7A038e\",
-            \"setterContractAddress\": \"0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2\",
-            \"getterContractAddress\": \"0x1CF2b0faf2137CeEfC308D79b0f5ed5EF8025D64\"
-           }
+          }
         ]
 
     steps:

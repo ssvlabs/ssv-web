@@ -2,7 +2,7 @@ import { isAddress } from "viem";
 import { useChainId } from "wagmi";
 import { z } from "zod";
 
-import { config, hoodi } from "@/wagmi/config";
+import { config } from "@/wagmi/config";
 import { getAccount, getChainId } from "@wagmi/core";
 import { useAccount } from "@/hooks/account/use-account";
 
@@ -44,11 +44,16 @@ Invalid network schema in VITE_SSV_NETWORKS environment variable:
   );
 }
 
+// Network used while no wallet is connected: the first configured one, so it
+// always exists in VITE_SSV_NETWORKS and matches the network switcher label.
+const defaultNetworkId = networks[0].networkId;
+
 export const getSSVNetworkDetails = (chainId?: number) => {
   const _chainId = chainId ?? getChainId(config);
   const { isConnected } = getAccount(config);
   return networks.find(
-    (network) => network.networkId === (isConnected ? _chainId : hoodi.id),
+    (network) =>
+      network.networkId === (isConnected ? _chainId : defaultNetworkId),
   )!;
 };
 
@@ -57,6 +62,7 @@ export const useSSVNetworkDetails = () => {
   const chainId = useChainId();
 
   return import.meta.env.VITE_SSV_NETWORKS.find(
-    (network) => network.networkId === (isConnected ? chainId : hoodi.id),
+    (network) =>
+      network.networkId === (isConnected ? chainId : defaultNetworkId),
   )!;
 };

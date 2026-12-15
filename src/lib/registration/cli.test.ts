@@ -1862,3 +1862,158 @@ describe("command copy across contexts", () => {
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// A copy or a Next takes effect only when its fresh checks are in: by then the
+// owner may have changed the operators, the system or another input, so the
+// page shows another command (or none) than the one the click was made for
+// ---------------------------------------------------------------------------
+
+describe("copy and Next after their fresh checks", () => {
+  beforeAll(async () => {
+    await loadFor("mac");
+  });
+
+  const freshRead = (
+    result: ContextExports.ContextResult,
+    nonce: number,
+  ): AccountExports.AccountReadResult => ({
+    ok: true,
+    contextKey: result.ok ? result.context.key : "",
+    owner: result.ok ? result.context.owner : OWNER_A,
+    nonce,
+    exists: true,
+  });
+
+  const shownFor = (os: "mac" | "windows", count = 4) => {
+    const result = okContext(STAGE_HOODI, "pop");
+    const target = targetOf(result, ready(result, 65536));
+    const command = keyshares.dkgInitCommandFor(target, {
+      operators: OPERATORS.slice(0, count),
+      withdrawalAddress: WITHDRAWAL,
+      validatorsCount: 1,
+      os,
+    });
+    return {
+      result,
+      target,
+      command,
+      key: keyshares.offlineCommandKey(target, command),
+    };
+  };
+
+  it("copies the command when the page still shows it and every fresh check passed", () => {
+    const a = shownFor("mac");
+    expect(
+      keyshares.decideOfflineStep({
+        effect: "copy",
+        started: { target: a.target, command: a.command },
+        shownNow: a.key,
+        copiedNow: null,
+        account: freshRead(a.result, 65536),
+        ready: true,
+      }),
+    ).toEqual({ action: "go", text: a.command });
+  });
+
+  it("copies nothing when the page shows another command or none by the time the checks are in", () => {
+    const a = shownFor("mac");
+    const otherSystem = shownFor("windows");
+    const otherOperators = shownFor("mac", 7);
+    for (const shownNow of [otherSystem.key, otherOperators.key, null]) {
+      expect(
+        keyshares.decideOfflineStep({
+          effect: "copy",
+          started: { target: a.target, command: a.command },
+          shownNow,
+          copiedNow: null,
+          account: freshRead(a.result, 65536),
+          ready: true,
+        }),
+      ).toEqual({ action: "hold", reason: "changed" });
+    }
+  });
+
+  it("copies nothing when a further check made at the click did not pass", () => {
+    const a = shownFor("mac");
+    expect(
+      keyshares.decideOfflineStep({
+        effect: "copy",
+        started: { target: a.target, command: a.command },
+        shownNow: a.key,
+        copiedNow: null,
+        account: freshRead(a.result, 65536),
+        ready: false,
+      }),
+    ).toEqual({ action: "hold", reason: "not-ready" });
+  });
+
+  it("gives the account read's reason first when the nonce or context moved", () => {
+    const a = shownFor("mac");
+    const other = okContext(STAGE_HOODI, "pop", OWNER_B);
+    expect(
+      keyshares.decideOfflineStep({
+        effect: "next",
+        started: { target: a.target, command: a.command },
+        shownNow: null,
+        copiedNow: a.key,
+        account: freshRead(a.result, 65537),
+        ready: true,
+      }),
+    ).toEqual({ action: "hold", reason: "nonce-changed" });
+    expect(
+      keyshares.decideOfflineStep({
+        effect: "next",
+        started: { target: a.target, command: a.command },
+        shownNow: a.key,
+        copiedNow: a.key,
+        account: freshRead(other, 65536),
+        ready: true,
+      }),
+    ).toEqual({ action: "hold", reason: "context-changed" });
+    expect(
+      keyshares.decideOfflineStep({
+        effect: "copy",
+        started: { target: a.target, command: a.command },
+        shownNow: a.key,
+        copiedNow: null,
+        account: { ok: false, reason: "unavailable" },
+        ready: true,
+      }),
+    ).toEqual({ action: "hold", reason: "unavailable" });
+  });
+
+  it("lets Next continue only for the command that is shown and was copied, after fresh checks", () => {
+    const a = shownFor("mac");
+    const b = shownFor("windows");
+    const next = (
+      over: Partial<KeysharesExports.OfflineStepInput>,
+    ): KeysharesExports.OfflineStepDecision =>
+      keyshares.decideOfflineStep({
+        effect: "next",
+        started: { target: a.target, command: a.command },
+        shownNow: a.key,
+        copiedNow: a.key,
+        account: freshRead(a.result, 65536),
+        ready: true,
+        ...over,
+      });
+    expect(next({})).toEqual({ action: "go", text: a.command });
+    expect(next({ copiedNow: null })).toEqual({
+      action: "hold",
+      reason: "not-copied",
+    });
+    expect(next({ copiedNow: b.key })).toEqual({
+      action: "hold",
+      reason: "not-copied",
+    });
+    expect(next({ shownNow: b.key, copiedNow: b.key })).toEqual({
+      action: "hold",
+      reason: "changed",
+    });
+    expect(next({ ready: false })).toEqual({
+      action: "hold",
+      reason: "not-ready",
+    });
+  });
+});

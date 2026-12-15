@@ -585,6 +585,39 @@ export const decideCommandCopy = (
   return { action: "copy", text: shown.command };
 };
 
+/**
+ * How long the reply of a further check made for a click (the operators' DKG
+ * health) counts as current after it arrives. A copy or Next acts on it only
+ * within this time, measured when the click takes effect.
+ */
+export const FURTHER_CHECK_FRESH_MS = 10_000;
+
+/**
+ * A further check made for one click: whether it passed, and when its reply
+ * arrived, in milliseconds on the clock the effect time is read from.
+ */
+export type FurtherCheckResult = { passed: boolean; receivedAt: number };
+
+const receivedWithin = (receivedAt: number, at: number | undefined) =>
+  at !== undefined &&
+  Number.isFinite(receivedAt) &&
+  Number.isFinite(at) &&
+  at >= receivedAt &&
+  at - receivedAt <= FURTHER_CHECK_FRESH_MS;
+
+/**
+ * Whether a further check still counts at the moment `at`: it passed and its
+ * reply is no older than `FURTHER_CHECK_FRESH_MS`. A plain boolean is a check
+ * without a reply that can age (true when no check was asked for).
+ */
+export const isFurtherCheckCurrent = (
+  check: boolean | FurtherCheckResult,
+  at: number | undefined,
+) =>
+  typeof check === "boolean"
+    ? check
+    : check.passed && receivedWithin(check.receivedAt, at);
+
 export type OfflineStepInput = {
   /** What the click acts on: the clipboard write, or going on to the next step. */
   effect: "copy" | "next";
@@ -596,8 +629,18 @@ export type OfflineStepInput = {
   copiedNow: string | null;
   /** The account read made for this click. */
   account: AccountReadResult;
-  /** Whether the further check made for this click passed (true when none). */
-  ready: boolean;
+  /**
+   * The further check made for this click: whether it passed and when its
+   * reply arrived, or a plain boolean when it has no reply that can age
+   * (true when none was asked for).
+   */
+  ready: boolean | FurtherCheckResult;
+  /**
+   * When the click takes effect (the clipboard write, or going on), on the
+   * clock of `ready.receivedAt`. A reply older than `FURTHER_CHECK_FRESH_MS`
+   * by then, or with no time to compare, does not count.
+   */
+  effectAt?: number;
 };
 
 export type OfflineStepDecision =
@@ -607,6 +650,7 @@ export type OfflineStepDecision =
       reason:
         | Extract<CommandCopyDecision, { action: "refresh" }>["reason"]
         | "not-ready"
+        | "aged"
         | "changed"
         | "not-copied";
     };
@@ -617,6 +661,9 @@ export type OfflineStepDecision =
  * the operators, the system or another input, or a later read may have
  * changed the command; then the page shows another command (or none) and
  * nothing happens. Next also needs the shown command to be the one copied.
+ * A further check counts only while its reply is current when the click
+ * takes effect: the account read can take longer than the reply stays
+ * current.
  */
 export const decideOfflineStep = ({
   effect,
@@ -625,12 +672,21 @@ export const decideOfflineStep = ({
   copiedNow,
   account,
   ready,
+  effectAt,
 }: OfflineStepInput): OfflineStepDecision => {
   const decision = decideCommandCopy(started, account);
   if (decision.action !== "copy") {
     return { action: "hold", reason: decision.reason };
   }
-  if (!ready) return { action: "hold", reason: "not-ready" };
+  if (typeof ready === "boolean" ? !ready : !ready.passed) {
+    return { action: "hold", reason: "not-ready" };
+  }
+  if (
+    typeof ready !== "boolean" &&
+    !receivedWithin(ready.receivedAt, effectAt)
+  ) {
+    return { action: "hold", reason: "aged" };
+  }
   const key = offlineCommandKey(started.target, started.command);
   if (shownNow !== key) return { action: "hold", reason: "changed" };
   if (effect === "next" && copiedNow !== key) {

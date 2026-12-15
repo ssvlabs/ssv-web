@@ -1,13 +1,12 @@
 import { checkOperatorDKGHealth } from "@/api/operator";
 import type { Operator } from "@/types/api";
 import { useQuery, useQueryClient, queryOptions } from "@tanstack/react-query";
-import { ms } from "@/lib/utils/number";
 import type { UseQueryOptions } from "@/lib/react-query";
 import { getDefaultChainedQueryOptions, enabled } from "@/lib/react-query";
 import { getSSVNetworkDetails } from "@/hooks/use-ssv-network-details";
 import { useChainId } from "wagmi";
 import { useCallback, useMemo } from "react";
-import { DKG_VERSIONS } from "@/lib/utils/keyshares";
+import { DKG_VERSIONS, FURTHER_CHECK_FRESH_MS } from "@/lib/utils/keyshares";
 import { withMinDkgVersionFlags } from "@/lib/utils/version";
 
 export type OperatorDKGHealthResponse = {
@@ -48,8 +47,9 @@ const healthRequest = (operators: Operator[]) =>
 /** How long a health check made on demand may take before it counts as failed. */
 const FRESH_HEALTH_TIMEOUT_MS = 10_000;
 
+/** `receivedAt`: when the reply arrived, on the `performance.now()` clock. */
 export type FreshOperatorsDKGHealth =
-  | { ok: true; reply: unknown }
+  | { ok: true; reply: unknown; receivedAt: number }
   | { ok: false };
 
 export const getOperatorsDKGHealthQueryOptions = (
@@ -61,7 +61,8 @@ export const getOperatorsDKGHealthQueryOptions = (
 ) => {
   return queryOptions({
     gcTime: 0,
-    staleTime: ms(10, "seconds"),
+    // as long as a copy or Next may act on a reply
+    staleTime: FURTHER_CHECK_FRESH_MS,
     queryKey: ["operators-dkg-health", operators.map(({ id }) => id), chainId],
     queryFn: async (): Promise<OperatorDKGHealthResponse[]> =>
       checkOperatorDKGHealth(healthRequest(operators)),
@@ -130,11 +131,12 @@ export const useOperatorsDKGHealth = (
             );
           }),
         ]);
+        const receivedAt = performance.now();
         queryClient.setQueryData(
           queryKey,
           reply as OperatorDKGHealthResponse[],
         );
-        return { ok: true, reply };
+        return { ok: true, reply, receivedAt };
       } catch {
         return { ok: false };
       } finally {

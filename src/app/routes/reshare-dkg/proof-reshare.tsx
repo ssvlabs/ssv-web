@@ -50,7 +50,9 @@ import type { AccountReadResult } from "@/lib/registration/context-account";
 import { getValidatorsWithdrawCredentials } from "@/api/validators.ts";
 import {
   buildCeremonyRequest,
+  ceremonyClearResult,
   ceremonyCommandFor,
+  ceremonyCopyResult,
   ceremonyInputsKey,
   ceremonyReducer,
   ceremonySigningMessage,
@@ -61,6 +63,7 @@ import {
   ReshareSteps,
   verifyCeremonyProofs,
   type CeremonyClipboard,
+  type CeremonyCopyNotice,
   type CeremonyEvent,
   type CeremonyRequest,
   type CeremonyRequestError,
@@ -173,8 +176,10 @@ const NOTICE = {
       ? "The command changed while it was being copied, so nothing was copied. Copy the command shown now."
       : "The command changed while it was being checked, so you cannot continue yet. Copy the command shown now.",
   clipboard: "The browser did not let the command be copied. Copy it again.",
-  notRemoved:
-    "The browser wrote the command to your clipboard only after its checks had expired and did not let it be removed: do not run what you have copied.",
+  stale: (clearRefused: boolean) =>
+    clearRefused
+      ? "Your clipboard still holds a ceremony command that was no longer current when the browser wrote it, and the browser again did not let this page remove it. Do not run it: replace it by copying any other text, or select Retry to try again."
+      : "Your clipboard still holds a ceremony command that was no longer current when the browser wrote it, and the browser did not let this page remove it. Do not run it. Select Retry to remove it, then copy the command again.",
 };
 
 const REQUEST_TEXT: Partial<Record<CeremonyRequestError["reason"], string>> = {
@@ -390,6 +395,21 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     copiedRef.current = text;
     setCopiedState(text);
   }, []);
+  // The warning that the clipboard holds a command written when it was no
+  // longer current, which the browser did not let the page clear. While it is
+  // shown it is the page's only notice; the notice behind it shows once the
+  // command is removed or a current copy replaced it.
+  const [stale, setStaleState] = useState<Extract<
+    CeremonyCopyNotice,
+    { kind: "stale" }
+  > | null>(null);
+  const staleRef = useRef<typeof stale>(null);
+  const setStale = useCallback((n: typeof stale) => {
+    staleRef.current = n;
+    setStaleState(n);
+  }, []);
+  // a clear asked for from the warning, which a later copy's write waits for
+  const clearing = useRef<Promise<unknown>>(Promise.resolve());
 
   // A change of any input discards what was prepared or signed (applied while
   // rendering, so no render shows a command for other inputs).
@@ -733,7 +753,11 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     const started = { id: s.step.id, command: shown };
     let operators: OperatorsCheck | undefined;
     let atEffect: (() => CeremonyStepDecision) | undefined;
-    const decided = decideClick("copy", started).then((r) => {
+    // the command is written only after a clear asked for earlier is done
+    const decided = Promise.all([
+      decideClick("copy", started),
+      clearing.current,
+    ]).then(([r]) => {
       operators = r.operators;
       atEffect = r.atEffect;
       return r.decision;
@@ -745,29 +769,53 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       atEffect: () =>
         atEffect ? atEffect() : { action: "hold", reason: "not-ready" },
     });
-    // a write cleared after it took effect also clears what a later click
-    // copied meanwhile, so the page never shows Copied for an empty clipboard
-    const cleared =
-      outcome.status === "withdrawn" || outcome.status === "stuck";
-    if (click !== copyClicks.current && !cleared) return;
-    if (outcome.status === "copied") {
-      setCopied(started.command);
-      setNotice(null);
-      return;
-    }
-    setCopied(null);
-    if (outcome.status === "refused") {
-      setNotice({ text: NOTICE.clipboard });
-      return;
-    }
-    const notice = holdNotice(outcome.decision, "copy", operators);
+    const result = ceremonyCopyResult({
+      view: { copied: copiedRef.current, stale: staleRef.current !== null },
+      outcome,
+      latest: click === copyClicks.current,
+      command: started.command,
+    });
+    if (!result) return;
+    setCopied(result.view.copied);
+    const own =
+      result.notice.kind === "stale" ? result.notice.behind : result.notice;
     setNotice(
-      outcome.status === "stuck" && notice
-        ? { ...notice, text: `${NOTICE.notRemoved} ${notice.text}` }
-        : notice,
+      own.kind === "none"
+        ? null
+        : own.kind === "refused"
+          ? { text: NOTICE.clipboard }
+          : holdNotice(own.decision, "copy", operators),
     );
-    afterHold(outcome.decision);
-  }, [decideClick, holdNotice, afterHold, setCopied, setNotice]);
+    setStale(result.notice.kind === "stale" ? result.notice : null);
+    if ("decision" in outcome) afterHold(outcome.decision);
+  }, [decideClick, holdNotice, afterHold, setCopied, setNotice, setStale]);
+
+  /**
+   * Removes the stale command from the clipboard, as a clear made in the
+   * owner's click on the warning's Retry; if the browser refuses it again,
+   * the warning stays and says so.
+   */
+  const removeStale = useCallback(() => {
+    const shown = staleRef.current;
+    if (!shown) return;
+    const view = { copied: copiedRef.current, stale: true };
+    // called within the click, which the browser may require for a write
+    const cleared = (async () => {
+      await browserClipboard().writeText("");
+      return true;
+    })().catch(() => false);
+    clearing.current = cleared;
+    void cleared.then((ok) => {
+      // a copy that took effect meanwhile decided what the page shows
+      if (staleRef.current !== shown) return;
+      const r = ceremonyClearResult({ view, notice: shown, cleared: ok });
+      setStale(r.notice.kind === "stale" ? r.notice : null);
+    });
+  }, [setStale]);
+
+  const shownNotice: Notice = stale
+    ? { text: NOTICE.stale(stale.clearRefused), retry: removeStale }
+    : notice;
 
   const nextClicks = useRef(0);
   const next = useCallback(async () => {
@@ -984,7 +1032,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
                   )}
                 />
               )}
-              <NoticeBox notice={notice} />
+              <NoticeBox notice={shownNotice} />
               {signArea}
             </div>
           )}
@@ -1029,7 +1077,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
                         command from the directory containing the proofs.json
                         file you signed for.
                       </Text>
-                      <NoticeBox notice={notice} />
+                      <NoticeBox notice={shownNotice} />
                       {commandError && (
                         <NoticeBox notice={{ text: commandError }} />
                       )}

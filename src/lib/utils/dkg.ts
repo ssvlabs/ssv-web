@@ -1162,6 +1162,117 @@ export const copyCeremonyCommand = async ({
 };
 
 /**
+ * What the page knows of the signed command on the clipboard: the page
+ * cannot read the clipboard, only what its own writes did.
+ */
+export type CeremonyCopyView = {
+  /** The command shown as Copied, the one Next may go on with; null when none. */
+  copied: string | null;
+  /**
+   * The clipboard still holds a command the browser wrote after its checks
+   * no longer held, and the browser did not let the page clear it.
+   */
+  stale: boolean;
+};
+
+type CeremonyCopyOwnNotice =
+  /** Nothing to tell: copied, or nothing happened. */
+  | { kind: "none" }
+  /** The copy held: it left nothing of the command on the clipboard. */
+  | { kind: "hold"; decision: CeremonyHold }
+  /** The browser refused the write. */
+  | { kind: "refused" };
+
+export type CeremonyCopyNotice =
+  | CeremonyCopyOwnNotice
+  /**
+   * The clipboard holds a command that must not be run, with a way to remove
+   * it; `behind` is what the page tells once it is removed, `clearRefused`
+   * that the browser refused a removal the owner asked for.
+   */
+  | { kind: "stale"; behind: CeremonyCopyOwnNotice; clearRefused: boolean };
+
+/**
+ * What the page shows after one copy click's outcome: what it now knows of
+ * the clipboard, and its notice; null when the page stays as it is.
+ *
+ * The latest click is in charge of what the page shows. An older click's
+ * write still counts when it changed the clipboard: cleared at once (which
+ * also removes what a later click copied meanwhile), left there after its
+ * checks no longer held, or copied while the page warns of a stale command
+ * (which it then replaced). While the clipboard holds a stale command, the
+ * page tells only that, and keeps the reason of the latest hold behind it.
+ */
+export const ceremonyCopyResult = ({
+  view,
+  outcome,
+  latest,
+  command,
+}: {
+  view: CeremonyCopyView;
+  outcome: CeremonyCopyOutcome;
+  latest: boolean;
+  command: string;
+}): { view: CeremonyCopyView; notice: CeremonyCopyNotice } | null => {
+  switch (outcome.status) {
+    case "copied":
+      if (!latest && !view.stale) return null;
+      return {
+        view: { copied: command, stale: false },
+        notice: { kind: "none" },
+      };
+    case "withdrawn":
+      return {
+        view: { copied: null, stale: false },
+        notice: { kind: "hold", decision: outcome.decision },
+      };
+    case "stuck":
+      return {
+        view: { copied: null, stale: true },
+        notice: {
+          kind: "stale",
+          behind: { kind: "hold", decision: outcome.decision },
+          clearRefused: false,
+        },
+      };
+    case "held":
+    case "refused": {
+      if (!latest) return null;
+      const own: CeremonyCopyOwnNotice =
+        outcome.status === "held"
+          ? { kind: "hold", decision: outcome.decision }
+          : { kind: "refused" };
+      return {
+        view: { copied: null, stale: view.stale },
+        notice: view.stale
+          ? { kind: "stale", behind: own, clearRefused: false }
+          : own,
+      };
+    }
+  }
+};
+
+/**
+ * After the owner asked to remove a stale command from the clipboard (a
+ * clear made in that click): removed, the page tells what was behind the
+ * warning; refused, the warning stays and says so.
+ */
+export const ceremonyClearResult = ({
+  view,
+  notice,
+  cleared,
+}: {
+  view: CeremonyCopyView;
+  notice: CeremonyCopyNotice;
+  cleared: boolean;
+}): { view: CeremonyCopyView; notice: CeremonyCopyNotice } => {
+  const behind = notice.kind === "stale" ? notice.behind : notice;
+  if (cleared) return { view: { ...view, stale: false }, notice: behind };
+  if (!view.stale) return { view, notice };
+  return { view, notice: { kind: "stale", behind, clearRefused: true } };
+};
+
+/**
  * How resign and reshare are signed in a registration context: with the
  * proof request on an active proof deployment, not at all during the hold,
  * and today's way otherwise (mainnet, and Hoodi before the hold).

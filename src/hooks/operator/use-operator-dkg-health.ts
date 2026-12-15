@@ -76,7 +76,8 @@ export const useOperatorsDKGHealth = (
   );
 
   const data = useMemo<EnrichedOperatorDKGHealthResponse[] | undefined>(() => {
-    if (!query.data) return undefined;
+    // the reply comes from JSON: anything but a list is left to `reply`
+    if (!Array.isArray(query.data)) return undefined;
     return query.data.map((item) =>
       withMinDkgVersionFlags(item, DKG_VERSIONS.MIN_VERSION_FOR_ADDRESS),
     ) satisfies EnrichedOperatorDKGHealthResponse[];
@@ -92,5 +93,11 @@ export const useOperatorsDKGHealth = (
     [data],
   );
 
-  return { ...query, data, hasOperatorsBelowMinVersionForAddress };
+  return {
+    ...query,
+    data,
+    /** The reply as received, for checks that validate its shape themselves. */
+    reply: query.data as unknown,
+    hasOperatorsBelowMinVersionForAddress,
+  };
 };

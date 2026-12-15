@@ -3,10 +3,18 @@ import { getOperatorIds, sortOperators } from "@/lib/utils/operator";
 import type { Operator } from "@/types/api";
 import type { KeySharesItem } from "@ssv-labs/ssv-sdk/keys";
 import type { Address } from "viem";
+import { isAddress } from "viem";
 import { getChainName } from "@/lib/utils/wagmi";
 import { getChainId } from "@wagmi/core";
 import { config } from "@/wagmi/config";
 import { getOSName, isWindows } from "@/lib/utils/os";
+import { links } from "@/config/links";
+import type {
+  ContextBlockReason,
+  ContextResult,
+} from "@/lib/registration/context";
+import type { AccountState } from "@/lib/registration/context-session";
+import type { AccountReadResult } from "@/lib/registration/context-account";
 export enum KeysharesValidationErrors {
   OPERATOR_NOT_EXIST_ID,
   OPERATOR_NOT_MATCHING_ID,
@@ -29,6 +37,15 @@ export const DKG_VERSIONS = {
   // least this version. Below it the address must not reach the user or be
   // embedded in a ceremony command. Remove once every operator has upgraded.
   MIN_VERSION_FOR_ADDRESS: "3.1.1",
+  // The Hoodi pre-release that makes one share proof per operator. Used only
+  // for Hoodi registrations with share proofs; every operator of such a
+  // ceremony must run exactly this version.
+  HOODI_POP: "4.0.0-hoodi.0",
+};
+
+export const SSV_KEYS_VERSIONS = {
+  // The ssv-keys pre-release for Hoodi registrations with share proofs.
+  HOODI_POP: "3.0.0-hoodi.0",
 };
 
 export class KeysharesValidationError extends Error {
@@ -120,6 +137,8 @@ export const generateSSVKeysCMD = ({
 
 type GenerateSSVKeysDockerCMDParams = {
   operators: Operator[];
+  /** The ceremony client's own network name; by default from the chain. */
+  network?: string;
   nonce: number;
   account: Address;
   withdrawalAddress: Address;
@@ -139,6 +158,7 @@ export const generateSSVKeysDockerCMD = ({
   account,
   withdrawalAddress,
   chainId = getChainId(config),
+  network,
   validatorsCount = 1,
   os = getOSName(),
   version = DKG_VERSIONS.NEW,
@@ -148,7 +168,8 @@ export const generateSSVKeysDockerCMD = ({
   proofsString,
 }: GenerateSSVKeysDockerCMDParams) => {
   const chainName =
-    chainId === 1 ? "mainnet" : getChainName(chainId)?.toLowerCase();
+    network ??
+    (chainId === 1 ? "mainnet" : getChainName(chainId)?.toLowerCase());
   const sortedOperators = sortOperators(operators);
   const operatorIds = sortedOperators.map((op) => op.id).join(",");
   const dynamicFullPath = os === "windows" ? "%cd%" : "$(pwd)";
@@ -176,5 +197,390 @@ export const generateSSVKeysDockerCMD = ({
         : ""
     } --withdrawAddress ${withdrawalAddress} --owner ${account} --nonce ${nonce} --network ${chainName} ${proofsString ? `--proofsString '${proofsString}'` : "--proofsFilePath ./data/proofs.json"} --operatorsInfo ${newOperators ? getOperatorsData([...operators, ...newOperators]) : getOperatorsData(operators)} --signatures ${signatures.slice(2)} --outputPath ./data --logLevel info --logFormat json --logLevelFormat capitalColor --logFilePath ./data/debug.log --tlsInsecure`;
   }
-  return `docker pull ssvlabs/ssv-dkg:v${version} && docker run --rm -v ${dynamicFullPath}:/${version === DKG_VERSIONS.NEW ? "ssv-dkg/data" : "data"} -it "ssvlabs/ssv-dkg:v${version}" init --owner ${account} --nonce ${nonce} --withdrawAddress ${withdrawalAddress} --operatorIDs ${operatorIds} --operatorsInfo ${getOperatorsData(sortedOperators)} --network ${chainName} --validators ${validatorsCount} ${version === DKG_VERSIONS.OLD ? "--logFilePath /data/debug.log --outputPath /data" : "--logFilePath ./data/debug.log --outputPath ./data --tlsInsecure"}`;
+  return `docker pull ssvlabs/ssv-dkg:v${version} && docker run --rm -v ${dynamicFullPath}:/${version === DKG_VERSIONS.OLD ? "data" : "ssv-dkg/data"} -it "ssvlabs/ssv-dkg:v${version}" init --owner ${account} --nonce ${nonce} --withdrawAddress ${withdrawalAddress} --operatorIDs ${operatorIds} --operatorsInfo ${getOperatorsData(sortedOperators)} --network ${chainName} --validators ${validatorsCount} ${version === DKG_VERSIONS.OLD ? "--logFilePath /data/debug.log --outputPath /data" : "--logFilePath ./data/debug.log --outputPath ./data --tlsInsecure"}`;
+};
+
+// ---------------------------------------------------------------------------
+// Offline commands for the registration context
+// ---------------------------------------------------------------------------
+
+/**
+ * What an offline command is made for: the registration context's owner,
+ * deployment and full nonce. `pop` is a Hoodi registration with share
+ * proofs (the pre-release tools, the deployment's own network name);
+ * `legacy` keeps today's commands (mainnet, and Hoodi before the pause).
+ */
+export type OfflineCommandTarget = {
+  kind: "pop" | "legacy";
+  network: "hoodi" | "hoodi-stage" | null;
+  contextKey: string;
+  chainId: number;
+  owner: Address;
+  nonce: number;
+};
+
+export type OfflineCommandBlock =
+  | { ok: false; reason: ContextBlockReason }
+  | { ok: false; reason: "hold" }
+  | { ok: false; reason: "nonce-loading" }
+  | {
+      ok: false;
+      reason: "nonce-unavailable";
+      cause: Extract<AccountState, { status: "failed" }>["reason"];
+    }
+  | { ok: false; reason: "nonce-invalid" };
+
+export type OfflineCommandTargetResult =
+  | { ok: true; target: OfflineCommandTarget }
+  | OfflineCommandBlock;
+
+const isNonce = (nonce: unknown): nonce is number =>
+  typeof nonce === "number" && Number.isSafeInteger(nonce) && nonce >= 0;
+
+/**
+ * The target for the context and the account read made for it. There is no
+ * command without a read for this very context: no nonce is assumed, and an
+ * owner the deployment has no account for has the nonce 0 it observed.
+ */
+export const resolveOfflineCommandTarget = ({
+  result,
+  account,
+}: {
+  result: ContextResult;
+  account: AccountState;
+}): OfflineCommandTargetResult => {
+  if (!result.ok) return { ok: false, reason: result.reason };
+  const context = result.context;
+  if (context.mode === "hold") return { ok: false, reason: "hold" };
+  if (account.status === "failed" && account.contextKey === context.key) {
+    return { ok: false, reason: "nonce-unavailable", cause: account.reason };
+  }
+  if (account.status !== "ready" || account.contextKey !== context.key) {
+    return { ok: false, reason: "nonce-loading" };
+  }
+  if (!isNonce(account.nonce)) return { ok: false, reason: "nonce-invalid" };
+  const pop = context.mode === "pop" && context.deployment !== "mainnet";
+  return {
+    ok: true,
+    target: {
+      kind: pop ? "pop" : "legacy",
+      network: pop ? (context.deployment as "hoodi" | "hoodi-stage") : null,
+      contextKey: context.key,
+      chainId: context.chainId,
+      owner: context.owner,
+      nonce: account.nonce,
+    },
+  };
+};
+
+export type OfflineCommandError = Error & {
+  reason:
+    | "nonce"
+    | "owner"
+    | "operator-count"
+    | "operator-id"
+    | "duplicate-operator"
+    | "operator-key"
+    | "operator-address"
+    | "withdrawal-address"
+    | "validators-count";
+};
+
+const refuse = (
+  reason: OfflineCommandError["reason"],
+  message: string,
+): never => {
+  throw Object.assign(new Error(message), { reason }) as OfflineCommandError;
+};
+
+/** Cluster sizes the tools split a key for. */
+const CLUSTER_SIZES = [4, 7, 10, 13];
+/** Validators one ceremony makes (the client's own bounds). */
+const MAX_CEREMONY_VALIDATORS = 100;
+
+// Operator keys are base64 (they go into an unquoted argument); endpoints are
+// plain https origins (they go into a quoted JSON argument).
+const OPERATOR_KEY = /^[A-Za-z0-9+/]+={0,2}$/;
+const OPERATOR_ADDRESS =
+  /^https:\/\/[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?\/?$/;
+
+const checkProofTarget = (target: OfflineCommandTarget) => {
+  if (!isNonce(target.nonce)) refuse("nonce", "The account nonce is not valid");
+  if (!isAddress(target.owner))
+    refuse("owner", "The owner address is not valid");
+};
+
+const checkProofOperators = (operators: Operator[]) => {
+  if (!CLUSTER_SIZES.includes(operators.length)) {
+    refuse("operator-count", "Select 4, 7, 10 or 13 operators");
+  }
+  const ids = new Set<number>();
+  const keys = new Set<string>();
+  for (const { id } of operators) {
+    if (!Number.isSafeInteger(id) || id <= 0) {
+      refuse("operator-id", "An operator ID is not valid");
+    }
+    if (ids.has(id))
+      refuse("duplicate-operator", "An operator is selected twice");
+    ids.add(id);
+  }
+  for (const { public_key } of operators) {
+    if (
+      typeof public_key !== "string" ||
+      !OPERATOR_KEY.test(public_key) ||
+      keys.has(public_key)
+    ) {
+      refuse("operator-key", "An operator has no usable public key");
+    }
+    keys.add(public_key);
+  }
+};
+
+const SSV_KEYS_EXECUTABLES = {
+  windows: "ssv-keys.exe",
+  mac: "./ssv-keys-mac",
+  linux: "./ssv-keys-lin",
+} as const;
+
+/**
+ * The ssv-keys command for the target. Today's command for a legacy target;
+ * for a proof target, the pre-release with the deployment's network, the
+ * owner, the full nonce and each operator ID with its own key, in ID order.
+ */
+export const ssvKeysCommandFor = (
+  target: OfflineCommandTarget,
+  operators: Operator[],
+  os: ReturnType<typeof getOSName>,
+) => {
+  if (target.kind === "legacy") {
+    if (!isNonce(target.nonce))
+      refuse("nonce", "The account nonce is not valid");
+    return generateSSVKeysCMD({
+      operators,
+      nonce: target.nonce,
+      account: target.owner,
+    });
+  }
+  checkProofTarget(target);
+  checkProofOperators(operators);
+  const sorted = sortOperators(operators);
+  return [
+    SSV_KEYS_EXECUTABLES[os],
+    `--network=${target.network}`,
+    `--operator-keys=${sorted.map((o) => o.public_key).join(",")}`,
+    `--operator-ids=${sorted.map((o) => o.id).join(",")}`,
+    `--owner-address=${target.owner}`,
+    `--owner-nonce=${target.nonce}`,
+  ].join(" ");
+};
+
+/** Where the ssv-keys executables for the target are downloaded from. */
+export const ssvKeysReleaseUrlFor = (target: OfflineCommandTarget) =>
+  target.kind === "pop"
+    ? `${links.SSV_KEYS_RELEASES_URL}/tag/v${SSV_KEYS_VERSIONS.HOODI_POP}`
+    : links.SSV_KEYS_RELEASES_URL;
+
+/**
+ * The DKG ceremony command for the target. Today's command for a legacy
+ * target (new or outdated client); for a proof target, the pre-release image
+ * with the deployment's network, the owner and the full nonce. The validator
+ * count is per ceremony, independent of registration transaction limits.
+ */
+export const dkgInitCommandFor = (
+  target: OfflineCommandTarget,
+  {
+    operators,
+    withdrawalAddress,
+    validatorsCount,
+    os,
+    outdated = false,
+  }: {
+    operators: Operator[];
+    withdrawalAddress: Address;
+    validatorsCount: number;
+    os: ReturnType<typeof getOSName>;
+    outdated?: boolean;
+  },
+) => {
+  if (target.kind === "legacy") {
+    if (!isNonce(target.nonce))
+      refuse("nonce", "The account nonce is not valid");
+    return generateSSVKeysDockerCMD({
+      operators,
+      nonce: target.nonce,
+      account: target.owner,
+      withdrawalAddress,
+      chainId: target.chainId,
+      validatorsCount,
+      os,
+      version: outdated ? DKG_VERSIONS.OLD : DKG_VERSIONS.NEW,
+    });
+  }
+  checkProofTarget(target);
+  checkProofOperators(operators);
+  for (const { dkg_address } of operators) {
+    if (
+      typeof dkg_address !== "string" ||
+      !OPERATOR_ADDRESS.test(dkg_address)
+    ) {
+      refuse("operator-address", "An operator has no usable DKG endpoint");
+    }
+  }
+  if (!isAddress(withdrawalAddress)) {
+    refuse("withdrawal-address", "The withdrawal address is not valid");
+  }
+  if (
+    !Number.isInteger(validatorsCount) ||
+    validatorsCount < 1 ||
+    validatorsCount > MAX_CEREMONY_VALIDATORS
+  ) {
+    refuse(
+      "validators-count",
+      `A ceremony makes 1 to ${MAX_CEREMONY_VALIDATORS} validators`,
+    );
+  }
+  return generateSSVKeysDockerCMD({
+    operators,
+    nonce: target.nonce,
+    account: target.owner,
+    withdrawalAddress,
+    chainId: target.chainId,
+    network: target.network!,
+    validatorsCount,
+    os,
+    version: DKG_VERSIONS.HOODI_POP,
+  });
+};
+
+export type PopDkgOperatorIssue =
+  | "no-address"
+  | "id-mismatch"
+  | "unhealthy"
+  | "outdated"
+  | "version-missing"
+  | "version-old"
+  | "version-other-release";
+
+export type PopDkgOperatorsCheck =
+  | { ok: true }
+  | { ok: false; reason: "health-unavailable" }
+  | { ok: false; reason: "health-malformed" }
+  | { ok: false; reason: "health-partial" }
+  | {
+      ok: false;
+      reason: "operator-issue";
+      issues: Record<number, PopDkgOperatorIssue>;
+    };
+
+type HealthReply = {
+  id: string;
+  isHealthy: boolean;
+  isMismatchId: boolean;
+  isOutdated: boolean;
+  version?: unknown;
+};
+
+const isHealthReply = (value: unknown): value is HealthReply => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.id === "string" &&
+    /^[0-9]+$/.test(v.id) &&
+    typeof v.isHealthy === "boolean" &&
+    typeof v.isMismatchId === "boolean" &&
+    typeof v.isOutdated === "boolean"
+  );
+};
+
+const versionIssue = (version: unknown): PopDkgOperatorIssue | null => {
+  if (typeof version !== "string" || version === "") return "version-missing";
+  const bare = version.replace(/^v/, "");
+  if (bare === DKG_VERSIONS.HOODI_POP) return null;
+  const triple = /^([0-9]+)\.([0-9]+)\.([0-9]+)/.exec(bare);
+  if (triple) {
+    const [major, minor, patch] = triple.slice(1).map(Number);
+    const [x, y, z] = DKG_VERSIONS.HOODI_POP.split(/[.-]/).map(Number);
+    const older = major !== x ? major < x : minor !== y ? minor < y : patch < z;
+    if (older) return "version-old";
+  }
+  return "version-other-release";
+};
+
+/**
+ * Whether every selected operator can join a proof ceremony: a complete,
+ * well-formed health reply for exactly the selection, and each operator
+ * healthy, with its own ID, an endpoint and exactly the pre-release.
+ */
+export const checkPopDkgOperators = (
+  operators: Operator[],
+  health: unknown,
+): PopDkgOperatorsCheck => {
+  if (health === undefined || health === null) {
+    return { ok: false, reason: "health-unavailable" };
+  }
+  if (!Array.isArray(health) || !health.every(isHealthReply)) {
+    return { ok: false, reason: "health-malformed" };
+  }
+  const selected = new Set(operators.map((o) => String(o.id)));
+  const byId = new Map<string, HealthReply>();
+  for (const reply of health) {
+    if (byId.has(reply.id) || !selected.has(reply.id)) {
+      return { ok: false, reason: "health-malformed" };
+    }
+    byId.set(reply.id, reply);
+  }
+  if (byId.size !== selected.size) {
+    return { ok: false, reason: "health-partial" };
+  }
+  const issues: Record<number, PopDkgOperatorIssue> = {};
+  for (const operator of operators) {
+    const reply = byId.get(String(operator.id))!;
+    const issue: PopDkgOperatorIssue | null = !operator.dkg_address
+      ? "no-address"
+      : reply.isMismatchId
+        ? "id-mismatch"
+        : !reply.isHealthy
+          ? "unhealthy"
+          : reply.isOutdated
+            ? "outdated"
+            : versionIssue(reply.version);
+    if (issue) issues[operator.id] = issue;
+  }
+  return Object.keys(issues).length
+    ? { ok: false, reason: "operator-issue", issues }
+    : { ok: true };
+};
+
+/** Identity of a shown command: a copy counts only while this is unchanged. */
+export const offlineCommandKey = (
+  target: OfflineCommandTarget,
+  command: string,
+) => JSON.stringify([target.contextKey, target.nonce, command]);
+
+export type CommandCopyDecision =
+  | { action: "copy"; text: string }
+  | {
+      action: "refresh";
+      reason: "unavailable" | "context-changed" | "nonce-changed";
+    };
+
+/**
+ * Whether the shown command may be copied, given an account read made at the
+ * moment of the copy: only for the same context and nonce. Otherwise the
+ * page takes the new read and nothing is copied.
+ */
+export const decideCommandCopy = (
+  shown: { target: OfflineCommandTarget; command: string },
+  fresh: AccountReadResult,
+): CommandCopyDecision => {
+  if (!fresh.ok) return { action: "refresh", reason: "unavailable" };
+  if (fresh.contextKey !== shown.target.contextKey) {
+    return { action: "refresh", reason: "context-changed" };
+  }
+  if (fresh.nonce !== shown.target.nonce) {
+    return { action: "refresh", reason: "nonce-changed" };
+  }
+  return { action: "copy", text: shown.command };
 };

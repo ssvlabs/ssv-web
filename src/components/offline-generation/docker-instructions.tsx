@@ -1,18 +1,14 @@
-import { type FC } from "react";
+import { type FC, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { Text } from "@/components/ui/text";
-import { Spinner } from "@/components/ui/spinner";
-import { DKG_VERSIONS, generateSSVKeysDockerCMD } from "@/lib/utils/keyshares";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import type { OfflineCommandTarget } from "@/lib/utils/keyshares";
+import { dkgInitCommandFor, offlineCommandKey } from "@/lib/utils/keyshares";
 import type { Operator } from "@/types/api";
 import { LuCheck, LuCopy } from "react-icons/lu";
 import { useRegisterValidatorContext } from "@/guard/register-validator-guard";
-import { useSSVAccount } from "@/hooks/use-ssv-account";
-import { useQuery } from "@tanstack/react-query";
 import type { Address } from "abitype";
-import { useAccount } from "@/hooks/account/use-account";
 import { isAddress } from "viem";
-import { useCopyToClipboard } from "react-use";
-import { stringifyBigints } from "@/lib/utils/bigint";
 import { useForm } from "react-hook-form";
 import { z } from "zod";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -26,10 +22,15 @@ import {
 } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
 import { useNavigate } from "react-router-dom";
+import type { OfflineCommandState } from "@/app/routes/create-cluster/distribute-offline";
 
 interface DockerInstructionsProps {
   operators: Operator[];
   isOutdatedOperators: boolean;
+  offline: OfflineCommandState;
+  /** Null while the account is read; `pending` is shown in its place. */
+  target: OfflineCommandTarget | null;
+  pending: ReactNode;
 }
 
 const schema = z.object({
@@ -47,14 +48,13 @@ const schema = z.object({
 export const DockerInstructions: FC<DockerInstructionsProps> = ({
   operators,
   isOutdatedOperators,
+  offline,
+  target,
+  pending,
 }) => {
   const navigate = useNavigate();
 
-  const [copyState, copy] = useCopyToClipboard();
   const { dkgCeremonyState } = useRegisterValidatorContext();
-
-  const account = useAccount();
-  const ssvAccount = useSSVAccount();
 
   const form = useForm<z.infer<typeof schema>>({
     mode: "all",
@@ -68,40 +68,27 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
   const { validators, withdrawalAddress, hasConfirmed } = form.watch();
 
   const canGenerateCMD =
-    ssvAccount.data &&
-    account.address &&
-    isAddress(withdrawalAddress) &&
-    validators > 0 &&
-    hasConfirmed;
-  const cliVersion = isOutdatedOperators ? DKG_VERSIONS.OLD : DKG_VERSIONS.NEW;
-  const cmd = useQuery({
-    queryKey: stringifyBigints([
-      "docker-cmd",
-      ssvAccount.data,
-      account.address,
-      validators,
-      operators,
-      withdrawalAddress,
-      cliVersion,
-      dkgCeremonyState.selectedOs,
-      account.chainId,
-    ]),
-    queryFn: async () => {
-      return generateSSVKeysDockerCMD(
-        stringifyBigints({
+    isAddress(withdrawalAddress) && validators > 0 && hasConfirmed;
+  const built = (() => {
+    if (!canGenerateCMD || !target) return {};
+    try {
+      return {
+        command: dkgInitCommandFor(target, {
           operators,
-          nonce: ssvAccount.data!.nonce,
-          account: account.address!,
           withdrawalAddress: withdrawalAddress as Address,
-          chainId: account.chainId,
-          version: cliVersion,
           validatorsCount: validators,
           os: dkgCeremonyState.selectedOs,
+          outdated: isOutdatedOperators,
         }),
-      );
-    },
-    enabled: canGenerateCMD,
-  });
+      };
+    } catch (error) {
+      return { error: (error as { reason?: string }).reason ?? "invalid" };
+    }
+  })();
+  const copied =
+    built.command !== undefined &&
+    target !== null &&
+    offline.copiedKey === offlineCommandKey(target, built.command);
 
   const submit = form.handleSubmit((data) => {
     useRegisterValidatorContext.state.dkgCeremonyState.validatorsAmount =
@@ -111,13 +98,6 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
 
     navigate("../ceremony-summary");
   });
-
-  if (!ssvAccount || !account)
-    return (
-      <div className="flex justify-center items-center h-32">
-        <Spinner />
-      </div>
-    );
 
   return (
     <div className="space-y-5 font-medium">
@@ -205,7 +185,27 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
               )}
             />
 
-            {canGenerateCMD && (
+            {built.error && (
+              <Alert variant="error">
+                <AlertDescription>
+                  {built.error === "operator-address" ||
+                  built.error === "operator-key"
+                    ? "One selected operator has no usable DKG endpoint or public key. Choose other operators to get the command."
+                    : "The command cannot be made for these inputs. Check the number of validators, the withdrawal address and the selected operators."}
+                </AlertDescription>
+              </Alert>
+            )}
+            {offline.notice && (
+              <Alert variant="warning">
+                <AlertDescription>
+                  {offline.notice === "unavailable"
+                    ? "We could not confirm your account nonce, so nothing was copied. Try again."
+                    : "Your account nonce changed, so the command was updated and nothing was copied. Copy the new command."}
+                </AlertDescription>
+              </Alert>
+            )}
+            {canGenerateCMD && !target && pending}
+            {built.command !== undefined && (
               <div className="space-y-2">
                 <div className="flex justify-between">
                   <FormLabel className="text-gray-700 text-base">
@@ -261,16 +261,16 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
                 </div>
                 <div className="flex bg-gray-700 text-gray-50 text-sm p-4 py-2 pr-2 rounded-lg items-center gap-4 w-full overflow-hidden">
                   <Text className="flex-1 overflow-hidden text-ellipsis whitespace-nowrap max-w-full">
-                    {cmd.data}
+                    {built.command}
                   </Text>
                   <Button
                     size="sm"
                     className="h-8"
-                    variant={copyState.value ? "success" : "secondary"}
-                    onClick={() => copy(cmd.data ?? "")}
+                    variant={copied ? "success" : "secondary"}
+                    onClick={() => void offline.copy(target!, built.command!)}
                   >
-                    <Text>{copyState.value ? "Copied" : "Copy"}</Text>
-                    {copyState.value ? (
+                    <Text>{copied ? "Copied" : "Copy"}</Text>
+                    {copied ? (
                       <LuCheck
                         className="size-3 text-inherit"
                         strokeWidth="3"
@@ -289,7 +289,7 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
             <Button
               size="xl"
               className="w-full"
-              disabled={!copyState.value}
+              disabled={!copied}
               type="submit"
             >
               Next

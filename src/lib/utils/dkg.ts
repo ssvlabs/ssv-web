@@ -1113,17 +1113,27 @@ export type CeremonyCopyOutcome =
  * write started by the click (its text given when the decision is in), or a
  * text-only write (decided again before it starts, too). A write that took
  * effect too late is cleared at once, so the command does not stay on the
- * clipboard.
+ * clipboard. `before`, called once the decision is in and goes, resolves
+ * when the clears the page asked for until then have taken effect; the
+ * command is written only after them, so they cannot remove it.
  */
 export const copyCeremonyCommand = async ({
-  decided,
+  decided: decision,
   clipboard,
   atEffect,
+  before: clearsDone,
 }: {
   decided: Promise<CeremonyStepDecision>;
   clipboard: CeremonyClipboard;
   atEffect: () => CeremonyStepDecision;
+  before?: () => Promise<unknown>;
 }): Promise<CeremonyCopyOutcome> => {
+  const decided = decision.then(async (d) => {
+    if (d.action === "go" && clearsDone) {
+      await clearsDone().catch(() => undefined);
+    }
+    return d;
+  });
   const afterWrite = async (): Promise<CeremonyCopyOutcome> => {
     const now = atEffect();
     if (now.action === "go") return { status: "copied" };
@@ -1181,7 +1191,12 @@ type CeremonyCopyOwnNotice =
   /** The copy held: it left nothing of the command on the clipboard. */
   | { kind: "hold"; decision: CeremonyHold }
   /** The browser refused the write. */
-  | { kind: "refused" };
+  | { kind: "refused" }
+  /**
+   * A clear the owner asked for took effect after a copy did, so the
+   * clipboard no longer holds the command shown as Copied.
+   */
+  | { kind: "cleared" };
 
 export type CeremonyCopyNotice =
   | CeremonyCopyOwnNotice
@@ -1253,9 +1268,12 @@ export const ceremonyCopyResult = ({
 };
 
 /**
- * After the owner asked to remove a stale command from the clipboard (a
- * clear made in that click): removed, the page tells what was behind the
- * warning; refused, the warning stays and says so.
+ * When a clear the owner asked for to remove a stale command takes effect,
+ * judged on what the page shows at that moment (a copy may have taken
+ * effect meanwhile). Allowed, the clipboard is empty: no stale command is
+ * left, and a command shown as Copied meanwhile no longer counts; the page
+ * tells what was behind the warning. Refused, the clipboard is as it was:
+ * the warning stays and says so, if a stale command is still there.
  */
 export const ceremonyClearResult = ({
   view,
@@ -1267,6 +1285,12 @@ export const ceremonyClearResult = ({
   cleared: boolean;
 }): { view: CeremonyCopyView; notice: CeremonyCopyNotice } => {
   const behind = notice.kind === "stale" ? notice.behind : notice;
+  if (cleared && view.copied !== null) {
+    return {
+      view: { copied: null, stale: false },
+      notice: { kind: "cleared" },
+    };
+  }
   if (cleared) return { view: { ...view, stale: false }, notice: behind };
   if (!view.stale) return { view, notice };
   return { view, notice: { kind: "stale", behind, clearRefused: true } };

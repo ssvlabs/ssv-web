@@ -176,6 +176,8 @@ const NOTICE = {
       ? "The command changed while it was being copied, so nothing was copied. Copy the command shown now."
       : "The command changed while it was being checked, so you cannot continue yet. Copy the command shown now.",
   clipboard: "The browser did not let the command be copied. Copy it again.",
+  cleared:
+    "The clear you asked for took effect after the command was copied, so your clipboard no longer holds it. Copy the command again.",
   stale: (clearRefused: boolean) =>
     clearRefused
       ? "Your clipboard still holds a ceremony command that was no longer current when the browser wrote it, and the browser again did not let this page remove it. Do not run it: replace it by copying any other text, or select Retry to try again."
@@ -753,11 +755,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     const started = { id: s.step.id, command: shown };
     let operators: OperatorsCheck | undefined;
     let atEffect: (() => CeremonyStepDecision) | undefined;
-    // the command is written only after a clear asked for earlier is done
-    const decided = Promise.all([
-      decideClick("copy", started),
-      clearing.current,
-    ]).then(([r]) => {
+    const decided = decideClick("copy", started).then((r) => {
       operators = r.operators;
       atEffect = r.atEffect;
       return r.decision;
@@ -768,6 +766,8 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       // called only once the click's decision is in
       atEffect: () =>
         atEffect ? atEffect() : { action: "hold", reason: "not-ready" },
+      // the command is written only after the clears asked for until then
+      before: () => clearing.current,
     });
     const result = ceremonyCopyResult({
       view: { copied: copiedRef.current, stale: staleRef.current !== null },
@@ -780,11 +780,13 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     const own =
       result.notice.kind === "stale" ? result.notice.behind : result.notice;
     setNotice(
-      own.kind === "none"
-        ? null
+      own.kind === "hold"
+        ? holdNotice(own.decision, "copy", operators)
         : own.kind === "refused"
           ? { text: NOTICE.clipboard }
-          : holdNotice(own.decision, "copy", operators),
+          : own.kind === "cleared"
+            ? { text: NOTICE.cleared }
+            : null,
     );
     setStale(result.notice.kind === "stale" ? result.notice : null);
     if ("decision" in outcome) afterHold(outcome.decision);
@@ -796,9 +798,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
    * the warning stays and says so.
    */
   const removeStale = useCallback(() => {
-    const shown = staleRef.current;
-    if (!shown) return;
-    const view = { copied: copiedRef.current, stale: true };
+    if (!staleRef.current) return;
     // called within the click, which the browser may require for a write
     const cleared = (async () => {
       await browserClipboard().writeText("");
@@ -806,12 +806,20 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     })().catch(() => false);
     clearing.current = cleared;
     void cleared.then((ok) => {
-      // a copy that took effect meanwhile decided what the page shows
-      if (staleRef.current !== shown) return;
-      const r = ceremonyClearResult({ view, notice: shown, cleared: ok });
+      // judged on what the page shows when the clear takes effect: a copy
+      // may have taken effect meanwhile
+      const r = ceremonyClearResult({
+        view: { copied: copiedRef.current, stale: staleRef.current !== null },
+        notice: staleRef.current ?? { kind: "none" },
+        cleared: ok,
+      });
+      if (r.notice.kind === "cleared") {
+        setCopied(null);
+        setNotice({ text: NOTICE.cleared });
+      }
       setStale(r.notice.kind === "stale" ? r.notice : null);
     });
-  }, [setStale]);
+  }, [setStale, setCopied, setNotice]);
 
   const shownNotice: Notice = stale
     ? { text: NOTICE.stale(stale.clearRefused), retry: removeStale }

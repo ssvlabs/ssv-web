@@ -3482,3 +3482,498 @@ describe("a copy whose clipboard write takes effect later", () => {
     expect(copied).toBeGreaterThan(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// What the page tells after a copy, and what it leaves on the clipboard
+// ---------------------------------------------------------------------------
+//
+// The page cannot read the clipboard; it knows what its own writes did. Each
+// outcome of a copy leaves the clipboard in one of four states: as it was
+// before (nothing written), holding the command that was current when the
+// write took effect (copied), empty (a late write cleared at once), or
+// holding a command that was no longer current when it was written and that
+// the browser did not let the page clear (stale). What the page shows must be
+// true for that state:
+// - Copied, and Next, only for a command that is on the clipboard and was
+//   current when it got there;
+// - "nothing was copied" (a hold) or "the browser did not let it be copied"
+//   (a refused write) only while the clipboard holds no stale command;
+// - while it holds one, only the warning that it does and must not be run,
+//   with a way to remove it, and the reason of the hold kept behind it;
+// - a clear the browser allows, made from that warning, removes the stale
+//   command; one it refuses keeps the warning.
+// A newer copy click is in charge of what the page shows, but a write of an
+// older click that changed the clipboard (copied, cleared or left stale) is
+// still applied, so the page never shows Copied for what is no longer there.
+
+describe("what the page tells after a copy, and the clipboard it leaves", () => {
+  const COMMAND = "the signed ceremony command";
+  type Clip = "before" | "current" | "empty" | "stale";
+  type View = { copied: string | null; stale: boolean };
+  type Notice =
+    | { kind: "none" }
+    | { kind: "hold"; decision: { action: "hold"; reason: string } }
+    | { kind: "refused" }
+    | { kind: "stale"; behind: Notice; clearRefused: boolean };
+  const AGED = { action: "hold", reason: "aged" } as const;
+  const NOT_READY = { action: "hold", reason: "not-ready" } as const;
+  const OUTCOMES = [
+    { status: "copied" },
+    { status: "held", decision: NOT_READY },
+    { status: "refused" },
+    { status: "withdrawn", decision: AGED },
+    { status: "stuck", decision: AGED },
+  ] as const;
+  type Outcome = (typeof OUTCOMES)[number];
+
+  /** What each outcome does to the clipboard, from the copy's own rules. */
+  const clipAfter = (clip: Clip, o: Outcome): Clip =>
+    o.status === "copied"
+      ? "current"
+      : o.status === "withdrawn"
+        ? "empty"
+        : o.status === "stuck"
+          ? "stale"
+          : clip;
+
+  /**
+   * What the page must show after the outcome, written from the rules above:
+   * null when the page stays as it is (an older click that wrote nothing,
+   * or an older click's copy while the page shows no stale command).
+   */
+  const expected = (
+    o: Outcome,
+    latest: boolean,
+    before: View,
+  ): { view: View; notice: Notice } | null => {
+    if (o.status === "copied") {
+      if (!latest && !before.stale) return null;
+      return {
+        view: { copied: COMMAND, stale: false },
+        notice: { kind: "none" },
+      };
+    }
+    if (o.status === "withdrawn") {
+      return {
+        view: { copied: null, stale: false },
+        notice: { kind: "hold", decision: o.decision },
+      };
+    }
+    if (o.status === "stuck") {
+      return {
+        view: { copied: null, stale: true },
+        notice: {
+          kind: "stale",
+          behind: { kind: "hold", decision: o.decision },
+          clearRefused: false,
+        },
+      };
+    }
+    if (!latest) return null;
+    const own: Notice =
+      o.status === "held"
+        ? { kind: "hold", decision: o.decision }
+        : { kind: "refused" };
+    return {
+      view: { copied: null, stale: before.stale },
+      notice: before.stale
+        ? { kind: "stale", behind: own, clearRefused: false }
+        : own,
+    };
+  };
+
+  /** No combination the page shows may contradict the clipboard it describes. */
+  const consistent = (
+    view: View,
+    notice: Notice,
+    clip: Clip,
+    label: string,
+  ) => {
+    expect(view.stale, `${label}: stale warning exactly when stale`).toBe(
+      clip === "stale",
+    );
+    expect(notice.kind === "stale", `${label}: warning shown`).toBe(view.stale);
+    if (notice.kind === "stale") {
+      expect(notice.behind.kind, `${label}: one warning`).not.toBe("stale");
+    }
+    if (notice.kind === "hold" || notice.kind === "refused") {
+      expect(
+        clip,
+        `${label}: "nothing was copied" with a stale command`,
+      ).not.toBe("stale");
+    }
+    if (view.copied !== null) {
+      expect(clip, `${label}: Copied`).toBe("current");
+      expect(notice, `${label}: Copied with a notice`).toEqual({
+        kind: "none",
+      });
+    }
+  };
+
+  const START: View = { copied: null, stale: false };
+
+  it("shows for every outcome of the latest or an older click only what is true of the clipboard", () => {
+    const befores: [View, Clip, Notice][] = [
+      [START, "before", { kind: "none" }],
+      [{ copied: COMMAND, stale: false }, "current", { kind: "none" }],
+      [
+        { copied: null, stale: false },
+        "empty",
+        { kind: "hold", decision: AGED },
+      ],
+      [
+        { copied: null, stale: true },
+        "stale",
+        {
+          kind: "stale",
+          behind: { kind: "hold", decision: AGED },
+          clearRefused: false,
+        },
+      ],
+    ];
+    let checked = 0;
+    for (const [before, clipBefore, noticeBefore] of befores) {
+      for (const o of OUTCOMES) {
+        for (const latest of [true, false]) {
+          const label = `${o.status} ${latest ? "latest" : "older"} click after ${clipBefore}`;
+          const got = dkg.ceremonyCopyResult({
+            view: before,
+            outcome: o as never,
+            latest,
+            command: COMMAND,
+          });
+          const want = expected(o, latest, before);
+          expect(got, label).toEqual(want);
+          const shown = got ?? { view: before, notice: noticeBefore };
+          consistent(
+            shown.view as View,
+            shown.notice as Notice,
+            clipAfter(clipBefore, o),
+            label,
+          );
+          checked += 1;
+        }
+      }
+    }
+    expect(checked).toBe(40);
+  });
+
+  it("keeps the warning, never Copied or Next, until the stale command is removed or replaced by a current copy", () => {
+    const stuck = dkg.ceremonyCopyResult({
+      view: START,
+      outcome: { status: "stuck", decision: AGED } as never,
+      latest: true,
+      command: COMMAND,
+    })!;
+    expect(stuck.view).toEqual({ copied: null, stale: true });
+    expect(stuck.notice).toEqual({
+      kind: "stale",
+      behind: { kind: "hold", decision: AGED },
+      clearRefused: false,
+    });
+    // Next holds: nothing counts as copied
+    expect(stuck.view.copied).toBeNull();
+    // a clear the browser refuses keeps the warning, and says it was refused again
+    const refused = dkg.ceremonyClearResult({
+      view: stuck.view,
+      notice: stuck.notice,
+      cleared: false,
+    });
+    expect(refused).toEqual({
+      view: { copied: null, stale: true },
+      notice: {
+        kind: "stale",
+        behind: { kind: "hold", decision: AGED },
+        clearRefused: true,
+      },
+    });
+    // a clear it allows removes it; the reason of the hold is shown again
+    const cleared = dkg.ceremonyClearResult({
+      view: refused.view,
+      notice: refused.notice,
+      cleared: true,
+    });
+    expect(cleared).toEqual({
+      view: { copied: null, stale: false },
+      notice: { kind: "hold", decision: AGED },
+    });
+    // a held or refused copy meanwhile wrote nothing: the warning stays
+    for (const o of [
+      { status: "held", decision: NOT_READY },
+      { status: "refused" },
+    ] as const) {
+      const r = dkg.ceremonyCopyResult({
+        view: stuck.view,
+        outcome: o as never,
+        latest: true,
+        command: COMMAND,
+      })!;
+      expect(r.view, o.status).toEqual({ copied: null, stale: true });
+      expect(r.notice.kind, o.status).toBe("stale");
+    }
+    // a current copy replaces it: Copied, no notice
+    expect(
+      dkg.ceremonyCopyResult({
+        view: stuck.view,
+        outcome: { status: "copied" } as never,
+        latest: true,
+        command: COMMAND,
+      }),
+    ).toEqual({
+      view: { copied: COMMAND, stale: false },
+      notice: { kind: "none" },
+    });
+  });
+
+  it("on seeded sequences of copies, older writes and clears, never contradicts the clipboard", () => {
+    const random = prng(SEED);
+    let staleSeen = 0;
+    let refusedClears = 0;
+    for (let trace = 0; trace < 64; trace += 1) {
+      let view: View = START;
+      let notice: Notice = { kind: "none" };
+      let clip: Clip = "before";
+      const steps = 1 + Math.floor(random() * 12);
+      for (let i = 0; i < steps; i += 1) {
+        const label = `seed ${SEED} trace ${trace} step ${i}`;
+        if (notice.kind === "stale" && random() < 0.4) {
+          const ok = random() < 0.5;
+          const r = dkg.ceremonyClearResult({
+            view,
+            notice: notice as never,
+            cleared: ok,
+          });
+          view = r.view as View;
+          notice = r.notice as Notice;
+          if (ok) clip = "empty";
+          else refusedClears += 1;
+          consistent(
+            view,
+            notice,
+            clip,
+            `${label} clear ${ok ? "allowed" : "refused"}`,
+          );
+          continue;
+        }
+        const o = OUTCOMES[Math.floor(random() * OUTCOMES.length)];
+        const latest = random() < 0.6;
+        const r = dkg.ceremonyCopyResult({
+          view,
+          outcome: o as never,
+          latest,
+          command: COMMAND,
+        });
+        expect(r, `${label} ${o.status}`).toEqual(expected(o, latest, view));
+        if (r) {
+          view = r.view as View;
+          notice = r.notice as Notice;
+        }
+        clip = clipAfter(clip, o);
+        if (view.stale) staleSeen += 1;
+        consistent(
+          view,
+          notice,
+          clip,
+          `${label} ${o.status} ${latest ? "latest" : "older"}`,
+        );
+      }
+    }
+    expect(staleSeen).toBeGreaterThan(0);
+    expect(refusedClears).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Two copy clicks whose writes overlap
+// ---------------------------------------------------------------------------
+//
+// The owner clicks Copy, and again before the first click's slow write has
+// taken effect. The second write takes effect at once, while everything is
+// current: Copied. The first write then takes effect after the health reply
+// it was checked with has aged: it does not count and is cleared at once,
+// which also removes what the second click copied. The page must then show
+// neither Copied nor Next, and tell why; if the browser refuses the clear,
+// it must warn that the clipboard holds a command that is no longer current.
+
+describe("two copy clicks whose writes overlap", () => {
+  const CONTEXT = "hoodi|ctx|pop";
+  const HEALTH_AT = 1000;
+  const account = {
+    ok: true as const,
+    contextKey: CONTEXT,
+    owner: OWNER,
+    nonce: 65535,
+    exists: true,
+  };
+  const setup = async () => {
+    const c = caseById("resign-hoodi-10-single-65535");
+    const request = dkg.buildCeremonyRequest(inputOf(c));
+    const message = dkg.ceremonySigningMessage(request);
+    const signature = await ownerAccount.signMessage({ message });
+    let state = dkg.initialCeremonyState("inputs-1");
+    state = dkg.ceremonyReducer(state, {
+      type: "prepare",
+      inputs: "inputs-1",
+      contextKey: CONTEXT,
+      request,
+      message,
+    });
+    const id = (state.step as { id: number }).id;
+    state = dkg.ceremonyReducer(state, { type: "signature", id, signature });
+    const command = dkg.ceremonyCommandFor(
+      { request, message, signature },
+      "mac",
+    );
+    return { state, id, command };
+  };
+  const deferred = () => {
+    let release: () => void = () => undefined;
+    const done = new Promise<void>((r) => {
+      release = r;
+    });
+    return { done, release };
+  };
+
+  const overlap = async ({
+    item,
+    clearRefused = false,
+  }: {
+    item: boolean;
+    clearRefused?: boolean;
+  }) => {
+    const { state, id, command } = await setup();
+    const clock = { now: HEALTH_AT };
+    const health = { passed: true, receivedAt: HEALTH_AT };
+    const decideAt = (at: number, healthNow: typeof health) =>
+      dkg.decideCeremonyStep({
+        effect: "copy",
+        started: { id, command },
+        state,
+        inputsNow: "inputs-1",
+        account,
+        health: healthNow,
+        effectAt: at,
+        shownNow: command,
+        copiedNow: null,
+      });
+    const clip = { content: "before", writes: [] as string[] };
+    const write = (text: string) => {
+      clip.content = text;
+      clip.writes.push(text === "" ? "cleared" : "command");
+    };
+    // the first click's write of the command waits for `slow`
+    const slow = deferred();
+    const clipboardFor = (wait: Promise<void> | null) => {
+      let first = true;
+      const once = async (text: string) => {
+        if (first && text !== "" && wait) {
+          first = false;
+          await wait;
+        }
+        if (text === "" && clearRefused) throw new Error("refused");
+        write(text);
+      };
+      return {
+        writeLater: item
+          ? async (text: Promise<string>) => once(await text)
+          : undefined,
+        writeText: once,
+      };
+    };
+    let view = { copied: null as string | null, stale: false };
+    let notice: unknown = { kind: "none" };
+    let clicks = 0;
+    const apply = (click: number, outcome: unknown) => {
+      const r = dkg.ceremonyCopyResult({
+        view,
+        outcome: outcome as never,
+        latest: click === clicks,
+        command,
+      });
+      if (r) {
+        view = r.view;
+        notice = r.notice;
+      }
+    };
+    // first click: decided on the health reply received at HEALTH_AT
+    const first = ++clicks;
+    const firstHealth = { ...health };
+    const firstDone = dkg
+      .copyCeremonyCommand({
+        decided: Promise.resolve(decideAt(clock.now, firstHealth)),
+        clipboard: clipboardFor(slow.done),
+        atEffect: () => decideAt(clock.now, firstHealth),
+      })
+      .then((o) => apply(first, o));
+    // second click a second later, on its own fresh reply: copied at once
+    clock.now += 1000;
+    const second = ++clicks;
+    const secondHealth = { passed: true, receivedAt: clock.now };
+    await dkg
+      .copyCeremonyCommand({
+        decided: Promise.resolve(decideAt(clock.now, secondHealth)),
+        clipboard: clipboardFor(null),
+        atEffect: () => decideAt(clock.now, secondHealth),
+      })
+      .then((o) => apply(second, o));
+    const afterSecond = { view: { ...view }, clip: clip.content };
+    // the first write takes effect 11 s after its health reply
+    clock.now = HEALTH_AT + keyshares.FURTHER_CHECK_FRESH_MS + 1000;
+    slow.release();
+    await firstDone;
+    const nextNow = dkg.decideCeremonyStep({
+      effect: "next",
+      started: { id, command },
+      state,
+      inputsNow: "inputs-1",
+      account,
+      health: { passed: true, receivedAt: clock.now },
+      effectAt: clock.now,
+      shownNow: command,
+      copiedNow: view.copied,
+    });
+    return { afterSecond, view, notice, clip, command, nextNow };
+  };
+
+  it("withdraws the newer copy too when the older write lands late, and holds Next with the reason", async () => {
+    for (const item of [true, false]) {
+      const label = item ? "item" : "text";
+      const r = await overlap({ item });
+      // the second click was copied while everything was current
+      expect(r.afterSecond, label).toEqual({
+        view: { copied: r.command, stale: false },
+        clip: r.command,
+      });
+      // the older write landed late and was cleared, with what the newer one copied
+      expect(r.clip.content, label).toBe("");
+      expect(r.clip.writes, label).toEqual(["command", "command", "cleared"]);
+      expect(r.view, label).toEqual({ copied: null, stale: false });
+      expect(r.notice, label).toEqual({
+        kind: "hold",
+        decision: { action: "hold", reason: "aged" },
+      });
+      expect(r.nextNow, label).toEqual({
+        action: "hold",
+        reason: "not-copied",
+      });
+    }
+  });
+
+  it("warns that the clipboard holds a command no longer current when the browser refuses that clear", async () => {
+    for (const item of [true, false]) {
+      const label = item ? "item" : "text";
+      const r = await overlap({ item, clearRefused: true });
+      expect(r.clip.content, label).toBe(r.command);
+      expect(r.view, label).toEqual({ copied: null, stale: true });
+      expect(r.notice, label).toEqual({
+        kind: "stale",
+        behind: { kind: "hold", decision: { action: "hold", reason: "aged" } },
+        clearRefused: false,
+      });
+      expect(r.nextNow, label).toEqual({
+        action: "hold",
+        reason: "not-copied",
+      });
+    }
+  });
+});

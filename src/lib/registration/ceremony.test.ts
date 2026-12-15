@@ -2905,3 +2905,580 @@ function prng(seed: number) {
   };
 }
 const SEED = 560048;
+
+// ---------------------------------------------------------------------------
+// A contract owner's signature that is not one 65-byte signature
+// ---------------------------------------------------------------------------
+//
+// EIP-1271 leaves the signature's form to the wallet contract: a multisig may
+// aggregate several owners or use another scheme. The ceremony tool reads the
+// owner's signature from its flag as plain hex (no 0x prefix, an even number
+// of digits in either case, not empty), passes a contract owner's signature
+// unchanged to the wallet's isValidSignature, and refuses a signed request
+// whose signature is longer than 2048 bytes; an account's own signature is
+// one 65-byte signature. The stand-in wallet below approves, besides its
+// signer's 65-byte signature, a signature of any other length whose byte i is
+// byte (i mod 32) of the message hash XOR 0x5a, so each signature is bound to
+// one message.
+
+const SIGNATURE_MAX_BYTES = 2048;
+const anyLengthSignature = (message: string, length: number) => {
+  const hash = toBytes(hashMessage(message));
+  let hex = "";
+  for (let i = 0; i < length; i += 1)
+    hex += (hash[i % 32] ^ 0x5a).toString(16).padStart(2, "0");
+  return `0x${hex}` as Hex;
+};
+const anyLengthWallet = (signer: Address) => {
+  const asked: Hex[] = [];
+  return {
+    asked,
+    chain: {
+      getCode: async () => "0x6080" as Hex,
+      isValidSignature: async (hash: Hex, signature: Hex) => {
+        asked.push(signature);
+        const bytes = toBytes(signature);
+        let ok = false;
+        if (bytes.length === 65) {
+          const { recoverAddress } = await import("viem");
+          ok = await recoverAddress({ hash, signature })
+            .then((a) => a === signer)
+            .catch(() => false);
+        } else if (bytes.length > 0) {
+          const h = toBytes(hash);
+          ok = bytes.every((b, i) => b === (h[i % 32] ^ 0x5a));
+        }
+        return (ok ? "0x1626ba7e" : "0xffffffff") as Hex;
+      },
+    },
+  };
+};
+
+describe("a contract owner's signature of another length", () => {
+  const signedContract = async () => {
+    const c = caseById("resign-contract-hoodi-4-single-3");
+    const request = dkg.buildCeremonyRequest(inputOf(c));
+    const message = dkg.ceremonySigningMessage(request);
+    return { c, request, message };
+  };
+
+  it("accepts 1 to 2048 bytes the wallet contract approves and gives the tool exactly those bytes", async () => {
+    const { request, message } = await signedContract();
+    const full = await walletSigner.signMessage({ message });
+    for (const length of [1, 2, 64, 66, 130, 200, SIGNATURE_MAX_BYTES]) {
+      const signature = anyLengthSignature(message, length);
+      const wallet = anyLengthWallet(walletSigner.address);
+      await expect(
+        dkg.checkCeremonySignature(
+          { message, owner: CONTRACT_WALLET, signature },
+          wallet.chain,
+        ),
+        `${length} bytes`,
+      ).resolves.toEqual({ ok: true, signer: "contract" });
+      expect(wallet.asked).toEqual([signature]);
+      // the signed step keeps the signature and whose it is
+      let state = dkg.initialCeremonyState("inputs-1");
+      state = dkg.ceremonyReducer(state, {
+        type: "prepare",
+        inputs: "inputs-1",
+        contextKey: "ctx",
+        request,
+        message,
+      });
+      const id = (state.step as { id: number }).id;
+      state = dkg.ceremonyReducer(state, { type: "request", id });
+      state = dkg.ceremonyReducer(state, {
+        type: "signature",
+        id,
+        signature,
+        signer: "contract",
+      });
+      expect(state.step.status).toBe("signed");
+      expect((state.step as { signature: Hex }).signature).toBe(signature);
+      expect((state.step as { signer?: string }).signer).toBe("contract");
+      for (const os of SYSTEMS) {
+        const reference = dkg.ceremonyCommandFor(
+          { request, message, signature: full, signer: "contract" },
+          os,
+        );
+        const command = dkg.ceremonyCommandFor(
+          { request, message, signature, signer: "contract" },
+          os,
+        );
+        expect(command, `${length} bytes on ${os}`).toBe(
+          reference.replace(
+            `--signatures ${full.slice(2)} `,
+            `--signatures ${signature.slice(2)} `,
+          ),
+        );
+      }
+    }
+  });
+
+  it("keeps one 65-byte signature for an account owner", async () => {
+    const c = caseById("resign-hoodi-4-single-0");
+    const request = dkg.buildCeremonyRequest(inputOf(c));
+    const message = dkg.ceremonySigningMessage(request);
+    const own = await ownerAccount.signMessage({ message });
+    const eoaChain = {
+      getCode: async () => "0x" as Hex,
+      isValidSignature: async () => {
+        throw new Error("not a contract");
+      },
+    };
+    for (const signature of [
+      anyLengthSignature(message, 2),
+      anyLengthSignature(message, 64),
+      `${own}00` as Hex,
+      own.slice(0, -2) as Hex,
+    ]) {
+      await expect(
+        dkg.checkCeremonySignature(
+          { message, owner: OWNER, signature },
+          eoaChain,
+        ),
+      ).resolves.toEqual({ ok: false, reason: "malformed" });
+      for (const signer of ["eoa", undefined] as const) {
+        expect(
+          refusal(() =>
+            dkg.ceremonyCommandFor(
+              { request, message, signature, signer },
+              "mac",
+            ),
+          ),
+        ).toBe("signature");
+      }
+    }
+    expect(
+      dkg.ceremonyCommandFor(
+        { request, message, signature: own, signer: "eoa" },
+        "mac",
+      ),
+    ).toContain(`--signatures ${own.slice(2)} `);
+  });
+
+  it("reads the signature forms the tool reads and refuses the ones it refuses", async () => {
+    const two = "abCD";
+    const longest = "ab".repeat(SIGNATURE_MAX_BYTES);
+    for (const [text, read] of [
+      [`0x${two}`, `0x${two}`],
+      [two, `0x${two}`],
+      [`  0x${two}\n`, `0x${two}`],
+      [`0X${two}`, `0x${two}`],
+      ["0x00", "0x00"],
+      [`0x${longest}`, `0x${longest}`],
+      [longest, `0x${longest}`],
+    ] as const) {
+      expect(dkg.parseCeremonySignature(text), JSON.stringify(text)).toBe(read);
+    }
+    for (const text of [
+      "",
+      "   ",
+      "0x",
+      "0X",
+      "0x123",
+      "123",
+      "0xzz",
+      "0x12 34",
+      "0x0x12",
+      "0x12\n0x34",
+      `0x${longest}ab`,
+      `${longest}ab`,
+    ]) {
+      expect(dkg.parseCeremonySignature(text), JSON.stringify(text)).toBeNull();
+    }
+    const { request, message } = await signedContract();
+    for (const signature of ["0x", "0x123", "1234", "0xzz", `0x${longest}ab`]) {
+      const wallet = anyLengthWallet(walletSigner.address);
+      await expect(
+        dkg.checkCeremonySignature(
+          { message, owner: CONTRACT_WALLET, signature: signature as Hex },
+          wallet.chain,
+        ),
+        signature.slice(0, 12),
+      ).resolves.toEqual({ ok: false, reason: "malformed" });
+      expect(wallet.asked).toEqual([]);
+      expect(
+        refusal(() =>
+          dkg.ceremonyCommandFor(
+            {
+              request,
+              message,
+              signature: signature as Hex,
+              signer: "contract",
+            },
+            "mac",
+          ),
+        ),
+      ).toBe("signature");
+    }
+  });
+
+  it("binds a contract signature of another length to the request it was made for", async () => {
+    const { c, request, message } = await signedContract();
+    const signature = anyLengthSignature(message, 2);
+    const other = dkg.buildCeremonyRequest({ ...inputOf(c), nonce: 4n });
+    const otherMessage = dkg.ceremonySigningMessage(other);
+    expect(otherMessage).not.toBe(message);
+    await expect(
+      dkg.checkCeremonySignature(
+        { message: otherMessage, owner: CONTRACT_WALLET, signature },
+        anyLengthWallet(walletSigner.address).chain,
+      ),
+    ).resolves.toEqual({ ok: false, reason: "wrong-signer" });
+    expect(
+      refusal(() =>
+        dkg.ceremonyCommandFor(
+          { request: other, message, signature, signer: "contract" },
+          "mac",
+        ),
+      ),
+    ).toBe("message");
+    // a change of the inputs discards it with the request
+    let state = dkg.initialCeremonyState("inputs-1");
+    state = dkg.ceremonyReducer(state, {
+      type: "prepare",
+      inputs: "inputs-1",
+      contextKey: "ctx",
+      request,
+      message,
+    });
+    const id = (state.step as { id: number }).id;
+    state = dkg.ceremonyReducer(state, {
+      type: "signature",
+      id,
+      signature,
+      signer: "contract",
+    });
+    state = dkg.ceremonyReducer(state, { type: "inputs", inputs: "inputs-2" });
+    expect(state.step.status).toBe("empty");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A copy whose clipboard write takes effect after its checks
+// ---------------------------------------------------------------------------
+//
+// The browser decides when a clipboard write takes effect. What the copy acts
+// on must still be current when the write has taken effect: the signed
+// request and the inputs it was signed for, the click's account read for the
+// same context and nonce, a passed health reply no older than the further
+// check limit, and the command still shown. Otherwise the copy does not count
+// and the command does not stay on the clipboard.
+
+describe("a copy whose clipboard write takes effect later", () => {
+  const CONTEXT = "hoodi|ctx|pop";
+  const BEFORE = "clipboard before the copy";
+  const HEALTH_AT = 1000;
+  const setup = async () => {
+    const c = caseById("resign-hoodi-10-single-65535");
+    const request = dkg.buildCeremonyRequest(inputOf(c));
+    const message = dkg.ceremonySigningMessage(request);
+    const signature = await ownerAccount.signMessage({ message });
+    let state = dkg.initialCeremonyState("inputs-1");
+    state = dkg.ceremonyReducer(state, {
+      type: "prepare",
+      inputs: "inputs-1",
+      contextKey: CONTEXT,
+      request,
+      message,
+    });
+    const id = (state.step as { id: number }).id;
+    state = dkg.ceremonyReducer(state, { type: "signature", id, signature });
+    const command = dkg.ceremonyCommandFor(
+      { request, message, signature },
+      "mac",
+    );
+    return { state, id, command };
+  };
+  const account = {
+    ok: true as const,
+    contextKey: CONTEXT,
+    owner: OWNER,
+    nonce: 65535,
+    exists: true,
+  };
+  type Change = "none" | "inputs" | "reset" | "shown" | "health-failed";
+
+  /**
+   * One copy click: decided when the health reply came (`HEALTH_AT`), with a
+   * clipboard whose write of the command takes `delayMs`, through the
+   * ClipboardItem path (`item`) or the text-only path, while `change`
+   * happens during the write.
+   */
+  const copyOnce = async ({
+    delayMs,
+    item,
+    change = "none",
+    clearRefused = false,
+    itemRefused = false,
+    decideHold = false,
+  }: {
+    delayMs: number;
+    item: boolean;
+    change?: Change;
+    clearRefused?: boolean;
+    itemRefused?: boolean;
+    decideHold?: boolean;
+  }) => {
+    const { state, id, command } = await setup();
+    const clock = { now: HEALTH_AT };
+    const page = {
+      state,
+      inputs: "inputs-1",
+      shown: command as string | null,
+      health: { passed: true, receivedAt: HEALTH_AT },
+    };
+    const during = () => {
+      if (change === "inputs") {
+        page.inputs = "inputs-2";
+        page.state = dkg.ceremonyReducer(page.state, {
+          type: "inputs",
+          inputs: "inputs-2",
+        });
+        page.shown = null;
+      } else if (change === "reset") {
+        page.state = dkg.ceremonyReducer(page.state, { type: "reset" });
+        page.shown = null;
+      } else if (change === "shown") {
+        page.shown = command.replace("--nonce 65535", "--nonce 65536");
+      } else if (change === "health-failed") {
+        page.health = { passed: false, receivedAt: HEALTH_AT };
+      }
+    };
+    const decideAt = (at: number) =>
+      dkg.decideCeremonyStep({
+        effect: "copy",
+        started: { id, command },
+        state: page.state,
+        inputsNow: page.inputs,
+        account,
+        health: page.health,
+        effectAt: at,
+        shownNow: page.shown,
+        copiedNow: null,
+      });
+    const clip = { content: BEFORE, writes: [] as string[] };
+    let delayed = false;
+    const slow = async (text: string) => {
+      // the first write of the command is the slow one; it changes the page meanwhile
+      if (!delayed && text !== "") {
+        delayed = true;
+        during();
+        clock.now += delayMs;
+      }
+      clip.content = text;
+      clip.writes.push(text === "" ? "cleared" : "command");
+    };
+    const clipboard = {
+      writeLater: item
+        ? async (text: Promise<string>) => {
+            const t = await text;
+            if (itemRefused) throw new Error("refused");
+            await slow(t);
+          }
+        : undefined,
+      writeText: async (text: string) => {
+        if (text === "" && clearRefused) throw new Error("refused");
+        await slow(text);
+      },
+    };
+    const decided = Promise.resolve(
+      decideHold
+        ? ({ action: "hold", reason: "not-ready" } as const)
+        : decideAt(clock.now),
+    );
+    const outcome = await dkg.copyCeremonyCommand({
+      decided,
+      clipboard,
+      atEffect: () => decideAt(clock.now),
+    });
+    return { outcome, clip, command, clock };
+  };
+
+  it("copies when the write takes effect while every check is still current", async () => {
+    for (const item of [true, false]) {
+      for (const delayMs of [0, 2000, keyshares.FURTHER_CHECK_FRESH_MS]) {
+        const { outcome, clip, command } = await copyOnce({ delayMs, item });
+        expect(outcome, `${item ? "item" : "text"} ${delayMs} ms`).toEqual({
+          status: "copied",
+        });
+        expect(clip.content).toBe(command);
+      }
+    }
+  });
+
+  it("does not leave the command copied when the write takes effect after the health reply aged, on either path", async () => {
+    for (const item of [true, false]) {
+      const { outcome, clip } = await copyOnce({
+        delayMs: keyshares.FURTHER_CHECK_FRESH_MS + 1000,
+        item,
+      });
+      expect(outcome, item ? "item" : "text").toEqual({
+        status: "withdrawn",
+        decision: { action: "hold", reason: "aged" },
+      });
+      expect(clip.content).toBe("");
+      expect(clip.writes).toEqual(["command", "cleared"]);
+    }
+    // nothing counts as copied, so Next holds
+    const { state, id, command } = await setup();
+    expect(
+      dkg.decideCeremonyStep({
+        effect: "next",
+        started: { id, command },
+        state,
+        inputsNow: "inputs-1",
+        account,
+        health: { passed: true, receivedAt: HEALTH_AT },
+        effectAt: HEALTH_AT + 10,
+        shownNow: command,
+        copiedNow: null,
+      }),
+    ).toEqual({ action: "hold", reason: "not-copied" });
+  });
+
+  it("decides again when the write takes effect, for every input of the copy", async () => {
+    for (const [change, reason] of [
+      ["inputs", "not-signed"],
+      ["reset", "not-signed"],
+      ["shown", "changed"],
+      ["health-failed", "not-ready"],
+    ] as const) {
+      for (const item of [true, false]) {
+        const { outcome, clip } = await copyOnce({
+          delayMs: 50,
+          item,
+          change,
+        });
+        expect(outcome, `${change} ${item ? "item" : "text"}`).toEqual({
+          status: "withdrawn",
+          decision: { action: "hold", reason },
+        });
+        expect(clip.content).toBe("");
+      }
+    }
+  });
+
+  it("never reports a copy when the browser refuses to clear a write that came too late", async () => {
+    for (const item of [true, false]) {
+      const { outcome, clip, command } = await copyOnce({
+        delayMs: keyshares.FURTHER_CHECK_FRESH_MS + 1000,
+        item,
+        clearRefused: true,
+      });
+      expect(outcome).toEqual({
+        status: "stuck",
+        decision: { action: "hold", reason: "aged" },
+      });
+      expect(clip.content).toBe(command);
+    }
+  });
+
+  it("writes nothing for a held click, and tells a refused write apart", async () => {
+    for (const item of [true, false]) {
+      const { outcome, clip } = await copyOnce({
+        delayMs: 0,
+        item,
+        decideHold: true,
+      });
+      expect(outcome).toEqual({
+        status: "held",
+        decision: { action: "hold", reason: "not-ready" },
+      });
+      expect(clip.content).toBe(BEFORE);
+      expect(clip.writes).toEqual([]);
+    }
+    // a browser that refuses the item gets the text, checked the same way
+    const { outcome: fallback, clip: written } = await copyOnce({
+      delayMs: 0,
+      item: true,
+      itemRefused: true,
+    });
+    expect(fallback).toEqual({ status: "copied" });
+    expect(written.writes).toEqual(["command"]);
+    const { outcome: fallbackLate, clip: cleared } = await copyOnce({
+      delayMs: keyshares.FURTHER_CHECK_FRESH_MS + 1000,
+      item: true,
+      itemRefused: true,
+    });
+    expect(fallbackLate).toEqual({
+      status: "withdrawn",
+      decision: { action: "hold", reason: "aged" },
+    });
+    expect(cleared.content).toBe("");
+    const { state, id, command } = await setup();
+    const refused = await dkg.copyCeremonyCommand({
+      decided: Promise.resolve({ action: "go", text: command } as const),
+      clipboard: {
+        writeText: async () => {
+          throw new Error("refused");
+        },
+      },
+      atEffect: () =>
+        dkg.decideCeremonyStep({
+          effect: "copy",
+          started: { id, command },
+          state,
+          inputsNow: "inputs-1",
+          account,
+          health: { passed: true, receivedAt: HEALTH_AT },
+          effectAt: HEALTH_AT,
+          shownNow: command,
+          copiedNow: null,
+        }),
+    });
+    expect(refused).toEqual({ status: "refused" });
+    const aged = await dkg.copyCeremonyCommand({
+      decided: Promise.resolve({ action: "go", text: command } as const),
+      clipboard: {
+        writeText: async () => {
+          throw new Error("must not be written");
+        },
+      },
+      atEffect: () => ({ action: "hold", reason: "aged" }) as const,
+    });
+    expect(aged).toEqual({
+      status: "held",
+      decision: { action: "hold", reason: "aged" },
+    });
+  });
+
+  it("on seeded delays and changes during the write, keeps the command only when all is current at the effect", async () => {
+    const random = prng(SEED);
+    let copied = 0;
+    for (let i = 0; i < 160; i += 1) {
+      const pick = <T>(xs: readonly T[]) =>
+        xs[Math.floor(random() * xs.length)];
+      const delayMs = pick([
+        0,
+        1500,
+        keyshares.FURTHER_CHECK_FRESH_MS - 10,
+        keyshares.FURTHER_CHECK_FRESH_MS + 10,
+        11000,
+        30000,
+      ]);
+      const item = pick([true, false]);
+      const change = pick([
+        "none",
+        "none",
+        "inputs",
+        "reset",
+        "shown",
+        "health-failed",
+      ] as const);
+      const { outcome, clip, command } = await copyOnce({
+        delayMs,
+        item,
+        change,
+      });
+      const current =
+        change === "none" && delayMs <= keyshares.FURTHER_CHECK_FRESH_MS;
+      const label = `seed ${SEED} case ${i}: ${delayMs} ms ${item ? "item" : "text"} ${change}`;
+      expect(outcome.status, label).toBe(current ? "copied" : "withdrawn");
+      expect(clip.content === command, label).toBe(current);
+      if (current) copied += 1;
+    }
+    expect(copied).toBeGreaterThan(0);
+  });
+});

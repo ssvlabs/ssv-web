@@ -2017,3 +2017,150 @@ describe("copy and Next after their fresh checks", () => {
     });
   });
 });
+
+describe("a further check by the time its click takes effect", () => {
+  beforeAll(async () => {
+    await loadFor("mac");
+  });
+
+  // The health service's reply counts as current for 10 seconds after it
+  // arrives (the page treats an older reply as stale). A click whose account
+  // read is slow can take longer than that, so the reply's age is measured
+  // when the copy or Next would take effect, on the same clock as its arrival.
+  const WINDOW_MS = 10_000;
+
+  const shown = () => {
+    const result = okContext(STAGE_HOODI, "pop");
+    const target = targetOf(result, ready(result, 65536));
+    const command = keyshares.dkgInitCommandFor(target, {
+      operators: OPERATORS.slice(0, 4),
+      withdrawalAddress: WITHDRAWAL,
+      validatorsCount: 1,
+      os: "mac",
+    });
+    const account: AccountExports.AccountReadResult = {
+      ok: true,
+      contextKey: result.ok ? result.context.key : "",
+      owner: result.ok ? result.context.owner : OWNER_A,
+      nonce: 65536,
+      exists: true,
+    };
+    return {
+      result,
+      target,
+      command,
+      account,
+      key: keyshares.offlineCommandKey(target, command),
+    };
+  };
+
+  const decide = (
+    effect: "copy" | "next",
+    over: Partial<KeysharesExports.OfflineStepInput>,
+  ): KeysharesExports.OfflineStepDecision => {
+    const a = shown();
+    return keyshares.decideOfflineStep({
+      effect,
+      started: { target: a.target, command: a.command },
+      shownNow: a.key,
+      copiedNow: effect === "next" ? a.key : null,
+      account: a.account,
+      ready: { passed: true, receivedAt: 50_000 },
+      effectAt: 50_000,
+      ...over,
+    });
+  };
+
+  it("copies and continues on a reply received no longer ago than 10 seconds", () => {
+    const { command } = shown();
+    for (const effect of ["copy", "next"] as const) {
+      for (const age of [0, 1, 9_999, WINDOW_MS]) {
+        expect(
+          decide(effect, {
+            ready: { passed: true, receivedAt: 50_000 },
+            effectAt: 50_000 + age,
+          }),
+        ).toEqual({ action: "go", text: command });
+      }
+    }
+  });
+
+  it("copies nothing and does not continue on a reply older than 10 seconds at the effect", () => {
+    for (const effect of ["copy", "next"] as const) {
+      for (const age of [WINDOW_MS + 1, 12_000, 14_900, 25_000]) {
+        expect(
+          decide(effect, {
+            ready: { passed: true, receivedAt: 50_000 },
+            effectAt: 50_000 + age,
+          }),
+        ).toEqual({ action: "hold", reason: "aged" });
+      }
+    }
+  });
+
+  it("treats a reply without an effect time, or one dated after the effect, as not current", () => {
+    for (const effect of ["copy", "next"] as const) {
+      expect(
+        decide(effect, {
+          ready: { passed: true, receivedAt: 50_000 },
+          effectAt: undefined,
+        }),
+      ).toEqual({ action: "hold", reason: "aged" });
+      expect(
+        decide(effect, {
+          ready: { passed: true, receivedAt: 50_001 },
+          effectAt: 50_000,
+        }),
+      ).toEqual({ action: "hold", reason: "aged" });
+      expect(
+        decide(effect, {
+          ready: { passed: true, receivedAt: Number.NaN },
+          effectAt: 50_000,
+        }),
+      ).toEqual({ action: "hold", reason: "aged" });
+    }
+  });
+
+  it("gives a failed check or a moved account its own reason, whatever the reply's age", () => {
+    const a = shown();
+    expect(
+      decide("copy", {
+        ready: { passed: false, receivedAt: 50_000 },
+        effectAt: 70_000,
+      }),
+    ).toEqual({ action: "hold", reason: "not-ready" });
+    expect(
+      decide("next", {
+        account: { ...a.account, ok: true, nonce: 65537 },
+        effectAt: 70_000,
+      }),
+    ).toEqual({ action: "hold", reason: "nonce-changed" });
+    expect(
+      decide("copy", {
+        account: { ok: false, reason: "unavailable" },
+        effectAt: 70_000,
+      }),
+    ).toEqual({ action: "hold", reason: "unavailable" });
+  });
+
+  it("says whether a further check is still current at a given moment", () => {
+    const check = { passed: true, receivedAt: 1_000 };
+    expect(keyshares.isFurtherCheckCurrent(check, 1_000)).toBe(true);
+    expect(keyshares.isFurtherCheckCurrent(check, 1_000 + WINDOW_MS)).toBe(
+      true,
+    );
+    expect(keyshares.isFurtherCheckCurrent(check, 1_000 + WINDOW_MS + 1)).toBe(
+      false,
+    );
+    expect(keyshares.isFurtherCheckCurrent(check, 999)).toBe(false);
+    expect(
+      keyshares.isFurtherCheckCurrent(
+        { passed: false, receivedAt: 1_000 },
+        1_000,
+      ),
+    ).toBe(false);
+    // a check that has no reply time to age (none was made) stays current
+    expect(keyshares.isFurtherCheckCurrent(true, 1_000_000)).toBe(true);
+    expect(keyshares.isFurtherCheckCurrent(false, 1_000_000)).toBe(false);
+  });
+});

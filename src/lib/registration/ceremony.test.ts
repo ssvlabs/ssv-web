@@ -3977,3 +3977,281 @@ describe("two copy clicks whose writes overlap", () => {
     }
   });
 });
+
+// ---------------------------------------------------------------------------
+// A clear asked for from the warning, and the copies around it
+// ---------------------------------------------------------------------------
+//
+// The owner selects Retry on the warning that the clipboard holds a stale
+// command: the page asks the browser to clear the clipboard, and the browser
+// decides when that clear takes effect. A copy whose decision is in while
+// that clear is still pending must not write before it, or the clear would
+// remove the command the copy just wrote. And when the clear takes effect,
+// what it means is judged on what the page shows at that moment, not when
+// it was asked for: a clear the browser allowed leaves the clipboard empty,
+// so a command shown as Copied meanwhile is no longer there; a clear it
+// refused changed nothing, so it warns again only if a stale command is
+// still there.
+
+describe("a clear asked for from the warning, and the copies around it", () => {
+  const COMMAND = "the signed ceremony command";
+  const GO = { action: "go", text: COMMAND } as const;
+  const AGED = { action: "hold", reason: "aged" } as const;
+  const NOT_READY = { action: "hold", reason: "not-ready" } as const;
+  type Clip = "before" | "current" | "empty" | "stale";
+  type View = { copied: string | null; stale: boolean };
+  type Own =
+    | { kind: "none" }
+    | { kind: "hold"; decision: { action: "hold"; reason: string } }
+    | { kind: "refused" }
+    | { kind: "cleared" };
+  type Notice = Own | { kind: "stale"; behind: Own; clearRefused: boolean };
+  const deferred = () => {
+    let release: () => void = () => undefined;
+    const done = new Promise<void>((r) => {
+      release = r;
+    });
+    return { done, release };
+  };
+  const flush = async () => {
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  };
+
+  it("writes a copy only once a clear asked for before its decision was in has taken effect, on both paths", async () => {
+    for (const item of [true, false]) {
+      const label = item ? "item" : "text";
+      const clip = { content: "stale command", writes: [] as string[] };
+      const clearLands = deferred();
+      const write = (text: string) => {
+        clip.content = text;
+        clip.writes.push(text === "" ? "cleared" : "command");
+      };
+      const clipboard = {
+        writeLater: item
+          ? async (text: Promise<string>) => write(await text)
+          : undefined,
+        writeText: async (text: string) => {
+          if (text === "") await clearLands.done;
+          write(text);
+        },
+      };
+      // the clears the page has asked for; none pending when the copy is clicked
+      let pending: Promise<unknown> = Promise.resolve();
+      const decision = deferred();
+      const copied = dkg.copyCeremonyCommand({
+        decided: decision.done.then(() => GO),
+        clipboard,
+        atEffect: () => GO,
+        before: () => pending,
+      } as never);
+      // the owner selects Retry while the copy's checks are made
+      pending = clipboard.writeText("");
+      decision.release();
+      await flush();
+      expect(clip.writes, `${label}: nothing written before the clear`).toEqual(
+        [],
+      );
+      clearLands.release();
+      const outcome = await copied;
+      expect(outcome, label).toEqual({ status: "copied" });
+      expect(clip.writes, label).toEqual(["cleared", "command"]);
+      expect(clip.content, label).toBe(COMMAND);
+    }
+  });
+
+  it("a held copy writes nothing and does not wait for a pending clear", async () => {
+    const writes: string[] = [];
+    const never = new Promise<void>(() => undefined);
+    const outcome = await dkg.copyCeremonyCommand({
+      decided: Promise.resolve(NOT_READY),
+      clipboard: {
+        writeText: async (t: string) => {
+          writes.push(t);
+        },
+      },
+      atEffect: () => NOT_READY,
+      before: () => never,
+    } as never);
+    expect(outcome).toEqual({ status: "held", decision: NOT_READY });
+    expect(writes).toEqual([]);
+  });
+
+  it("judges a clear on what the page shows when it takes effect", () => {
+    const staleOf = (behind: Own, clearRefused = false): Notice => ({
+      kind: "stale",
+      behind,
+      clearRefused,
+    });
+    const cases: {
+      label: string;
+      view: View;
+      notice: Notice;
+      cleared: boolean;
+      want: { view: View; notice: Notice };
+    }[] = [
+      {
+        label: "allowed after a copy took effect meanwhile",
+        view: { copied: COMMAND, stale: false },
+        notice: { kind: "none" },
+        cleared: true,
+        want: {
+          view: { copied: null, stale: false },
+          notice: { kind: "cleared" },
+        },
+      },
+      {
+        label: "refused after a copy took effect meanwhile",
+        view: { copied: COMMAND, stale: false },
+        notice: { kind: "none" },
+        cleared: false,
+        want: {
+          view: { copied: COMMAND, stale: false },
+          notice: { kind: "none" },
+        },
+      },
+      {
+        label: "allowed after a late copy was cleared meanwhile",
+        view: { copied: null, stale: false },
+        notice: { kind: "hold", decision: AGED },
+        cleared: true,
+        want: {
+          view: { copied: null, stale: false },
+          notice: { kind: "hold", decision: AGED },
+        },
+      },
+      {
+        label: "refused after a late copy was cleared meanwhile",
+        view: { copied: null, stale: false },
+        notice: { kind: "hold", decision: AGED },
+        cleared: false,
+        want: {
+          view: { copied: null, stale: false },
+          notice: { kind: "hold", decision: AGED },
+        },
+      },
+      {
+        label: "allowed while the warning now has a newer hold behind it",
+        view: { copied: null, stale: true },
+        notice: staleOf({ kind: "hold", decision: NOT_READY }),
+        cleared: true,
+        want: {
+          view: { copied: null, stale: false },
+          notice: { kind: "hold", decision: NOT_READY },
+        },
+      },
+      {
+        label: "refused while the warning now has a newer hold behind it",
+        view: { copied: null, stale: true },
+        notice: staleOf({ kind: "hold", decision: NOT_READY }),
+        cleared: false,
+        want: {
+          view: { copied: null, stale: true },
+          notice: staleOf({ kind: "hold", decision: NOT_READY }, true),
+        },
+      },
+    ];
+    for (const c of cases) {
+      expect(
+        dkg.ceremonyClearResult({
+          view: c.view,
+          notice: c.notice as never,
+          cleared: c.cleared,
+        }),
+        c.label,
+      ).toEqual(c.want);
+    }
+  });
+
+  it("on seeded sequences of copies and clears that take effect later, never contradicts the clipboard", () => {
+    const OUTCOMES = [
+      { status: "copied" },
+      { status: "held", decision: NOT_READY },
+      { status: "refused" },
+      { status: "withdrawn", decision: AGED },
+      { status: "stuck", decision: AGED },
+    ] as const;
+    const clipAfter = (clip: Clip, status: string): Clip =>
+      status === "copied"
+        ? "current"
+        : status === "withdrawn"
+          ? "empty"
+          : status === "stuck"
+            ? "stale"
+            : clip;
+    const consistent = (view: View, notice: Notice, clip: Clip, l: string) => {
+      expect(view.stale, `${l}: stale warning exactly when stale`).toBe(
+        clip === "stale",
+      );
+      expect(notice.kind === "stale", `${l}: warning shown`).toBe(view.stale);
+      if (notice.kind !== "none" && notice.kind !== "stale") {
+        expect(clip, `${l}: ${notice.kind} with a stale command`).not.toBe(
+          "stale",
+        );
+      }
+      if (view.copied !== null) {
+        expect(clip, `${l}: Copied`).toBe("current");
+        expect(notice, `${l}: Copied with a notice`).toEqual({ kind: "none" });
+      }
+    };
+    const random = prng(SEED);
+    let landedAfterCopy = 0;
+    let refusedLanded = 0;
+    for (let trace = 0; trace < 96; trace += 1) {
+      let view: View = { copied: null, stale: false };
+      let notice: Notice = { kind: "none" };
+      let clip: Clip = "before";
+      // clears asked for and not yet taken effect, oldest first: allowed or refused
+      const pending: boolean[] = [];
+      const steps = 2 + Math.floor(random() * 14);
+      for (let i = 0; i < steps; i += 1) {
+        const l = `seed ${SEED} trace ${trace} step ${i}`;
+        const r = random();
+        if (pending.length && r < 0.3) {
+          const ok = pending.shift()!;
+          if (ok && view.copied !== null) landedAfterCopy += 1;
+          if (!ok) refusedLanded += 1;
+          const got = dkg.ceremonyClearResult({
+            view,
+            notice: notice as never,
+            cleared: ok,
+          });
+          view = got.view as View;
+          notice = got.notice as Notice;
+          if (ok) clip = "empty";
+          consistent(
+            view,
+            notice,
+            clip,
+            `${l} clear ${ok ? "allowed" : "refused"}`,
+          );
+          continue;
+        }
+        if (notice.kind === "stale" && r < 0.55) {
+          pending.push(random() < 0.6);
+          continue;
+        }
+        const o = OUTCOMES[Math.floor(random() * OUTCOMES.length)];
+        const latest = random() < 0.6;
+        const got = dkg.ceremonyCopyResult({
+          view,
+          outcome: o as never,
+          latest,
+          command: COMMAND,
+        });
+        if (got) {
+          view = got.view as View;
+          notice = got.notice as Notice;
+        }
+        clip = clipAfter(clip, o.status);
+        consistent(
+          view,
+          notice,
+          clip,
+          `${l} ${o.status} ${latest ? "latest" : "older"}`,
+        );
+      }
+    }
+    expect(landedAfterCopy).toBeGreaterThan(0);
+    expect(refusedLanded).toBeGreaterThan(0);
+  });
+});

@@ -74,7 +74,16 @@ export type OfflineCommandState = {
   copiedKey: string | null;
   /** Why the last copy click copied nothing. */
   notice: Exclude<CommandCopyDecision, { action: "copy" }>["reason"] | null;
-  copy: (target: OfflineCommandTarget, command: string) => Promise<void>;
+  /**
+   * Copies the shown command after a fresh account read. `ready`, when
+   * given, is a further check made at the same moment; the command is copied
+   * only when it resolves true.
+   */
+  copy: (
+    target: OfflineCommandTarget,
+    command: string,
+    ready?: () => Promise<boolean>,
+  ) => Promise<void>;
   retry: () => void;
 };
 
@@ -119,21 +128,34 @@ const useOfflineCommand = (): OfflineCommandState => {
 
   const result = registration.result;
   const copy = useCallback(
-    async (target: OfflineCommandTarget, command: string) => {
+    async (
+      target: OfflineCommandTarget,
+      command: string,
+      ready?: () => Promise<boolean>,
+    ) => {
       if (!result.ok || result.context.key !== target.contextKey) return;
       const decision = readRegistrationAccount(result.context, {
         isCurrent: (c) => contextKeyRef.current === c.key,
       }).then((fresh) => decideCommandCopy({ target, command }, fresh));
+      const allowed = ready
+        ? ready().catch(() => false)
+        : Promise.resolve(true);
+      const both = Promise.all([decision, allowed]);
       const written = await writeClipboard(
-        decision.then((d) => (d.action === "copy" ? d.text : null)),
+        both.then(([d, ok]) => (d.action === "copy" && ok ? d.text : null)),
       );
-      const d = await decision;
-      if (d.action === "copy" && written) {
+      const [d, ok] = await both;
+      if (d.action === "copy" && ok && written) {
         setCopied(offlineCommandKey(target, command));
         setNotice(null);
         return;
       }
       setCopied(null);
+      if (d.action === "copy" && !ok) {
+        // the further check refused; its own notice says why
+        setNotice(null);
+        return;
+      }
       setNotice(d.action === "copy" ? "unavailable" : d.reason);
       void requestAccount();
     },
@@ -219,7 +241,8 @@ export const DistributeOffline: FC = () => {
 
   const selectedOperators = useSelectedOperatorIds();
   const operators = useOperators(selectedOperators);
-  const health = useOperatorsDKGHealth(operators.data ?? [], {
+  const shownOperators = operators.data ?? [];
+  const health = useOperatorsDKGHealth(shownOperators, {
     enabled: isNew,
   });
   const hasOutdatedOperator = health.data?.some(({ isOutdated }) => isOutdated);
@@ -236,9 +259,8 @@ export const DistributeOffline: FC = () => {
     (hasOutdatedOperator
       ? hasUnhealthyOperators || !isAllOperatorsAreOutdated
       : hasUnhealthyOperators) || health.hasOperatorsBelowMinVersionForAddress;
-  // a reply that is not a list cannot be checked
-  const healthUnreadable =
-    health.isSuccess && !Array.isArray(health.reply as unknown);
+  // a reply that is not a list of objects cannot be checked
+  const healthUnreadable = health.isSuccess && health.data === undefined;
 
   // A proof ceremony needs every operator on exactly the pre-release, and a
   // complete health reply for the selection.
@@ -250,6 +272,38 @@ export const DistributeOffline: FC = () => {
     : null;
   const popChecking =
     isPop && (operators.isLoading || health.isLoading || health.isFetching);
+
+  // The health reply above may be old by the time the owner copies the proof
+  // ceremony command. The copy therefore asks the health service again for
+  // exactly the operators in the command and copies only when that reply is
+  // healthy for all of them. When the service gives no reply, the command
+  // waits behind a notice with Retry (the form keeps what was entered).
+  const operatorsKey = JSON.stringify(
+    shownOperators.map(({ id, dkg_address }) => [id, dkg_address]),
+  );
+  const [healthHold, setHealthHold] = useState<{
+    operatorsKey: string;
+    checking: boolean;
+  } | null>(null);
+  const held = healthHold?.operatorsKey === operatorsKey ? healthHold : null;
+  const confirmOperatorsNow = async () => {
+    const fresh = await health.readFresh(shownOperators);
+    if (!fresh.ok) {
+      setHealthHold({ operatorsKey, checking: false });
+      return false;
+    }
+    return checkPopDkgOperators(shownOperators, fresh.reply).ok;
+  };
+  const retryOperatorsCheck = async () => {
+    setHealthHold({ operatorsKey, checking: true });
+    const fresh = await health.readFresh(shownOperators);
+    setHealthHold(fresh.ok ? null : { operatorsKey, checking: false });
+  };
+  const popOffline: OfflineCommandState = {
+    ...offline,
+    copy: (target, command) =>
+      offline.copy(target, command, confirmOperatorsNow),
+  };
 
   // While the account is read again, the instructions stay on the page (with
   // what the owner entered) and only the command waits for the read.
@@ -347,10 +401,32 @@ export const DistributeOffline: FC = () => {
     return (
       <DockerInstructions
         isOutdatedOperators={false}
-        operators={operators.data ?? []}
-        offline={offline}
-        target={dkgTarget}
-        pending={dkgPending}
+        operators={shownOperators}
+        offline={popOffline}
+        target={held ? null : dkgTarget}
+        pending={
+          !held ? (
+            dkgPending
+          ) : held.checking ? (
+            <Text variant="body-2-medium">
+              Checking the selected operators&apos; DKG nodes…
+            </Text>
+          ) : (
+            <Alert variant="error">
+              <AlertDescription className="flex items-center justify-between gap-4">
+                We could not check the selected operators&apos; DKG nodes, so
+                nothing was copied. Try again in a moment.
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void retryOperatorsCheck()}
+                >
+                  Retry
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )
+        }
       />
     );
   };

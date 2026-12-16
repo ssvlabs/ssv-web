@@ -2681,3 +2681,1202 @@ describe("seeded sweep: matrix pairs and traces against a separately written tra
     }
   }, 120_000);
 });
+
+// ===========================================================================
+
+describe("the wallet's own answer at the click: a request goes only to a wallet on the click's chain", () => {
+  beforeAll(loadAll, 120_000);
+
+  type WalletChain = SubmitExports.WalletChainAnswer;
+  const onChain = (chainId: number): WalletChain => ({ ok: true, chainId });
+  const ioWith = (
+    world: World,
+    answer: () => Promise<WalletChain>,
+  ): SubmitExports.SubmissionCheckIo => ({
+    ...ioFor(world),
+    askWalletChain: async () => {
+      world.calls.push({ read: "wallet", contextKey: null });
+      return answer();
+    },
+  });
+
+  it("reads the wallet's chain from its own answer, in any spelling a wallet gives it", () => {
+    expect(sub.walletChainFrom("0x88bb0")).toEqual(onChain(HOODI_CHAIN_ID));
+    expect(sub.walletChainFrom("0x88BB0")).toEqual(onChain(HOODI_CHAIN_ID));
+    expect(sub.walletChainFrom(HOODI_CHAIN_ID)).toEqual(
+      onChain(HOODI_CHAIN_ID),
+    );
+    expect(sub.walletChainFrom("560048")).toEqual(onChain(HOODI_CHAIN_ID));
+    expect(sub.walletChainFrom("0x1")).toEqual(onChain(1));
+    for (const bad of [
+      undefined,
+      null,
+      "",
+      "0x",
+      "hoodi",
+      "0xzz",
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      2 ** 60,
+      {},
+      [],
+      true,
+    ])
+      expect(sub.walletChainFrom(bad), String(bad)).toEqual({ ok: false });
+  });
+
+  it("asks the wallet itself, once, and takes no answer, a failure or a late answer as no answer", async () => {
+    const asked: string[] = [];
+    const provider = (answer: () => Promise<unknown>) => ({
+      request: async (a: { method: string }) => {
+        asked.push(a.method);
+        return answer();
+      },
+    });
+    expect(await sub.askWalletChain(provider(async () => "0x88bb0"))).toEqual(
+      onChain(HOODI_CHAIN_ID),
+    );
+    expect(asked).toEqual(["eth_chainId"]);
+    expect(await sub.askWalletChain(provider(async () => "0x1"))).toEqual(
+      onChain(1),
+    );
+    expect(await sub.askWalletChain(null)).toEqual({ ok: false });
+    expect(await sub.askWalletChain(undefined)).toEqual({ ok: false });
+    expect(
+      await sub.askWalletChain(
+        provider(async () => {
+          throw new Error("locked");
+        }),
+      ),
+    ).toEqual({ ok: false });
+    expect(await sub.askWalletChain(provider(async () => "mainnet"))).toEqual({
+      ok: false,
+    });
+    expect(
+      await sub.askWalletChain(
+        provider(() => new Promise(() => undefined)),
+        20,
+      ),
+    ).toEqual({ ok: false });
+  });
+
+  it("refuses a decided request when the wallet answers another chain or does not answer", async () => {
+    const c = await importCase("hoodi", 4, 2, 210);
+    const d = await decide(c);
+    expect(d.ok).toBe(true);
+    expect(
+      sub.decideWalletChain(d, HOODI_CHAIN_ID, onChain(HOODI_CHAIN_ID)),
+    ).toBe(d);
+    expect(sub.decideWalletChain(d, HOODI_CHAIN_ID, onChain(1))).toEqual({
+      ok: false,
+      reason: "wallet-chain",
+    });
+    expect(
+      sub.decideWalletChain(d, HOODI_CHAIN_ID, onChain(HOODI_CHAIN_ID + 1)),
+    ).toEqual({ ok: false, reason: "wallet-chain" });
+    expect(sub.decideWalletChain(d, HOODI_CHAIN_ID, { ok: false })).toEqual({
+      ok: false,
+      reason: "wallet-unanswered",
+    });
+    // a click already refused stays refused for its own reason
+    const refused = await decide(c, (w) => (w.nonce = 211));
+    expect(sub.decideWalletChain(refused, HOODI_CHAIN_ID, onChain(1))).toBe(
+      refused,
+    );
+  });
+
+  it("asks the wallet last, after every read, and sends nothing to a wallet the app still believes is on the chain", async () => {
+    const c = await importCase("hoodi", 4, 2, 220);
+    const world = worldFor("hoodi", c.intent, c.bytes, 220);
+    const d = await sub.runSubmissionCheck(
+      c.intent,
+      ioWith(world, async () => onChain(HOODI_CHAIN_ID)),
+    );
+    expect(d.ok).toBe(true);
+    const plain = await sub.runFinalCheck(
+      c.intent,
+      ioFor(worldFor("hoodi", c.intent, c.bytes, 220)),
+    );
+    if (d.ok && plain.ok)
+      expect(encodedRequest(d.request)).toBe(encodedRequest(plain.request));
+    expect(world.calls.at(-1)?.read).toBe("wallet");
+    expect(world.calls.filter((x) => x.read === "wallet")).toHaveLength(1);
+
+    // the app's own copy says the deployment's chain; the wallet says another
+    const silent = worldFor("hoodi", c.intent, c.bytes, 220);
+    expect(silent.wallet.chainId).toBe(HOODI_CHAIN_ID);
+    expect(
+      refusal(
+        await sub.runSubmissionCheck(
+          c.intent,
+          ioWith(silent, async () => onChain(1)),
+        ),
+      ),
+    ).toBe("wallet-chain");
+    for (const answer of [
+      async (): Promise<WalletChain> => ({ ok: false }),
+      async (): Promise<WalletChain> => {
+        throw new Error("wallet gone");
+      },
+    ])
+      expect(
+        refusal(
+          await sub.runSubmissionCheck(
+            c.intent,
+            ioWith(worldFor("hoodi", c.intent, c.bytes, 220), answer),
+          ),
+        ),
+      ).toBe("wallet-unanswered");
+
+    // a click the reads refuse never reaches the wallet, not even its question
+    const moved = worldFor("hoodi", c.intent, c.bytes, 221);
+    expect(
+      refusal(
+        await sub.runSubmissionCheck(
+          c.intent,
+          ioWith(moved, async () => onChain(HOODI_CHAIN_ID)),
+        ),
+      ),
+    ).toBe("nonce-advanced");
+    expect(moved.calls.some((x) => x.read === "wallet")).toBe(false);
+    const away = worldFor("hoodi", c.intent, c.bytes, 220);
+    away.wallet = { ...away.wallet, chainId: 1 };
+    expect(
+      refusal(
+        await sub.runSubmissionCheck(
+          c.intent,
+          ioWith(away, async () => onChain(1)),
+        ),
+      ),
+    ).toBe("context-blocked");
+    expect(away.calls.some((x) => x.read === "wallet")).toBe(false);
+  });
+
+  it("refuses when the app's wallet, the deployment or the selection changes while the wallet answers", async () => {
+    const c = await importCase("hoodi", 4, 1, 230);
+    const changes: [(w: World) => void, string][] = [
+      [
+        (w) => (w.wallet = { ...w.wallet, address: OWNER_B }),
+        "context-changed",
+      ],
+      [(w) => (w.wallet = { ...w.wallet, chainId: 1 }), "context-changed"],
+      [(w) => (w.deployment = "hoodi-stage"), "context-changed"],
+      [
+        (w) => {
+          const other = intentOf(c.wizard, c.operators, { depositAmount: 7n });
+          w.intentNow = () => ({ ok: true, intent: other });
+        },
+        "changed",
+      ],
+    ];
+    for (const [change, reason] of changes) {
+      const world = worldFor("hoodi", c.intent, c.bytes, 230);
+      expect(
+        refusal(
+          await sub.runSubmissionCheck(
+            c.intent,
+            ioWith(world, async () => {
+              change(world);
+              return onChain(HOODI_CHAIN_ID);
+            }),
+          ),
+        ),
+      ).toBe(reason);
+    }
+  });
+
+  it("refuses when the wallet's connector changes while the reads are outstanding", async () => {
+    const c = await importCase("hoodi", 4, 1, 240);
+    const world = worldFor("hoodi", c.intent, c.bytes, 240);
+    world.wallet = {
+      ...world.wallet,
+      connector: "injected",
+    } as World["wallet"];
+    world.duringReads = () =>
+      (world.wallet = {
+        ...world.wallet,
+        connector: "walletConnect",
+      } as World["wallet"]);
+    expect(refusal(await sub.runFinalCheck(c.intent, ioFor(world)))).toBe(
+      "context-changed",
+    );
+    const same = worldFor("hoodi", c.intent, c.bytes, 240);
+    same.wallet = { ...same.wallet, connector: "injected" } as World["wallet"];
+    expect(refusal(await sub.runFinalCheck(c.intent, ioFor(same)))).toBe(
+      "sent",
+    );
+  });
+
+  it("names the corrective action when the wallet is on another chain or does not answer", () => {
+    const chain = sub.submissionRefusalText("wallet-chain");
+    expect(chain).toMatch(/network/i);
+    expect(chain).toMatch(/switch/i);
+    expect(chain).toMatch(/nothing was sent/i);
+    const silent = sub.submissionRefusalText("wallet-unanswered");
+    expect(silent).toMatch(/wallet/i);
+    expect(silent).toMatch(/nothing was sent/i);
+    expect(silent).toMatch(/again/i);
+    for (const text of [chain, silent]) {
+      expect(text).not.toMatch(ACCEPTANCE_CLAIM);
+      expect(text).not.toMatch(RAW_DIAGNOSTIC);
+    }
+  });
+
+  it("one click with the wallet on another chain sends nothing; the next click on the right chain sends once", async () => {
+    const c = await importCase("hoodi", 4, 1, 250);
+    const world = worldFor("hoodi", c.intent, c.bytes, 250);
+    let answer = onChain(1);
+    const session = ses.createSubmissionSession();
+    const sent: SubmitExports.WalletRequest[] = [];
+    const submitter = ses.createSubmitter({
+      session,
+      check: (intent) =>
+        sub.runSubmissionCheck(
+          intent,
+          ioWith(world, async () => answer),
+        ),
+      send: (request) => {
+        sent.push(request);
+        return new Promise<SentReceipt>(() => undefined);
+      },
+      afterMined: async () => ({ indexed: false, reorg: false }),
+      readReceipt: async () => null,
+    });
+    expect(await submitter.click(c.intent, "scope")).toEqual({
+      sent: false,
+      reason: "wallet-chain",
+    });
+    expect(sent).toHaveLength(0);
+    const a = ses.latestAttempt(session.get(), "scope")!;
+    expect(a.phase).toBe("refused");
+    expect(sub.statusView(a)?.text).toMatch(/switch/i);
+    answer = onChain(HOODI_CHAIN_ID);
+    expect(await submitter.click(c.intent, "scope")).toEqual({ sent: true });
+    expect(sent).toHaveLength(1);
+    expect(encodedRequest(sent[0])).toBe(
+      expectedCall(
+        c.content.shares.map((s) => s.payload),
+        c.operators,
+        NEW_CLUSTER,
+      ),
+    );
+  });
+});
+
+// ===========================================================================
+
+describe("what the pages say after an account or chain change: an outcome stays with the account and context that sent it", () => {
+  beforeAll(loadAll, 120_000);
+
+  const H = `0x${sha("attributed-tx")}`;
+  const B = `0x${sha("attributed-block")}`;
+  const SCOPE_A = () => sub.submissionScope(HOODI_CHAIN_ID, OWNER_A);
+  const SCOPE_B = () => sub.submissionScope(HOODI_CHAIN_ID, OWNER_B);
+  const mined = (
+    session: SessionExports.SubmissionSession,
+    scope: string,
+    contextKey: string | null,
+    options: { status?: "success" | "reverted"; intentKey?: string } = {},
+  ) => {
+    const id = session.begin({
+      intentKey: options.intentKey ?? `k-${scope}`,
+      scope,
+      mode: "pop",
+      validators: 2,
+      operatorIds: [11, 25, 37, 42],
+      contextKey,
+    })!;
+    session.dispatch({ type: "wallet", id });
+    session.dispatch({ type: "hash", id, hash: H });
+    session.dispatch({
+      type: "receipt",
+      id,
+      transactionHash: H,
+      status: options.status ?? "success",
+      blockNumber: 1234n,
+      blockHash: B,
+    });
+    if ((options.status ?? "success") === "success")
+      session.dispatch({ type: "indexed", id, changed: true });
+    return id;
+  };
+  const textOf = (view: SubmitExports.SuccessView) =>
+    view.kind === "today"
+      ? ""
+      : [
+          view.title,
+          view.lead ?? "",
+          ...view.view.lines,
+          view.view.warning ?? "",
+        ].join(" ");
+
+  it("each attempt keeps the context it was sent for", async () => {
+    const session = ses.createSubmissionSession();
+    const submitter = ses.createSubmitter({
+      session,
+      check: async () => ({ ok: false, reason: "busy" }),
+      send: () => new Promise<SentReceipt>(() => undefined),
+      afterMined: async () => ({ indexed: false, reorg: false }),
+      readReceipt: async () => null,
+    });
+    const intent = {
+      key: "k",
+      mode: "pop",
+      contextKey: "ctx-a",
+      validators: [{ publicKey: "p" }],
+      operatorIds: [11, 25, 37, 42],
+    } as unknown as SubmissionIntent;
+    await submitter.click(intent, SCOPE_A());
+    expect(ses.latestAttempt(session.get(), SCOPE_A())?.contextKey).toBe(
+      "ctx-a",
+    );
+  });
+
+  it("the success route opens without the wizard only for a shown outcome of the current owner", () => {
+    const session = ses.createSubmissionSession();
+    const id = mined(session, SCOPE_A(), "ctx-a");
+    expect(ses.outcomeOpen(SCOPE_A(), session)).toBe(false);
+    ses.markOutcomeShown(id, session);
+    expect(ses.outcomeShown(id, session)).toBe(true);
+    expect(ses.outcomeOpen(SCOPE_A(), session)).toBe(true);
+    expect(ses.outcomeOpen(SCOPE_B(), session)).toBe(false);
+    expect(ses.outcomeOpen(sub.submissionScope(1, OWNER_A), session)).toBe(
+      false,
+    );
+    // another owner's later click does not take the first owner's outcome away
+    session.begin({
+      intentKey: "kb",
+      scope: SCOPE_B(),
+      mode: "pop",
+      validators: 1,
+      operatorIds: [11],
+    });
+    expect(ses.outcomeOpen(SCOPE_A(), session)).toBe(true);
+    expect(ses.outcomeOpen(SCOPE_B(), session)).toBe(false);
+    // a reverted outcome, shown or not, never opens it
+    const other = ses.createSubmissionSession();
+    const r = mined(other, SCOPE_A(), "ctx-a", { status: "reverted" });
+    ses.markOutcomeShown(r, other);
+    expect(ses.outcomeOpen(SCOPE_A(), other)).toBe(false);
+    // shown in one page session says nothing about another
+    expect(ses.outcomeShown(id, ses.createSubmissionSession())).toBe(false);
+  });
+
+  it("the confirmation page moves on only to its own mined outcome, or to one whose selection was reset", () => {
+    const session = ses.createSubmissionSession();
+    const id = mined(session, SCOPE_A(), "ctx-a", { intentKey: "own" });
+    const a = ses.latestAttempt(session.get(), SCOPE_A())!;
+    const own = {
+      ok: true,
+      intent: { key: "own" },
+    } as SubmitExports.IntentResult;
+    const other = {
+      ok: true,
+      intent: { key: "other" },
+    } as SubmitExports.IntentResult;
+    const none = () => false;
+    expect(sub.outcomeToShow({ attempt: a, intent: own, shown: none })).toBe(a);
+    expect(
+      sub.outcomeToShow({ attempt: a, intent: other, shown: none }),
+    ).toBeNull();
+    expect(
+      sub.outcomeToShow({
+        attempt: a,
+        intent: { ok: false, reason: "no-shares" },
+        shown: none,
+      }),
+    ).toBe(a);
+    for (const reason of [
+      "unbound-shares",
+      "binding-mismatch",
+      "count-mismatch",
+    ] as const)
+      expect(
+        sub.outcomeToShow({
+          attempt: a,
+          intent: { ok: false, reason },
+          shown: none,
+        }),
+      ).toBeNull();
+    expect(
+      sub.outcomeToShow({ attempt: a, intent: own, shown: (x) => x === id }),
+    ).toBeNull();
+    expect(
+      sub.outcomeToShow({
+        attempt: { ...a, indexed: null },
+        intent: own,
+        shown: none,
+      }),
+    ).toBeNull();
+    for (const phase of ["reverted", "uncertain", "pending"] as const)
+      expect(
+        sub.outcomeToShow({
+          attempt: { ...a, phase },
+          intent: own,
+          shown: none,
+        }),
+      ).toBeNull();
+  });
+
+  it("the success page reports the outcome it was opened for to its own owner and context only", () => {
+    const session = ses.createSubmissionSession();
+    const id = mined(session, SCOPE_A(), contextFor("hoodi").key);
+    const state = session.get();
+    const base = {
+      path: "bound" as const,
+      state,
+      opened: id,
+      todaySent: false,
+    };
+    const shown = sub.successView({
+      ...base,
+      scope: SCOPE_A(),
+      context: contextResult("hoodi"),
+    });
+    expect(shown.kind).toBe("observed");
+    if (shown.kind === "observed") {
+      expect(shown.attempt?.id).toBe(id);
+      expect(textOf(shown)).toMatch(/included in block 1234/i);
+      expect(textOf(shown)).toMatch(/does not confirm/i);
+    }
+    // another account, the same network: nothing of the first account's outcome
+    for (const view of [
+      sub.successView({
+        ...base,
+        scope: SCOPE_B(),
+        context: contextResult("hoodi", "pop", OWNER_B),
+      }),
+      sub.successView({ ...base, scope: SCOPE_B(), context: null }),
+      // the same account in another context
+      sub.successView({
+        ...base,
+        scope: SCOPE_A(),
+        context: contextResult("hoodi", "hold"),
+      }),
+      // the wallet moved to mainnet: the page opened for a proof outcome never takes today's sentence
+      sub.successView({
+        ...base,
+        path: "unbound",
+        scope: sub.submissionScope(1, OWNER_A),
+        context: null,
+      }),
+      // an attempt this page session does not hold
+      sub.successView({
+        ...base,
+        opened: 999,
+        scope: SCOPE_A(),
+        context: contextResult("hoodi"),
+      }),
+    ]) {
+      expect(view.kind).toBe("observed");
+      if (view.kind === "observed") {
+        expect(view.attempt).toBeNull();
+        expect(view.view).toEqual(sub.outcomeView(null));
+        expect(textOf(view)).not.toMatch(/included in block/i);
+        expect(textOf(view)).not.toMatch(ACCEPTANCE_CLAIM);
+      }
+    }
+  });
+
+  it("without an outcome of its own, the page says nothing about one in proof mode, and keeps today's page on mainnet and before the hold", () => {
+    const empty = ses.createSubmissionSession().get();
+    const withA = ses.createSubmissionSession();
+    const id = mined(withA, SCOPE_A(), contextFor("hoodi").key);
+    const view = (over: Partial<Parameters<typeof sub.successView>[0]>) =>
+      sub.successView({
+        path: "bound",
+        state: empty,
+        opened: undefined,
+        scope: SCOPE_A(),
+        context: contextResult("hoodi"),
+        todaySent: false,
+        ...over,
+      });
+    // proof mode, nothing sent from this account: no outcome, and no claim
+    for (const v of [
+      view({}),
+      view({ context: contextResult("hoodi", "hold") }),
+      view({ context: null }),
+      view({ context: { ok: false, reason: "stalled-head" } }),
+      // a pre-hold request of this page session does not make a proof-mode page today's
+      view({ todaySent: true }),
+      // another account's outcome is not this account's
+      view({
+        state: withA.get(),
+        scope: SCOPE_B(),
+        context: contextResult("hoodi", "pop", OWNER_B),
+      }),
+    ]) {
+      expect(v.kind).toBe("observed");
+      if (v.kind === "observed") {
+        expect(v.attempt).toBeNull();
+        expect(v.view).toEqual(sub.outcomeView(null));
+        expect(textOf(v)).not.toMatch(ACCEPTANCE_CLAIM);
+        expect(textOf(v)).not.toMatch(/welcome|managed by/i);
+      }
+    }
+    // a page reached by its address after an outcome of this account reports it
+    const direct = view({ state: withA.get() });
+    expect(direct.kind === "observed" && direct.attempt?.id).toBe(id);
+    // mainnet, and Hoodi before the hold, keep today's page
+    expect(
+      view({
+        path: "unbound",
+        scope: sub.submissionScope(1, OWNER_A),
+        context: null,
+      }).kind,
+    ).toBe("today");
+    expect(view({ context: contextResult("hoodi", "legacy") }).kind).toBe(
+      "today",
+    );
+    expect(view({ context: null, todaySent: true }).kind).toBe("today");
+  });
+
+  it("proof-mode wording names what was observed, never a new validator managed or started", () => {
+    const session = ses.createSubmissionSession();
+    for (const [status, indexed] of [
+      ["success", true],
+      ["success", false],
+      ["reverted", false],
+    ] as const) {
+      const id = session.begin({
+        intentKey: `k-${status}-${indexed}`,
+        scope: `s-${status}-${indexed}`,
+        mode: "pop",
+        validators: 1,
+        operatorIds: [11, 25, 37, 42],
+        contextKey: null,
+      })!;
+      session.dispatch({ type: "wallet", id });
+      session.dispatch({ type: "hash", id, hash: H });
+      session.dispatch({
+        type: "receipt",
+        id,
+        transactionHash: H,
+        status,
+        blockNumber: 77n,
+        blockHash: B,
+      });
+      if (status === "success")
+        session.dispatch({ type: "indexed", id, changed: indexed });
+      const v = sub.successView({
+        path: "bound",
+        state: session.get(),
+        opened: id,
+        scope: `s-${status}-${indexed}`,
+        context: null,
+        todaySent: false,
+      });
+      expect(v.kind).toBe("observed");
+      const text = textOf(v);
+      expect(text).not.toMatch(ACCEPTANCE_CLAIM);
+      expect(text).not.toMatch(/welcome|managed by|new validator/i);
+      if (status === "reverted") expect(text).toMatch(/revert/i);
+      else expect(text).toMatch(/included in block 77/i);
+      if (status === "success" && !indexed) expect(text).toMatch(/not yet/i);
+    }
+  });
+
+  it("telemetry for a refused click carries the refusal's code only", () => {
+    const a = {
+      id: 3,
+      intentKey: "k",
+      scope: "s",
+      mode: "pop",
+      validators: 2,
+      operatorIds: [11, 25, 37, 42],
+      phase: "refused",
+      refusal: "nonce-advanced",
+      refusalNonce: { shares: 65535, account: 131071 },
+      hash: null,
+      block: null,
+      indexed: null,
+      reorg: false,
+      contextKey: null,
+    } as unknown as Attempt;
+    expect(sub.submissionTelemetry(a, null)).toEqual({
+      validators_amount: 2,
+      status: "error",
+      error_reason: "nonce-advanced",
+    });
+    expect(
+      sub.submissionTelemetry(
+        { ...a, refusal: "wallet-chain" } as Attempt,
+        null,
+      ),
+    ).toEqual({
+      validators_amount: 2,
+      status: "error",
+      error_reason: "wallet-chain",
+    });
+  });
+});
+
+// ===========================================================================
+
+describe("every guard on its own: generated shares, the decision's own reads, the readers and the session's events", () => {
+  beforeAll(loadAll, 120_000);
+
+  it("refuses shares made in the browser for other operators than the page's, or in another layout than their binding", async () => {
+    const context = contextFor("hoodi");
+    const item = await releaseItem("gen-ops", "hoodi", 7, 65540);
+    const wizard = generatedWizard(context, 65540, item.payload);
+    expect(intentOf(wizard, idsFor(7)).mode).toBe("pop");
+    expect(sub.submissionIntent(intentInputOf(wizard, idsFor(4)))).toEqual({
+      ok: false,
+      reason: "operators-mismatch",
+    });
+    expect(
+      sub.submissionIntent(
+        intentInputOf(wizard, [...idsFor(6), OPERATOR_IDS[12]]),
+      ),
+    ).toEqual({ ok: false, reason: "operators-mismatch" });
+    // shares without proofs bound as proof shares, and the reverse
+    const legacyBytes = {
+      publicKey: syntheticKey("gen-layout"),
+      operatorIds: idsFor(4),
+      sharesData: syntheticShares("gen-layout", 4, false),
+    };
+    expect(
+      sub.submissionIntent(
+        intentInputOf(
+          generatedWizard(context, 1, legacyBytes, "pop"),
+          idsFor(4),
+        ),
+      ),
+    ).toEqual({ ok: false, reason: "layout" });
+    const proofBytes = {
+      ...legacyBytes,
+      sharesData: syntheticShares("gen-layout", 4, true),
+    };
+    expect(
+      sub.submissionIntent(
+        intentInputOf(
+          generatedWizard(
+            contextFor("hoodi", "legacy"),
+            1,
+            proofBytes,
+            "legacy",
+          ),
+          idsFor(4),
+        ),
+      ),
+    ).toEqual({ ok: false, reason: "layout" });
+  });
+
+  it("the decision compares the account read's own context and owner, whatever reader made it", async () => {
+    const c = await importCase("hoodi", 4, 1, 260);
+    const world = worldFor("hoodi", c.intent, c.bytes, 260);
+    const fresh = await freshFor(world, c.intent);
+    expect(refusal(sub.decideSubmission(c.intent, fresh))).toBe("sent");
+    const account = fresh.account!;
+    expect(account.ok).toBe(true);
+    if (!account.ok) return;
+    for (const other of [
+      { ...account, contextKey: `${account.contextKey}|other` },
+      { ...account, contextKey: contextFor("hoodi-stage").key },
+      { ...account, owner: OWNER_B },
+      { ...account, owner: "not an address" },
+    ])
+      expect(
+        refusal(
+          sub.decideSubmission(c.intent, {
+            ...fresh,
+            account: other as typeof account,
+          }),
+        ),
+      ).toBe("account-failed");
+  });
+
+  it("hands the reads a currency check that turns false once the wallet or deployment changes", async () => {
+    const c = await importCase("hoodi", 4, 1, 270);
+    for (const change of [
+      (w: World) => (w.wallet = { ...w.wallet, address: OWNER_B }),
+      (w: World) => (w.deployment = "hoodi-stage"),
+    ]) {
+      const world = worldFor("hoodi", c.intent, c.bytes, 270);
+      const io = ioFor(world);
+      const checks: (() => boolean)[] = [];
+      const before: boolean[] = [];
+      await sub.runFinalCheck(c.intent, {
+        ...io,
+        readAccount: (context, isCurrent) => {
+          checks.push(() => isCurrent(context));
+          before.push(isCurrent(context));
+          return io.readAccount(context, isCurrent);
+        },
+        readRegistration: (context, publicKey, isCurrent) => {
+          checks.push(isCurrent);
+          before.push(isCurrent());
+          return io.readRegistration(context, publicKey, isCurrent);
+        },
+      });
+      expect(checks.length).toBe(2);
+      expect(before).toEqual([true, true]);
+      change(world);
+      expect(checks.map((f) => f())).toEqual([false, false]);
+    }
+  });
+
+  it("refuses when the deployment's entry changes while the reads are outstanding", async () => {
+    const c = await importCase("hoodi", 4, 1, 280);
+    const world = worldFor("hoodi", c.intent, c.bytes, 280);
+    world.duringReads = () => (world.deployment = "hoodi-stage");
+    expect(refusal(await sub.runFinalCheck(c.intent, ioFor(world)))).toBe(
+      "context-changed",
+    );
+  });
+
+  it("reads the cluster only from a successful answer, with an owner that is an address", async () => {
+    const context = contextFor("hoodi");
+    const hash = clusterHashOf(OWNER_A, [11, 25, 37, 42]);
+    const cluster = {
+      ownerAddress: OWNER_A,
+      operators: [{ id: 11 }, { id: 25 }, { id: 37 }, { id: 42 }],
+      validatorCount: 2,
+      networkFeeIndex: "1",
+      index: "2",
+      balance: "3",
+      active: true,
+    };
+    const answer = (status: number, body: unknown) =>
+      (async () =>
+        new Response(JSON.stringify(body), {
+          status,
+        })) as unknown as typeof fetch;
+    expect(
+      await sub.readSubmissionCluster(context, hash, {
+        fetch: answer(200, { type: "cluster", cluster }),
+      }),
+    ).toEqual({ ok: true, cluster });
+    for (const status of [300, 302, 404, 429, 500, 503])
+      expect(
+        await sub.readSubmissionCluster(context, hash, {
+          fetch: answer(status, { type: "cluster", cluster }),
+        }),
+        String(status),
+      ).toEqual({ ok: false, reason: "unavailable" });
+    for (const ownerAddress of [undefined, null, 7, "owner", "0x1234"])
+      expect(
+        (
+          await sub.readSubmissionCluster(context, hash, {
+            fetch: answer(200, { cluster: { ...cluster, ownerAddress } }),
+          })
+        ).ok,
+        String(ownerAddress),
+      ).toBe(false);
+  });
+
+  it("takes an operators answer with any entry that is not a record as failed", async () => {
+    const context = contextFor("hoodi");
+    const ids = [11, 25, 37, 42];
+    const records = ids.map((id) => ({
+      id,
+      validators_count: 10,
+      is_deleted: false,
+      is_private: false,
+    }));
+    const reads = (operators: unknown[]) => ({
+      readOperators: async () => ({ ok: true as const, operators }),
+      readLimit: async () => 12n,
+      canUse: async () => true,
+    });
+    expect(
+      (await sub.readSubmissionCapacity(context, ids, reads(records))).status,
+    ).toBe("ok");
+    for (const junk of [null, "operator", 5, [11]])
+      expect(
+        (
+          await sub.readSubmissionCapacity(
+            context,
+            ids,
+            reads([...records, junk]),
+          )
+        ).status,
+        JSON.stringify(junk),
+      ).toBe("failed");
+  });
+
+  it("a receipt moves only an attempt that is waiting for one", () => {
+    const H = `0x${sha("phase-tx")}`;
+    const start = (
+      phase: "refused" | "rejected" | "reverted" | "mined" | "checking",
+    ) => {
+      let s = ses.initialSubmissionState;
+      s = ses.submissionReducer(s, {
+        type: "begin",
+        intentKey: "k",
+        scope: "scope",
+        mode: "pop",
+        validators: 1,
+        operatorIds: [11, 25, 37, 42],
+      });
+      const id = s.attempts[0].id;
+      if (phase === "checking") return { s, id };
+      if (phase === "refused")
+        return {
+          s: ses.submissionReducer(s, {
+            type: "refused",
+            id,
+            reason: "registered",
+          }),
+          id,
+        };
+      s = ses.submissionReducer(s, { type: "wallet", id });
+      if (phase === "rejected")
+        return {
+          s: ses.submissionReducer(s, {
+            type: "wallet-error",
+            id,
+            kind: "rejected",
+          }),
+          id,
+        };
+      s = ses.submissionReducer(s, { type: "hash", id, hash: H });
+      s = ses.submissionReducer(s, {
+        type: "receipt",
+        id,
+        transactionHash: H,
+        status: phase === "reverted" ? "reverted" : "success",
+        blockNumber: 5n,
+        blockHash: `0x${sha("b5")}`,
+      });
+      return { s, id };
+    };
+    for (const phase of [
+      "refused",
+      "rejected",
+      "reverted",
+      "mined",
+      "checking",
+    ] as const) {
+      const { s, id } = start(phase);
+      expect(s.attempts[0].phase).toBe(phase);
+      for (const status of ["success", "reverted"] as const)
+        expect(
+          ses.submissionReducer(s, {
+            type: "receipt",
+            id,
+            transactionHash: H,
+            status,
+            blockNumber: 6n,
+            blockHash: `0x${sha("b6")}`,
+          }),
+          `${phase} ${status}`,
+        ).toBe(s);
+    }
+  });
+
+  it("the confirmation page offers no click for its own mined selection, a blocked context or another mode", async () => {
+    const c = await importCase("hoodi", 4, 1, 290);
+    const intent = { ok: true, intent: c.intent } as const;
+    const own = {
+      id: 1,
+      intentKey: c.intent.key,
+      scope: "s",
+      mode: "pop",
+      validators: 1,
+      operatorIds: c.operators,
+      phase: "mined",
+      refusal: null,
+      hash: `0x${sha("own")}`,
+      block: { number: "88", hash: `0x${sha("b88")}` },
+      indexed: "changed",
+      reorg: false,
+      contextKey: c.context.key,
+    } as unknown as Attempt;
+    const mined = sub.confirmationView({
+      intent,
+      attempt: own,
+      context: { ok: true, context: c.context },
+    });
+    expect(mined.canRegister).toBe(false);
+    expect(mined.notice?.text).toMatch(/included in block 88/i);
+    for (const reason of [
+      "stalled-head",
+      "wrong-chain",
+      "disconnected",
+    ] as const) {
+      const blocked = sub.confirmationView({
+        intent,
+        attempt: null,
+        context: { ok: false, reason },
+      });
+      expect(blocked.canRegister, reason).toBe(false);
+      expect(blocked.notice?.kind).toBe("blocked");
+    }
+    const otherMode = sub.confirmationView({
+      intent,
+      attempt: null,
+      context: { ok: true, context: contextFor("hoodi", "legacy") },
+    });
+    expect(otherMode.canRegister).toBe(false);
+    expect(otherMode.notice?.text).toBe(
+      sub.submissionRefusalText("mode-changed"),
+    );
+    // and with nothing in its way, the click is offered
+    expect(
+      sub.confirmationView({
+        intent,
+        attempt: null,
+        context: { ok: true, context: c.context },
+      }).canRegister,
+    ).toBe(true);
+  });
+});
+
+// ===========================================================================
+
+describe("an earlier attempt that resolves later is reported, attributed to it", () => {
+  beforeAll(loadAll, 120_000);
+
+  const earlierAttempt = (over: Partial<Attempt>): Attempt =>
+    ({
+      id: 4,
+      intentKey: "earlier",
+      scope: "s",
+      mode: "pop",
+      validators: 3,
+      operatorIds: [11, 25, 37, 42],
+      phase: "mined",
+      refusal: null,
+      hash: `0x${sha("earlier-tx")}`,
+      block: { number: "4321", hash: `0x${sha("earlier-b")}` },
+      indexed: null,
+      reorg: false,
+      contextKey: null,
+      ...over,
+    }) as Attempt;
+
+  it("shows another selection's outcome beside the new selection until it was moved on to", async () => {
+    const c = await importCase("hoodi", 4, 1, 300);
+    const input = (
+      attempt: Attempt | null,
+      shown: (id: number) => boolean = () => false,
+    ) =>
+      sub.confirmationView({
+        intent: { ok: true, intent: c.intent },
+        attempt,
+        context: { ok: true, context: c.context },
+        shown,
+      });
+    const mined = input(earlierAttempt({}));
+    expect(mined.canRegister).toBe(true);
+    expect(mined.earlier?.text).toMatch(/earlier/i);
+    expect(mined.earlier?.text).toMatch(/3 validators/i);
+    expect(mined.earlier?.text).toMatch(/included in block 4321/i);
+    expect(mined.earlier?.text).toMatch(/does not confirm/i);
+    expect(mined.earlier?.text).not.toMatch(ACCEPTANCE_CLAIM);
+    expect(mined.earlier?.text).not.toMatch(RAW_DIAGNOSTIC);
+    const reverted = input(earlierAttempt({ phase: "reverted" }));
+    expect(reverted.earlier?.text).toMatch(/earlier/i);
+    expect(reverted.earlier?.text).toMatch(/revert/i);
+    expect(reverted.earlier?.text).toMatch(/not registered/i);
+    // moved on to (its success page was shown): nothing more to say
+    expect(input(earlierAttempt({}), (id) => id === 4).earlier).toBeNull();
+    // still uncertain: it blocks, and its own notice says so
+    const open = input(earlierAttempt({ phase: "uncertain", block: null }));
+    expect(open.canRegister).toBe(false);
+    expect(open.earlier).toBeNull();
+    expect(open.notice?.action).toBe("check-again");
+    // the page's own outcome is its notice, not an earlier one
+    const own = input(earlierAttempt({ intentKey: c.intent.key }));
+    expect(own.earlier).toBeNull();
+    expect(own.notice?.text).toMatch(/included in block 4321/i);
+    // nothing earlier, nothing to say
+    expect(input(null).earlier).toBeNull();
+    expect(
+      input(earlierAttempt({ phase: "refused", block: null, hash: null }))
+        .earlier,
+    ).toBeNull();
+  });
+
+  it("an uncertain attempt found mined from another selection is reported, and the new selection is then free", async () => {
+    const c = await importCase("hoodi", 4, 1, 310);
+    const session = ses.createSubmissionSession();
+    const H = `0x${sha("found-later")}`;
+    let found: SentReceipt | null = null;
+    const sends: ((r: SentReceipt | Error) => void)[] = [];
+    const hashes: ((h: string) => void)[] = [];
+    const submitter = ses.createSubmitter({
+      session,
+      check: async () => ({
+        ok: true,
+        request: {
+          functionName: "registerValidator",
+        } as SubmitExports.WalletRequest,
+      }),
+      send: (_request, onHash) =>
+        new Promise<SentReceipt>((resolve, reject) => {
+          hashes.push(onHash);
+          sends.push((r) => (r instanceof Error ? reject(r) : resolve(r)));
+        }),
+      afterMined: async () => ({ indexed: false, reorg: false }),
+      readReceipt: async () => found,
+    });
+    const first = { ...c.intent, key: "first" } as SubmissionIntent;
+    await submitter.click(first, "s");
+    hashes[0](H);
+    sends[0](new Error("receipt could not be read"));
+    for (let i = 0; i < 6; i += 1) await tick();
+    const view = () =>
+      sub.confirmationView({
+        intent: { ok: true, intent: c.intent },
+        attempt: ses.latestAttempt(session.get(), "s"),
+        context: { ok: true, context: c.context },
+        shown: () => false,
+      });
+    expect(view().canRegister).toBe(false);
+    expect(view().notice?.text).toMatch(/reload/i);
+    await submitter.checkAgain("s");
+    expect(view().canRegister).toBe(false);
+    found = {
+      transactionHash: H,
+      status: "success",
+      blockNumber: 999n,
+      blockHash: `0x${sha("b999")}`,
+    };
+    await submitter.checkAgain("s");
+    const after = view();
+    expect(after.canRegister).toBe(true);
+    expect(after.earlier?.text).toMatch(/included in block 999/i);
+    expect(await submitter.click(c.intent, "s")).toEqual({ sent: true });
+    expect(sends).toHaveLength(2);
+  });
+
+  it("an uncertain notice says what lifts the block and that the earlier transaction may still be included", () => {
+    for (const reorg of [false, true]) {
+      const v = sub.statusView(earlierAttempt({ phase: "uncertain", reorg }));
+      expect(v?.action).toBe("check-again");
+      expect(v?.text).toMatch(/reload/i);
+      expect(v?.text).toMatch(/may still be included/i);
+      expect(v?.text).not.toMatch(ACCEPTANCE_CLAIM);
+      expect(v?.text).not.toMatch(RAW_DIAGNOSTIC);
+    }
+    // without a transaction to look for, the wallet's own activity is the place to look
+    const noHash = sub.statusView(
+      earlierAttempt({ phase: "uncertain", hash: null, block: null }),
+    );
+    expect(noHash?.text).toMatch(/wallet/i);
+    expect(noHash?.action).toBe("check-again");
+  });
+});
+
+// ===========================================================================
+
+describe("the wallet's own chain at the send: a wallet that moved after the check receives nothing", () => {
+  beforeAll(loadAll, 120_000);
+
+  const mismatch = () =>
+    Object.assign(
+      new Error("The current chain of the wallet does not match."),
+      {
+        name: "ContractFunctionExecutionError",
+        cause: Object.assign(new Error("chain mismatch"), {
+          name: "ChainMismatchError",
+        }),
+      },
+    );
+
+  it("names a chain mismatch found before the send by its kind", () => {
+    expect(sub.walletErrorKind(mismatch())).toBe("wrong-chain");
+    expect(sub.walletErrorKind({ name: "ChainMismatchError" })).toBe(
+      "wrong-chain",
+    );
+    expect(
+      sub.walletErrorKind({ cause: { name: "ConnectorChainMismatchError" } }),
+    ).toBe("wrong-chain");
+    // a rejection stays a rejection, anything else stays a failure
+    expect(
+      sub.walletErrorKind({
+        code: 4001,
+        cause: { name: "ChainMismatchError" },
+      }),
+    ).toBe("rejected");
+    expect(sub.walletErrorKind({ name: "ChainDisconnectedError" })).toBe(
+      "failed",
+    );
+    expect(sub.walletErrorText("wrong-chain")).not.toMatch(RAW_DIAGNOSTIC);
+  });
+
+  it("an attempt refused for the wallet's chain before any hash is refused, not uncertain", () => {
+    let s = ses.initialSubmissionState;
+    s = ses.submissionReducer(s, {
+      type: "begin",
+      intentKey: "k",
+      scope: "scope",
+      mode: "pop",
+      validators: 1,
+      operatorIds: [11, 25, 37, 42],
+    });
+    const id = s.attempts[0].id;
+    s = ses.submissionReducer(s, { type: "wallet", id });
+    const refused = ses.submissionReducer(s, {
+      type: "wallet-error",
+      id,
+      kind: "wrong-chain",
+    });
+    expect(refused.attempts[0].phase).toBe("refused");
+    expect(refused.attempts[0].refusal).toBe("wallet-chain");
+    expect(ses.busyAttempt(refused, "scope")).toBeNull();
+    // once a hash was reported the request reached the wallet: not known
+    const sent = ses.submissionReducer(s, {
+      type: "hash",
+      id,
+      hash: `0x${sha("moved")}`,
+    });
+    expect(
+      ses.submissionReducer(sent, {
+        type: "wallet-error",
+        id,
+        kind: "wrong-chain",
+      }).attempts[0].phase,
+    ).toBe("uncertain");
+  });
+
+  it("a send the library refuses for the wallet's chain shows the corrective action and frees the next click", async () => {
+    const session = ses.createSubmissionSession();
+    const outcomes: Attempt[] = [];
+    let sends = 0;
+    const submitter = ses.createSubmitter({
+      session,
+      check: async () => ({
+        ok: true,
+        request: {
+          functionName: "registerValidator",
+        } as SubmitExports.WalletRequest,
+      }),
+      send: async () => {
+        sends += 1;
+        throw mismatch();
+      },
+      afterMined: async () => ({ indexed: false, reorg: false }),
+      readReceipt: async () => null,
+      onOutcome: (a) => outcomes.push(a),
+    });
+    const intent = {
+      key: "k",
+      mode: "pop",
+      contextKey: null,
+      validators: [{ publicKey: "p" }],
+      operatorIds: [11, 25, 37, 42],
+    } as unknown as SubmissionIntent;
+    await submitter.click(intent, "scope");
+    for (let i = 0; i < 4; i += 1) await tick();
+    const a = ses.latestAttempt(session.get(), "scope")!;
+    expect(a.phase).toBe("refused");
+    expect(a.refusal).toBe("wallet-chain");
+    expect(sub.statusView(a)?.text).toMatch(/switch/i);
+    expect(sub.statusView(a)?.text).toMatch(/nothing was sent/i);
+    expect(outcomes.map((o) => o.phase)).toEqual(["refused"]);
+    expect(sub.submissionTelemetry(a, mismatch())).toEqual({
+      validators_amount: 1,
+      status: "error",
+      error_reason: "wallet-chain",
+    });
+    expect(await submitter.click(intent, "scope")).toEqual({ sent: true });
+    expect(sends).toBe(2);
+  });
+});

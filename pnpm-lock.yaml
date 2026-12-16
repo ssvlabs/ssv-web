@@ -2576,7 +2576,7 @@ packages:
     engines: {node: '>=22'}
 
   '@ssv-labs/ssv-sdk@2.0.0-hoodi.0':
-    resolution: {integrity: sha512-LXVZ84O73wJRlEQ/MM6YpWG2dr+kYzGtzksuHGUF02u0MbuLApjCuloOQtUVyIKcQ3nhnmNLyTWaayWYzP8FWQ==}
+    resolution: {integrity: sha512-+OzrHiOmFSGVSzl3buIy4uvyaJjRkcS632Thgn9m90swQszFsV0FcATRlaikP6rrGEw0Elc7swT/qe8qnD2xOQ==}
     engines: {node: '>=22'}
 
   '@standard-schema/spec@1.0.0':

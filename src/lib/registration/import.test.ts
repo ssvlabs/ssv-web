@@ -2370,7 +2370,7 @@ describe("selection of the validators to register", () => {
           event = "file";
         } else if (kind === 1 && s.file.status === "read") {
           // the run finishes (lookups fail for some files)
-          const fail = random() < 0.25;
+          const fail = random() < 0.5;
           if (fail) lookupFailFiles.add(ref.selected!);
           const key = imp.importRunKey(s.file.digest, context.key, idsFor(4));
           runId += 1;

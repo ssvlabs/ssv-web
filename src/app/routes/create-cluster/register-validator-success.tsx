@@ -1,4 +1,5 @@
 import type { FC } from "react";
+import { useSyncExternalStore } from "react";
 import { Container } from "@/components/ui/container";
 import { Card } from "@/components/ui/card";
 import { Text } from "@/components/ui/text";
@@ -13,6 +14,16 @@ import { Link, Navigate } from "react-router-dom";
 import { useSearchParam } from "react-use";
 import { createClusterHash } from "@/lib/utils/cluster";
 import { links } from "@/config/links";
+import { useSSVNetworkDetails } from "@/hooks/use-ssv-network-details";
+import {
+  outcomeView,
+  submissionPathFor,
+  submissionScope,
+} from "@/lib/registration/submit";
+import {
+  latestAttempt,
+  submissionSession,
+} from "@/lib/registration/submit-session";
 
 export const RegisterValidatorSuccess: FC = () => {
   const { address } = useAccount();
@@ -24,6 +35,18 @@ export const RegisterValidatorSuccess: FC = () => {
 
   const clusterHash = createClusterHash(address!, operatorIds);
   const operators = useOperators(operatorIds);
+
+  // a registration with proofs: what was observed, and what it does not show
+  const network = useSSVNetworkDetails();
+  const session = useSyncExternalStore(
+    submissionSession.subscribe,
+    submissionSession.get,
+  );
+  const attempt =
+    submissionPathFor(network?.networkId) === "bound"
+      ? latestAttempt(session, submissionScope(network?.networkId, address))
+      : null;
+  const outcome = attempt?.mode === "pop" ? outcomeView(attempt) : null;
 
   if (!operatorIds.length) return <Navigate to="/clusters" />;
 
@@ -73,10 +96,25 @@ export const RegisterValidatorSuccess: FC = () => {
             </div>
           ))}
         </div>
-        <Text variant="body-2-medium">
-          Your cluster operators have been notified and will start your
-          validator operation instantly.
-        </Text>
+        {outcome ? (
+          <div className="space-y-2" data-submission-outcome>
+            {outcome.lines.map((line) => (
+              <Text variant="body-2-medium" key={line}>
+                {line}
+              </Text>
+            ))}
+            {outcome.warning && (
+              <Text variant="body-3-medium" className="text-gray-500">
+                {outcome.warning}
+              </Text>
+            )}
+          </div>
+        ) : (
+          <Text variant="body-2-medium">
+            Your cluster operators have been notified and will start your
+            validator operation instantly.
+          </Text>
+        )}
         <Button as={Link} to={`/clusters/${clusterHash}`} size="xl">
           Manage Cluster
         </Button>

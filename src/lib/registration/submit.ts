@@ -1,0 +1,1188 @@
+/**
+ * The last check before a registration's wallet request, and what the pages
+ * say about it afterwards.
+ *
+ * The confirmation page turns the wizard's selection into an intent: the
+ * validators, their shares and the binding they were made or selected with.
+ * A click re-reads every input that can change after the selection (the
+ * chain's mode, the wallet, the account's nonce, each validator's registered
+ * state, the cluster, the operators' capacity and the file) for the click's
+ * own context, and only a decision on those fresh reads hands a request to
+ * the wallet. Mainnet keeps today's page; before the hold, Hoodi keeps
+ * today's request and adds only the chain's mode, read at the click.
+ *
+ * What the pages report afterwards is what was observed: a wallet's answer,
+ * a receipt, a block and a change of the cluster's validator count. None of
+ * these says that the operators run the validators.
+ */
+import type { Address, Hex } from "viem";
+import { getAddress, isAddress } from "viem";
+import { createClusterHash, toSolidityCluster } from "@/lib/utils/cluster";
+import type { Cluster, SolidityCluster } from "@/types/api";
+import type {
+  ChainObservation,
+  ContextResult,
+  NetworkEntry,
+  RegistrationContext,
+} from "./context";
+import { createRegistrationContext } from "./context";
+import type { AccountReadResult } from "./context-account";
+import type { ChainReadResult } from "./context-chain";
+import type { ShareBinding } from "./generate";
+import { bindingMatches, usesUnboundPath } from "./generate";
+import type { OperatorsReply, RegistrationLookup } from "./import";
+import { keysharesDigest } from "./import";
+import type { Capacity, ImportBinding } from "./selection";
+import {
+  importCapacity,
+  importCapacityIds,
+  registrationCap,
+} from "./selection";
+import type { Attempt } from "./submit-session";
+
+// ---------------------------------------------------------------------------
+// Paths and scopes
+// ---------------------------------------------------------------------------
+
+/** Mainnet keeps today's page; every other network takes the bound page. */
+export const submissionPathFor = (
+  networkId: number | undefined,
+): "unbound" | "bound" => (usesUnboundPath(networkId) ? "unbound" : "bound");
+
+/** At most one request in flight per network and owner. */
+export const submissionScope = (
+  networkId: number | undefined,
+  owner: string | undefined,
+) => `${networkId ?? "none"}|${(owner ?? "").toLowerCase()}`;
+
+// ---------------------------------------------------------------------------
+// Layouts
+// ---------------------------------------------------------------------------
+
+const SIGNATURE_BYTES = 96;
+const LEGACY_SHARE_BYTES = 48 + 256;
+const PROOF_SHARE_BYTES = LEGACY_SHARE_BYTES + 96;
+const HEX = /^0x[0-9a-fA-F]*$/;
+
+const byteLength = (hex: string) =>
+  HEX.test(hex) && hex.length % 2 === 0 ? (hex.length - 2) / 2 : -1;
+const layoutOf = (sharesData: string, operators: number) => {
+  const bytes = byteLength(sharesData);
+  if (bytes === SIGNATURE_BYTES + PROOF_SHARE_BYTES * operators) return "pop";
+  if (bytes === SIGNATURE_BYTES + LEGACY_SHARE_BYTES * operators)
+    return "legacy";
+  return null;
+};
+
+const ascending = (ids: readonly number[]) =>
+  [...ids].map(Number).sort((a, b) => a - b);
+const sameList = (a: readonly number[], b: readonly number[]) =>
+  a.length === b.length && a.every((x, i) => x === b[i]);
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+// ---------------------------------------------------------------------------
+// The intent
+// ---------------------------------------------------------------------------
+
+export interface IntentShare {
+  publicKey: string;
+  operatorIds: readonly number[];
+  sharesData: string;
+}
+
+/** The confirmation page's raw inputs, as the wizard and the page hold them. */
+export interface IntentInput {
+  shares: readonly IntentShare[];
+  sharesBinding: ShareBinding | null;
+  sharesImport: ImportBinding | null;
+  selectedValidatorsCount: number;
+  /** The operators the page derives (picker, file or cluster). */
+  operatorIds: readonly number[];
+  depositAmount: bigint;
+  inCluster: boolean;
+}
+
+export type IntentRefusal =
+  | "no-shares"
+  | "unbound-shares"
+  | "binding-mismatch"
+  | "count-mismatch"
+  | "operators-mismatch"
+  | "nonce-order"
+  | "layout"
+  | "over-cap";
+
+export interface SubmissionValidator {
+  publicKey: string;
+  /** Exactly the bytes that were verified or generated. */
+  sharesData: string;
+  /** The nonce the proof was made for; null for shares without a binding. */
+  ownerNonce: number | null;
+  /** The item's position in the file; null for shares not from a file. */
+  index: number | null;
+}
+
+export interface SubmissionIntent {
+  /** Identity of everything the request is built from. */
+  key: string;
+  mode: "legacy" | "pop";
+  source: "generated" | "import" | "file";
+  contextKey: string | null;
+  owner: Address | null;
+  operatorIds: number[];
+  validators: SubmissionValidator[];
+  accountNonce: number | null;
+  fileDigest: string | null;
+  value: bigint;
+  inCluster: boolean;
+}
+
+export type IntentResult =
+  | { ok: true; intent: SubmissionIntent }
+  | { ok: false; reason: IntentRefusal };
+
+const refuseIntent = (reason: IntentRefusal): IntentResult => ({
+  ok: false,
+  reason,
+});
+
+const finish = (intent: Omit<SubmissionIntent, "key">): IntentResult => ({
+  ok: true,
+  intent: {
+    ...intent,
+    key: JSON.stringify(intent, (_, v) =>
+      typeof v === "bigint" ? `${v}n` : v,
+    ),
+  },
+});
+
+const fromImport = (
+  input: IntentInput,
+  binding: ImportBinding,
+): IntentResult => {
+  const { shares } = input;
+  if (
+    !Array.isArray(binding.validators) ||
+    !Array.isArray(binding.operatorIds) ||
+    typeof binding.contextKey !== "string" ||
+    typeof binding.fileDigest !== "string"
+  )
+    return refuseIntent("binding-mismatch");
+  if (
+    shares.length !== binding.validators.length ||
+    input.selectedValidatorsCount !== shares.length
+  )
+    return refuseIntent("count-mismatch");
+  const bound = ascending(binding.operatorIds);
+  for (const [i, share] of shares.entries()) {
+    const v = binding.validators[i];
+    if (
+      String(share.publicKey).toLowerCase() !==
+        String(v.publicKey).toLowerCase() ||
+      !sameList(ascending(share.operatorIds ?? []), bound)
+    )
+      return refuseIntent("binding-mismatch");
+  }
+  if (!sameList(ascending(input.operatorIds), bound))
+    return refuseIntent("operators-mismatch");
+  for (const [i, v] of binding.validators.entries()) {
+    if (
+      !Number.isSafeInteger(v.ownerNonce) ||
+      v.ownerNonce !== binding.accountNonce + i
+    )
+      return refuseIntent("nonce-order");
+  }
+  if (shares.some((s) => layoutOf(s.sharesData, bound.length) !== "pop"))
+    return refuseIntent("layout");
+  const cap = registrationCap("pop", bound.length);
+  if (cap === null || shares.length > cap) return refuseIntent("over-cap");
+  return finish({
+    mode: "pop",
+    source: "import",
+    contextKey: binding.contextKey,
+    owner: isAddress(binding.owner, { strict: false })
+      ? getAddress(binding.owner)
+      : null,
+    operatorIds: bound,
+    validators: shares.map((s, i) => ({
+      publicKey: String(s.publicKey).toLowerCase(),
+      sharesData: s.sharesData,
+      ownerNonce: binding.validators[i].ownerNonce,
+      index: binding.validators[i].index,
+    })),
+    accountNonce: binding.accountNonce,
+    fileDigest: binding.fileDigest,
+    value: input.depositAmount,
+    inCluster: input.inCluster,
+  });
+};
+
+const fromGenerated = (
+  input: IntentInput,
+  binding: ShareBinding,
+): IntentResult => {
+  const { shares } = input;
+  if (shares.length !== 1) return refuseIntent("count-mismatch");
+  const [share] = shares;
+  if (
+    !binding.context ||
+    !bindingMatches(binding, {
+      publicKey: share.publicKey,
+      operatorIds: [...share.operatorIds],
+      sharesData: share.sharesData,
+    })
+  )
+    return refuseIntent("binding-mismatch");
+  const bound = ascending(binding.operatorIds);
+  if (!sameList(ascending(input.operatorIds), bound))
+    return refuseIntent("operators-mismatch");
+  if (layoutOf(share.sharesData, bound.length) !== binding.mode)
+    return refuseIntent("layout");
+  const pop = binding.mode === "pop";
+  return finish({
+    mode: binding.mode,
+    source: "generated",
+    contextKey: binding.context.key,
+    owner: binding.context.owner,
+    // today's request keeps the page's own order and spelling
+    operatorIds: pop ? bound : [...input.operatorIds].map(Number),
+    validators: [
+      {
+        publicKey: pop ? share.publicKey.toLowerCase() : share.publicKey,
+        sharesData: share.sharesData,
+        ownerNonce: binding.nonce,
+        index: null,
+      },
+    ],
+    accountNonce: binding.nonce,
+    fileDigest: null,
+    value: input.depositAmount,
+    inCluster: input.inCluster,
+  });
+};
+
+/**
+ * The intent of the wizard's selection, or why it cannot be submitted.
+ * Shares from a file with proofs must arrive with their import binding and
+ * shares made in the browser with theirs; shares without a binding are
+ * today's file, in the layout without proofs only.
+ */
+export const submissionIntent = (input: IntentInput): IntentResult => {
+  const shares = input.shares ?? [];
+  if (shares.length === 0) return refuseIntent("no-shares");
+  if (input.sharesBinding && input.sharesImport)
+    return refuseIntent("binding-mismatch");
+  if (input.sharesImport) return fromImport(input, input.sharesImport);
+  if (input.sharesBinding) return fromGenerated(input, input.sharesBinding);
+  // shares with proofs are bound by construction: without a binding they
+  // are what Back, then Forward, leaves of an import
+  const layouts = shares.map((s) =>
+    layoutOf(s.sharesData, (s.operatorIds ?? []).length),
+  );
+  if (layouts.some((l) => l === "pop")) return refuseIntent("unbound-shares");
+  if (shares.some((s) => !HEX.test(s.sharesData)))
+    return refuseIntent("layout");
+  return finish({
+    mode: "legacy",
+    source: "file",
+    contextKey: null,
+    owner: null,
+    operatorIds: [...input.operatorIds].map(Number),
+    validators: shares.map((s) => ({
+      publicKey: s.publicKey,
+      sharesData: s.sharesData,
+      ownerNonce: null,
+      index: null,
+    })),
+    accountNonce: null,
+    fileDigest: null,
+    value: input.depositAmount,
+    inCluster: input.inCluster,
+  });
+};
+
+// ---------------------------------------------------------------------------
+// Fresh reads and the decision
+// ---------------------------------------------------------------------------
+
+/** A cluster as the deployment's API serves it. */
+export type ApiCluster = Pick<
+  Cluster,
+  | "validatorCount"
+  | "networkFeeIndex"
+  | "index"
+  | "balance"
+  | "active"
+  | "ownerAddress"
+> & {
+  ethBalance?: string;
+  migrated?: boolean;
+  operators: readonly ({ id: number } | number)[];
+};
+
+export type ClusterRead =
+  | { ok: true; cluster: ApiCluster | null }
+  | { ok: false; reason: "unavailable" | "malformed" | "mismatch" };
+
+export type FileRead =
+  | {
+      ok: true;
+      digest: string;
+      items: { publicKey: string; sharesData: string }[];
+    }
+  | { ok: false };
+
+/** Everything read at the click, for the click's context. */
+export interface FreshReads {
+  context: ContextResult;
+  /** The registry the setter hook sends to. */
+  target: string;
+  account?: AccountReadResult;
+  /** By validator public key, as the intent spells it. */
+  registered?: Readonly<Record<string, RegistrationLookup>>;
+  cluster?: ClusterRead;
+  capacity?: Capacity;
+  fileRead?: FileRead;
+  /** Today's cluster tuple, as today's page builds it (pre-hold path). */
+  pageCluster?: SolidityCluster;
+}
+
+export type WalletRequest =
+  | {
+      functionName: "registerValidator";
+      args: {
+        publicKey: Hex;
+        operatorIds: bigint[];
+        sharesData: Hex;
+        cluster: SolidityCluster;
+      };
+      value: bigint;
+    }
+  | {
+      functionName: "bulkRegisterValidator";
+      args: {
+        publicKeys: Hex[];
+        operatorIds: bigint[];
+        sharesData: Hex[];
+        cluster: SolidityCluster;
+      };
+      value: bigint;
+    };
+
+export type SubmissionRefusal =
+  | IntentRefusal
+  | "context-blocked"
+  | "hold"
+  | "mode-changed"
+  | "context-changed"
+  | "wrong-target"
+  | "account-failed"
+  | "nonce-advanced"
+  | "nonce-behind"
+  | "registered"
+  | "lookup-failed"
+  | "cluster-failed"
+  | "operators-failed"
+  | "operator-removed"
+  | "permissioned"
+  | "capacity"
+  | "file-changed"
+  | "shares-changed"
+  | "changed"
+  | "busy"
+  | "submitted";
+
+export interface NonceDetail {
+  shares: number;
+  account: number;
+}
+
+export type SubmissionDecision =
+  | { ok: true; request: WalletRequest }
+  | { ok: false; reason: SubmissionRefusal; nonce?: NonceDetail };
+
+const refuse = (
+  reason: SubmissionRefusal,
+  nonce?: NonceDetail,
+): SubmissionDecision =>
+  nonce ? { ok: false, reason, nonce } : { ok: false, reason };
+
+const NEW_CLUSTER: SolidityCluster = {
+  validatorCount: 0,
+  networkFeeIndex: 0n,
+  index: 0n,
+  active: true,
+  balance: 0n,
+};
+
+/** The request for an intent and a cluster tuple. */
+export const walletRequestFor = (
+  intent: SubmissionIntent,
+  cluster: SolidityCluster,
+): WalletRequest => {
+  const operatorIds = intent.operatorIds.map(BigInt);
+  if (intent.validators.length === 1) {
+    const [v] = intent.validators;
+    return {
+      functionName: "registerValidator",
+      args: {
+        publicKey: v.publicKey as Hex,
+        operatorIds,
+        sharesData: v.sharesData as Hex,
+        cluster,
+      },
+      value: intent.value,
+    };
+  }
+  return {
+    functionName: "bulkRegisterValidator",
+    args: {
+      publicKeys: intent.validators.map((v) => v.publicKey as Hex),
+      operatorIds,
+      sharesData: intent.validators.map((v) => v.sharesData as Hex),
+      cluster,
+    },
+    value: intent.value,
+  };
+};
+
+const sameAddress = (a: unknown, b: string) => {
+  try {
+    return typeof a === "string" && getAddress(a) === getAddress(b);
+  } catch {
+    return false;
+  }
+};
+
+const clusterOperatorIds = (cluster: ApiCluster) =>
+  ascending(
+    (cluster.operators ?? []).map((o) =>
+      typeof o === "number" ? o : Number(o.id),
+    ),
+  );
+
+/**
+ * Whether the fresh reads still match the intent, and the request if they
+ * do. Every refusal names one input that changed or could not be read.
+ */
+export const decideSubmission = (
+  intent: SubmissionIntent,
+  fresh: FreshReads,
+): SubmissionDecision => {
+  if (!fresh.context.ok) return refuse("context-blocked");
+  const context = fresh.context.context;
+  if (context.mode === "hold") return refuse("hold");
+  if (context.mode !== intent.mode) return refuse("mode-changed");
+  if (intent.contextKey !== null && intent.contextKey !== context.key)
+    return refuse("context-changed");
+  if (!sameAddress(fresh.target, context.registry))
+    return refuse("wrong-target");
+
+  if (intent.mode === "legacy")
+    // before the hold: today's request, with today's cluster tuple
+    return {
+      ok: true,
+      request: walletRequestFor(intent, fresh.pageCluster ?? NEW_CLUSTER),
+    };
+
+  const account = fresh.account;
+  if (
+    !account?.ok ||
+    account.contextKey !== context.key ||
+    !sameAddress(account.owner, context.owner) ||
+    intent.accountNonce === null
+  )
+    return refuse("account-failed");
+  const nonce = { shares: intent.accountNonce, account: account.nonce };
+  if (account.nonce > intent.accountNonce)
+    return refuse("nonce-advanced", nonce);
+  if (account.nonce < intent.accountNonce) return refuse("nonce-behind", nonce);
+
+  for (const v of intent.validators) {
+    const lookup = fresh.registered?.[v.publicKey];
+    if (!lookup || !lookup.ok) return refuse("lookup-failed");
+    if (lookup.registered) return refuse("registered");
+  }
+
+  if (intent.source === "import") {
+    const file = fresh.fileRead;
+    if (!file || !file.ok || file.digest !== intent.fileDigest)
+      return refuse("file-changed");
+    for (const v of intent.validators) {
+      const item = v.index === null ? undefined : file.items[v.index];
+      if (
+        !item ||
+        item.publicKey.toLowerCase() !== v.publicKey.toLowerCase() ||
+        item.sharesData !== v.sharesData
+      )
+        return refuse("shares-changed");
+    }
+  }
+
+  const capacity = fresh.capacity;
+  if (!capacity || capacity.status !== "ok") return refuse("operators-failed");
+  if (capacity.deleted) return refuse("operator-removed");
+  if (capacity.permissioned) return refuse("permissioned");
+  if (capacity.exceeded || capacity.maxAddable < intent.validators.length)
+    return refuse("capacity");
+
+  const read = fresh.cluster;
+  if (!read || !read.ok) return refuse("cluster-failed");
+  let tuple = NEW_CLUSTER;
+  if (read.cluster === null) {
+    // the cluster page registers into an existing cluster only
+    if (intent.inCluster) return refuse("cluster-failed");
+  } else {
+    if (
+      !sameAddress(read.cluster.ownerAddress, context.owner) ||
+      !sameList(clusterOperatorIds(read.cluster), intent.operatorIds)
+    )
+      return refuse("cluster-failed");
+    tuple = toSolidityCluster(read.cluster as Partial<Cluster>);
+  }
+  return { ok: true, request: walletRequestFor(intent, tuple) };
+};
+
+// ---------------------------------------------------------------------------
+// The final check: every read at the click, for the click's context
+// ---------------------------------------------------------------------------
+
+export interface WalletState {
+  address: string | undefined;
+  chainId: number | undefined;
+  isConnected: boolean;
+}
+
+export interface FinalCheckIo {
+  /** The page's intent now, from its current raw inputs. */
+  intent: () => IntentResult;
+  wallet: () => WalletState;
+  entry: () => NetworkEntry | undefined;
+  /** The registry the setter hook sends to. */
+  target: () => string;
+  readChain: () => Promise<ChainReadResult>;
+  /** Host clock in seconds, used only to notice a stalled head. */
+  hostNow: () => number;
+  readAccount: (
+    context: RegistrationContext,
+    isCurrent: (context: RegistrationContext) => boolean,
+  ) => Promise<AccountReadResult>;
+  readRegistration: (
+    context: RegistrationContext,
+    publicKey: string,
+    isCurrent: () => boolean,
+  ) => Promise<RegistrationLookup>;
+  readCluster: (
+    context: RegistrationContext,
+    clusterHash: string,
+  ) => Promise<ClusterRead>;
+  readCapacity: (
+    context: RegistrationContext,
+    operatorIds: readonly number[],
+  ) => Promise<Capacity>;
+  readKeyshares: () => Promise<FileRead>;
+  /** Today's cluster tuple, as today's page builds it. */
+  pageCluster: () => SolidityCluster;
+}
+
+const sameWallet = (a: WalletState, b: WalletState) =>
+  (a.address ?? "").toLowerCase() === (b.address ?? "").toLowerCase() &&
+  a.chainId === b.chainId &&
+  a.isConnected === b.isConnected;
+
+const sameEntry = (a: NetworkEntry | undefined, b: NetworkEntry | undefined) =>
+  JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+
+/**
+ * Reads everything the decision needs, at the click and for the click's
+ * context, and decides on those reads only. A read that throws is a failed
+ * read. A wallet, network or selection that changed while the reads were out
+ * refuses the click.
+ */
+export const runFinalCheck = async (
+  clicked: SubmissionIntent,
+  io: FinalCheckIo,
+): Promise<SubmissionDecision> => {
+  const wallet = io.wallet();
+  const entry = io.entry();
+  let chain: ChainReadResult;
+  try {
+    chain = await io.readChain();
+  } catch {
+    chain = { ok: false, reason: "unavailable" };
+  }
+  const observation: ChainObservation | undefined = chain.ok
+    ? chain.observation
+    : undefined;
+  const context = createRegistrationContext({
+    entry,
+    walletChainId: wallet.chainId,
+    owner: wallet.address,
+    isConnected: wallet.isConnected,
+    observation,
+    chainReadFailed: !chain.ok,
+    hostNow: io.hostNow(),
+  });
+  const unchanged = () =>
+    sameWallet(io.wallet(), wallet) && sameEntry(io.entry(), entry);
+  const stillClicked = () => {
+    const now = io.intent();
+    return now.ok && now.intent.key === clicked.key;
+  };
+  const target = io.target();
+  const settle = (fresh: FreshReads): SubmissionDecision => {
+    if (!unchanged()) return refuse("context-changed");
+    if (!stillClicked()) return refuse("changed");
+    return decideSubmission(clicked, fresh);
+  };
+  if (!context.ok || context.context.mode !== "pop" || clicked.mode !== "pop")
+    return settle({ context, target, pageCluster: io.pageCluster() });
+
+  const c = context.context;
+  const isCurrent = () => unchanged();
+  const [account, lookups, cluster, capacity, fileRead] = await Promise.all([
+    io
+      .readAccount(c, isCurrent)
+      .catch((): AccountReadResult => ({ ok: false, reason: "unavailable" })),
+    Promise.all(
+      clicked.validators.map((v) =>
+        io
+          .readRegistration(c, v.publicKey, isCurrent)
+          .catch(
+            (): RegistrationLookup => ({ ok: false, reason: "unavailable" }),
+          )
+          .then((lookup) => [v.publicKey, lookup] as const),
+      ),
+    ),
+    io
+      .readCluster(c, createClusterHash(c.owner, clicked.operatorIds))
+      .catch((): ClusterRead => ({ ok: false, reason: "unavailable" })),
+    io
+      .readCapacity(c, importCapacityIds(clicked.operatorIds))
+      .catch((): Capacity => ({ status: "failed" })),
+    clicked.source === "import"
+      ? io.readKeyshares().catch((): FileRead => ({ ok: false }))
+      : Promise.resolve(undefined),
+  ]);
+  return settle({
+    context,
+    target,
+    account,
+    registered: Object.fromEntries(lookups),
+    cluster,
+    capacity,
+    fileRead,
+  });
+};
+
+// ---------------------------------------------------------------------------
+// The reads the final check makes
+// ---------------------------------------------------------------------------
+
+const CLUSTER_TIMEOUT_MS = 15_000;
+
+const isAmount = (value: unknown) => {
+  if (typeof value !== "string" && typeof value !== "number") return false;
+  try {
+    return BigInt(value) >= 0n;
+  } catch {
+    return false;
+  }
+};
+
+const validCluster = (value: unknown): value is ApiCluster => {
+  if (!isRecord(value)) return false;
+  const operators = value.operators;
+  return (
+    Number.isSafeInteger(value.validatorCount) &&
+    (value.validatorCount as number) >= 0 &&
+    isAmount(value.networkFeeIndex) &&
+    isAmount(value.index) &&
+    isAmount(value.balance) &&
+    (value.ethBalance === undefined ||
+      value.ethBalance === null ||
+      isAmount(value.ethBalance)) &&
+    typeof value.active === "boolean" &&
+    typeof value.ownerAddress === "string" &&
+    isAddress(value.ownerAddress, { strict: false }) &&
+    Array.isArray(operators) &&
+    operators.every(
+      (o) =>
+        (typeof o === "number" && Number.isSafeInteger(o)) ||
+        (isRecord(o) && Number.isSafeInteger(Number(o.id))),
+    )
+  );
+};
+
+/** The cluster from the context's API, uncached, at the click. */
+export const readSubmissionCluster = async (
+  context: RegistrationContext,
+  clusterHash: string,
+  options: { fetch?: typeof fetch; timeoutMs?: number } = {},
+): Promise<ClusterRead> => {
+  const doFetch = options.fetch ?? globalThis.fetch.bind(globalThis);
+  const controller = new AbortController();
+  const timer = setTimeout(
+    () => controller.abort(),
+    options.timeoutMs ?? CLUSTER_TIMEOUT_MS,
+  );
+  let status: number;
+  let text: string;
+  try {
+    const response = await doFetch(
+      `${context.apiBase}/clusters/${clusterHash}?operatorDetails=true`,
+      {
+        method: "GET",
+        cache: "no-store",
+        credentials: "omit",
+        headers: { Accept: "application/json" },
+        signal: controller.signal,
+      },
+    );
+    status = response.status;
+    text = await response.text();
+  } catch {
+    return { ok: false, reason: "unavailable" };
+  } finally {
+    clearTimeout(timer);
+  }
+  if (status < 200 || status >= 300)
+    return { ok: false, reason: "unavailable" };
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return { ok: false, reason: "malformed" };
+  }
+  if (!isRecord(body) || !("cluster" in body))
+    return { ok: false, reason: "malformed" };
+  if (body.cluster === null) return { ok: true, cluster: null };
+  if (!validCluster(body.cluster)) return { ok: false, reason: "malformed" };
+  return { ok: true, cluster: body.cluster };
+};
+
+export interface CapacityIo {
+  readOperators: (
+    context: RegistrationContext,
+    operatorIds: readonly number[],
+  ) => Promise<OperatorsReply>;
+  readLimit: () => Promise<bigint | number>;
+  canUse: (
+    owner: Address,
+    operator: Record<string, unknown> & { id: number },
+  ) => Promise<boolean>;
+}
+
+/** The operators' capacity and permission, from fresh reads at the click. */
+export const readSubmissionCapacity = async (
+  context: RegistrationContext,
+  operatorIds: readonly number[],
+  io: CapacityIo,
+): Promise<Capacity> => {
+  const ids = importCapacityIds(operatorIds);
+  try {
+    const [reply, limit] = await Promise.all([
+      io.readOperators(context, ids),
+      io.readLimit(),
+    ]);
+    if (!reply.ok || !Array.isArray(reply.operators))
+      return { status: "failed" };
+    const raw = (reply.operators as unknown[]).filter(isRecord);
+    if (raw.length !== reply.operators.length) return { status: "failed" };
+    const records = raw.map((o): Record<string, unknown> & { id: number } => ({
+      ...o,
+      id: Number(o.id),
+    }));
+    const permitted = await Promise.all(
+      records.map((o) => io.canUse(context.owner, o)),
+    );
+    return importCapacity({
+      limit: { status: "ok", value: limit },
+      operators: {
+        status: "ok",
+        records: records.map((o) => ({
+          id: o.id,
+          validators_count: o.validators_count as number,
+          is_deleted: o.is_deleted === true,
+        })),
+      },
+      operatorIds: ids,
+      permitted: { status: "ok", value: permitted },
+    });
+  } catch {
+    return { status: "failed" };
+  }
+};
+
+/** The chosen keyshares file, read again by its bytes. */
+export const readSubmissionFile = async (
+  chosen: { arrayBuffer: () => Promise<ArrayBuffer> } | null | undefined,
+): Promise<FileRead> => {
+  if (!chosen) return { ok: false };
+  try {
+    const bytes = new Uint8Array(await chosen.arrayBuffer());
+    const content: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    if (!isRecord(content) || !Array.isArray(content.shares))
+      return { ok: false };
+    const items = (content.shares as unknown[]).map((item) => {
+      const payload = isRecord(item) ? item.payload : undefined;
+      return isRecord(payload) &&
+        typeof payload.publicKey === "string" &&
+        typeof payload.sharesData === "string"
+        ? { publicKey: payload.publicKey, sharesData: payload.sharesData }
+        : { publicKey: "", sharesData: "" };
+    });
+    return { ok: true, digest: keysharesDigest(bytes), items };
+  } catch {
+    return { ok: false };
+  }
+};
+
+// ---------------------------------------------------------------------------
+// What the pages say
+// ---------------------------------------------------------------------------
+
+const REFUSAL_TEXT: Record<SubmissionRefusal, string> = {
+  "context-blocked":
+    "This network's latest data could not be confirmed, so nothing can be sent now. Check your wallet's network and try again in a minute.",
+  hold: "Validator registration is paused while the network switches to the new key share format. Please try again in a few minutes.",
+  "mode-changed":
+    "The network switched key share formats since these key shares were made. Upload or generate key shares in the current format.",
+  "context-changed":
+    "Your wallet account or network changed. Nothing was sent; review the registration and try again.",
+  "wrong-target":
+    "This registration would go to another contract than this network's. Nothing was sent.",
+  "account-failed":
+    "Your account's registration nonce could not be read. Nothing was sent; please try again.",
+  "nonce-advanced":
+    "Your account's registration nonce has moved since these key shares were made, and key shares cannot be reused for another nonce. Split your key again, generate new key shares, or resign the keyshares file for the current nonce.",
+  "nonce-behind":
+    "Your account's registration nonce was read lower than these key shares expect. The network's data may be behind; please try again in a minute.",
+  registered:
+    "A validator in this selection is already registered. Go back and select the validators again.",
+  "lookup-failed":
+    "Whether each validator is already registered could not be checked. Nothing was sent; please try again.",
+  "cluster-failed":
+    "The cluster's details could not be read or do not match this registration. Nothing was sent; please try again.",
+  "operators-failed":
+    "The operators' details could not be read. Nothing was sent; please try again.",
+  "operator-removed":
+    "One of the selected operators has been removed. Select other operators.",
+  permissioned:
+    "One of the selected operators is permissioned and does not take validators from this account.",
+  capacity:
+    "The selected operators have no room for this many validators now. Select fewer validators or other operators.",
+  "file-changed":
+    "The keyshares file could not be read again or has changed since it was checked. Upload it again.",
+  "shares-changed":
+    "The selected key shares no longer match the uploaded keyshares file. Upload the file again.",
+  changed:
+    "Your selection changed while it was being checked. Nothing was sent; review it and register again.",
+  busy: "A registration from this account is already waiting for your wallet or the network.",
+  submitted:
+    "This selection was already included in a block. Open your cluster to follow it.",
+  "unbound-shares":
+    "These key shares are no longer tied to the keyshares file and selection they came from. Upload the file again and select the validators.",
+  "binding-mismatch":
+    "These key shares differ from the ones that were checked. Upload the keyshares file again and select the validators.",
+  "count-mismatch":
+    "The number of selected validators changed. Select the validators again.",
+  "operators-mismatch":
+    "These key shares were made for other operators than the ones selected. Select the operators again.",
+  "nonce-order":
+    "The selected validators' nonces do not follow your account's registration nonce. Select the validators again.",
+  layout:
+    "These key shares have the wrong format or size for the selected operators. Upload the keyshares file again.",
+  "over-cap":
+    "More validators are selected than one registration can carry: at most 65, 40, 28 or 20 for 4, 7, 10 or 13 operators. Select fewer validators.",
+  "no-shares":
+    "No key shares are selected. Upload a keyshares file or generate key shares first.",
+};
+
+/** What to tell the owner about a refused click, and what to do next. */
+export const submissionRefusalText = (
+  reason: SubmissionRefusal,
+  nonce?: NonceDetail | null,
+): string => {
+  if (reason === "nonce-advanced" && nonce)
+    return `Your account's registration nonce is now ${nonce.account}, but these key shares were made for nonce ${nonce.shares}, and key shares cannot be reused for another nonce. Split your key again, generate new key shares, or resign the keyshares file for nonce ${nonce.account}.`;
+  return REFUSAL_TEXT[reason] ?? REFUSAL_TEXT.changed;
+};
+
+export type WalletErrorKind = "rejected" | "failed";
+
+/** Whether the owner rejected the request, from the error's codes only. */
+export const walletErrorKind = (error: unknown): WalletErrorKind => {
+  let e: unknown = error;
+  for (let depth = 0; depth < 8 && isRecord(e); depth += 1) {
+    if (e.code === 4001 || e.name === "UserRejectedRequestError")
+      return "rejected";
+    e = e.cause;
+  }
+  if (e instanceof Error && (e as { code?: unknown }).code === 4001)
+    return "rejected";
+  return "failed";
+};
+
+export const walletErrorText = (kind: WalletErrorKind | "receipt"): string => {
+  if (kind === "rejected") return "The request was rejected in your wallet.";
+  if (kind === "receipt")
+    return "The transaction's outcome could not be observed.";
+  return "Your wallet reported an error.";
+};
+
+export type StatusKind =
+  | "checking"
+  | "refused"
+  | "awaiting-wallet"
+  | "rejected"
+  | "pending"
+  | "mined"
+  | "reverted"
+  | "uncertain";
+
+export interface StatusView {
+  kind: StatusKind;
+  text: string;
+  action?: "check-again";
+}
+
+/** The status of an attempt, in observed facts and the next step. */
+export const statusView = (attempt: Attempt | null): StatusView | null => {
+  if (!attempt) return null;
+  const block = attempt.block?.number;
+  switch (attempt.phase) {
+    case "checking":
+      return {
+        kind: "checking",
+        text: "Checking your account, the validators, the cluster and the operators before opening your wallet.",
+      };
+    case "refused":
+      return {
+        kind: "refused",
+        text: submissionRefusalText(
+          attempt.refusal ?? "changed",
+          attempt.refusalNonce,
+        ),
+      };
+    case "awaiting-wallet":
+      return {
+        kind: "awaiting-wallet",
+        text: "Waiting for your wallet. Confirm or reject the request there; nothing is sent until you do.",
+      };
+    case "rejected":
+      return {
+        kind: "rejected",
+        text: "The request was rejected in your wallet, or not sent. You can register again; everything is checked again first.",
+      };
+    case "pending":
+      return {
+        kind: "pending",
+        text: "Your transaction was sent and is waiting to be included in a block. It is not yet included.",
+      };
+    case "mined":
+      return {
+        kind: "mined",
+        text: `Your transaction was included in block ${block}. This does not confirm that the operators run your validators.`,
+      };
+    case "reverted":
+      return {
+        kind: "reverted",
+        text: `Your transaction was included in block ${block} but reverted, so no validator was registered. You can register again; everything is checked again first.`,
+      };
+    case "uncertain":
+      return {
+        kind: "uncertain",
+        action: "check-again",
+        text: attempt.reorg
+          ? "The block that included your transaction was replaced by a chain reorganization, so whether it is included now is not known. Check again before registering again."
+          : attempt.hash
+            ? "The outcome of your transaction could not be observed yet. Check again to look for it before registering again."
+            : "Your wallet reported an error, so whether it sent the transaction is not known. Check your wallet's activity, then check again.",
+      };
+    default:
+      return null;
+  }
+};
+
+const BUSY_PHASES = new Set([
+  "checking",
+  "awaiting-wallet",
+  "pending",
+  "uncertain",
+]);
+
+export interface ConfirmationNotice {
+  kind: StatusKind | "blocked" | "hold" | "intent";
+  text: string;
+  action?: "check-again";
+}
+
+export interface ConfirmationView {
+  canRegister: boolean;
+  count: number;
+  operatorIds: number[];
+  publicKeys: string[];
+  notice: ConfirmationNotice | null;
+}
+
+const CONTEXT_TEXT =
+  "This network's latest data could not be confirmed for your wallet, so nothing can be sent now. Check your wallet's account and network.";
+
+/**
+ * What the confirmation page shows and whether its button may start a click:
+ * exactly what the request would carry, and the latest attempt's status.
+ */
+export const confirmationView = (input: {
+  intent: IntentResult;
+  attempt: Attempt | null;
+  context: ContextResult;
+}): ConfirmationView => {
+  const { intent, attempt, context } = input;
+  const busy = attempt !== null && BUSY_PHASES.has(attempt.phase);
+  if (!intent.ok)
+    return {
+      canRegister: false,
+      count: 0,
+      operatorIds: [],
+      publicKeys: [],
+      // an attempt in flight is still shown when the selection is gone
+      notice: busy
+        ? statusView(attempt)
+        : { kind: "intent", text: submissionRefusalText(intent.reason) },
+    };
+  const shown = {
+    count: intent.intent.validators.length,
+    operatorIds: [...intent.intent.operatorIds],
+    publicKeys: intent.intent.validators.map((v) => v.publicKey),
+  };
+  const own = attempt !== null && attempt.intentKey === intent.intent.key;
+  const status = busy || own ? statusView(attempt) : null;
+  if (busy) return { ...shown, canRegister: false, notice: status };
+  if (!context.ok)
+    return {
+      ...shown,
+      canRegister: false,
+      notice: { kind: "blocked", text: CONTEXT_TEXT },
+    };
+  if (context.context.mode === "hold")
+    return {
+      ...shown,
+      canRegister: false,
+      notice: { kind: "hold", text: submissionRefusalText("hold") },
+    };
+  if (context.context.mode !== intent.intent.mode)
+    return {
+      ...shown,
+      canRegister: false,
+      notice: { kind: "intent", text: submissionRefusalText("mode-changed") },
+    };
+  if (own && attempt?.phase === "mined")
+    return { ...shown, canRegister: false, notice: status };
+  return { ...shown, canRegister: true, notice: status };
+};
+
+/**
+ * The attempt whose outcome the confirmation page moves on to: mined, its
+ * count read, not shown yet, and either the page's own selection or a page
+ * whose selection was lost while it was in flight (the wizard's state is
+ * reset when the dashboard mounts the page again).
+ */
+export const outcomeToShow = (input: {
+  attempt: Attempt | null;
+  intent: IntentResult;
+  shown: (id: number) => boolean;
+}): Attempt | null => {
+  const { attempt, intent } = input;
+  if (
+    !attempt ||
+    attempt.phase !== "mined" ||
+    attempt.indexed === null ||
+    input.shown(attempt.id)
+  )
+    return null;
+  const own = intent.ok
+    ? intent.intent.key === attempt.intentKey
+    : intent.reason === "no-shares";
+  return own ? attempt : null;
+};
+
+export interface OutcomeView {
+  lines: string[];
+  warning: string | null;
+}
+
+/** What the success page says: what was observed, and what it does not show. */
+export const outcomeView = (attempt: Attempt | null): OutcomeView => {
+  if (!attempt || attempt.phase !== "mined" || !attempt.block)
+    return {
+      lines: [
+        attempt
+          ? statusView(attempt)?.text ?? ""
+          : "No registration transaction was observed on this page.",
+        "Open the cluster to see its validators as the network's data shows them.",
+      ].filter(Boolean),
+      warning: null,
+    };
+  const lines = [
+    `Your registration transaction was included in block ${attempt.block.number}.`,
+  ];
+  if (attempt.indexed === "changed")
+    lines.push(
+      "The cluster's validator count has changed in the network's data.",
+    );
+  if (attempt.indexed === "not-seen")
+    lines.push(
+      "The cluster's validator count has not yet changed in the network's data. It can take a few minutes.",
+    );
+  return {
+    lines,
+    warning:
+      "Inclusion in a block does not confirm that the operators run your validators. Follow their status on the cluster page.",
+  };
+};
+
+export interface SubmissionTelemetry {
+  validators_amount: number;
+  status: "mined" | "reverted" | "error";
+  error_reason?: string;
+}
+
+/** Telemetry for a finished attempt: a status and a reason code, no message. */
+export const submissionTelemetry = (
+  attempt: Attempt,
+  error: unknown,
+): SubmissionTelemetry | null => {
+  const base = { validators_amount: attempt.validators };
+  switch (attempt.phase) {
+    case "mined":
+      return { ...base, status: "mined" };
+    case "reverted":
+      return { ...base, status: "reverted" };
+    case "rejected":
+      return {
+        ...base,
+        status: "error",
+        error_reason: error ? walletErrorKind(error) : "rejected",
+      };
+    case "uncertain":
+      return {
+        ...base,
+        status: "error",
+        error_reason: attempt.reorg
+          ? "reorg"
+          : attempt.hash
+            ? "receipt-unknown"
+            : "wallet-failed",
+      };
+    case "refused":
+      return {
+        ...base,
+        status: "error",
+        error_reason: attempt.refusal ?? "refused",
+      };
+    default:
+      return null;
+  }
+};

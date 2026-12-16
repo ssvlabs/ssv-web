@@ -11,6 +11,7 @@ import { createFileSetter } from "@/lib/utils/valtio";
 import { isFrom } from "@/lib/utils/router.ts";
 import type { KeySharesItem } from "@ssv-labs/ssv-sdk/keys";
 import type { ShareBinding, SharePayload } from "@/lib/registration/generate";
+import { outcomeOpen } from "@/lib/registration/submit-session";
 import {
   clearImportSelection,
   selectedOperatorIdsFrom,
@@ -92,6 +93,8 @@ export const [RegisterValidatorGuard, useRegisterValidatorContext] =
         const activeRoute = inCluster ? match.params["*"] : match.params.nested;
 
         if (inCluster && activeRoute === "distribution-method") return;
+        // the outcome of a registration this page session saw included
+        if (activeRoute === "success" && outcomeOpen()) return;
 
         if (!state.started && startingRoutes.includes(activeRoute ?? "")) {
           state.started = true;

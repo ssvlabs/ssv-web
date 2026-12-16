@@ -2164,3 +2164,1012 @@ describe("a further check by the time its click takes effect", () => {
     expect(keyshares.isFurtherCheckCurrent(false, 1_000_000)).toBe(false);
   });
 });
+
+// ---------------------------------------------------------------------------
+// A copy judged when the browser's write takes effect
+// ---------------------------------------------------------------------------
+//
+// The browser decides when a clipboard write takes effect: a write started
+// by the click (a ClipboardItem whose text is given once the click's checks
+// are in) or a text write can land seconds later. A copy counts only if what
+// it acts on is still current at that moment: the account read for the same
+// context and nonce, the command still shown, and for a proof ceremony a
+// health reply for exactly its operators no older than 10 seconds. A write
+// that lands too late is removed at once; when the browser refuses that, the
+// page must say plainly that the clipboard holds a command that must not be
+// run, and never that nothing was copied. Next acts only on the current copy,
+// at the moment it goes on.
+//
+// The page model below stands in for the browser and the services: a
+// clipboard whose writes and clears land when the test says, an account read
+// and a health read that answer when the test says, and the command the page
+// shows. Time is fake (timers, Date and performance.now).
+
+describe("a copy judged when the browser's write takes effect", () => {
+  beforeAll(async () => {
+    await loadFor("mac");
+  });
+
+  const AGE_MS = 10_000;
+  type Tool = "ssv-keys" | "dkg";
+  type Shape = { tool: Tool; mode: "pop" | "legacy" };
+  const SHAPES: Shape[] = [
+    { tool: "dkg", mode: "pop" },
+    { tool: "ssv-keys", mode: "pop" },
+    { tool: "dkg", mode: "legacy" },
+    { tool: "ssv-keys", mode: "legacy" },
+  ];
+  const PATHS = ["item", "text"] as const;
+  type ClipPath = (typeof PATHS)[number];
+  const label = (s: Shape, p?: ClipPath) =>
+    `${s.mode} ${s.tool}${p ? ` (${p} path)` : ""}`;
+
+  const healthyReply = (operators: Operator[]) =>
+    operators.map(({ id }) => ({
+      id: String(id),
+      isHealthy: true,
+      isMultiSig: false,
+      isOutdated: false,
+      isEthClientConnected: true,
+      isMismatchId: false,
+      version: `v${DKG_POP_VERSION}`,
+    }));
+
+  const sleep = (ms: number) =>
+    ms > 0 ? new Promise<void>((r) => setTimeout(r, ms)) : Promise.resolve();
+
+  /** The page, the browser and the services, for one target and tool. */
+  const page = (shape: Shape, path: ClipPath) => {
+    const result = okContext(
+      STAGE_HOODI,
+      shape.mode === "pop" ? "pop" : "legacy",
+    );
+    const target = targetOf(result, ready(result, 65536));
+    expect(target.kind).toBe(shape.mode);
+    const operators = OPERATORS.slice(0, 4);
+    const commandFor = (os: OsName, ops = operators) =>
+      shape.tool === "dkg"
+        ? keyshares.dkgInitCommandFor(target, {
+            operators: ops,
+            withdrawalAddress: WITHDRAWAL,
+            validatorsCount: 1,
+            os,
+          })
+        : keyshares.ssvKeysCommandFor(target, ops, os);
+    const command = commandFor("mac");
+    // another command the page can show: for another system, or (today's
+    // ssv-keys command is the same on every system) for other operators
+    const other =
+      commandFor("windows") === command
+        ? commandFor("mac", OPERATORS.slice(4, 8))
+        : commandFor("windows");
+    expect(other).not.toBe(command);
+    const key = keyshares.offlineCommandKey(target, command);
+    const otherKey = keyshares.offlineCommandKey(target, other);
+    const textOf = new Map([
+      [key, command],
+      [otherKey, other],
+    ]);
+    const m = {
+      result,
+      target,
+      operators,
+      command,
+      other,
+      key,
+      otherKey,
+      textOf,
+      shape,
+      /** What the clipboard holds; a sentinel before any write. */
+      clipboard: "clipboard-sentinel",
+      /** Every text the browser wrote, in the order the writes took effect. */
+      writes: [] as string[],
+      /** Calls the page made, counted when made (before they settle). */
+      calls: { item: 0, text: 0, clear: 0 },
+      /** How long the next command writes and clears take to land. */
+      writeDelays: [] as number[],
+      clearDelays: [] as number[],
+      refuseClears: false,
+      refuseWrites: false,
+      shown: key as string | null,
+      /** The registration context the page shows. */
+      registration: result as ContextExports.ContextResult,
+      account: {
+        ok: true,
+        contextKey: result.ok ? result.context.key : "",
+        owner: OWNER_A,
+        nonce: 65536,
+        exists: true,
+      } as AccountExports.AccountReadResult,
+      accountDelay: 0,
+      accountReads: [] as number[],
+      health: "ok" as "ok" | "down" | "issue",
+      healthDelay: 0,
+      healthReads: [] as { askedAt: number; operators: number[] }[],
+      /** When each health reply was given. */
+      healthReplies: [] as number[],
+      /**
+       * Each command write that landed, judged here on its own: the page
+       * showed that command then, and for a proof ceremony the newest health
+       * reply given before the write was asked for was no older than 10 s.
+       */
+      landed: [] as { text: string; current: boolean }[],
+      refreshes: 0,
+      wentOn: [] as {
+        at: number;
+        clipboard: string;
+        copiedKey: string | null;
+      }[],
+    };
+    const land = (t: string, askedAt: number) => {
+      m.clipboard = t;
+      m.writes.push(t);
+      if (t === "") return;
+      const reply = m.healthReplies.filter((x) => x <= askedAt).at(-1);
+      const fresh =
+        shape.tool !== "dkg" ||
+        shape.mode !== "pop" ||
+        (reply !== undefined && performance.now() - reply <= AGE_MS);
+      m.landed.push({
+        text: t,
+        current: m.shown !== null && m.textOf.get(m.shown) === t && fresh,
+      });
+    };
+    /** The browser: a ClipboardItem write on the item path, text writes on both. */
+    class FakeItem {
+      constructor(readonly items: Record<string, Promise<Blob>>) {}
+    }
+    const writeText = async (t: string) => {
+      if (t === "") m.calls.clear += 1;
+      else m.calls.text += 1;
+      const askedAt = performance.now();
+      await sleep((t === "" ? m.clearDelays : m.writeDelays).shift() ?? 0);
+      if (t === "" ? m.refuseClears : m.refuseWrites) {
+        throw new Error("write refused");
+      }
+      land(t, askedAt);
+    };
+    const browser = {
+      navigator: {
+        clipboard: {
+          writeText,
+          ...(path === "item"
+            ? {
+                write: async (items: FakeItem[]) => {
+                  m.calls.item += 1;
+                  const askedAt = performance.now();
+                  expect(items).toHaveLength(1);
+                  expect(Object.keys(items[0].items)).toEqual(["text/plain"]);
+                  const blob = (await items[0].items[
+                    "text/plain"
+                  ]) as unknown as FakeBlob;
+                  expect(blob.type).toBe("text/plain");
+                  const t = blob.parts.join("");
+                  await sleep(m.writeDelays.shift() ?? 0);
+                  if (m.refuseWrites) throw new Error("write refused");
+                  land(t, askedAt);
+                },
+              }
+            : {}),
+        },
+      },
+      ...(path === "item" ? { ClipboardItem: FakeItem } : {}),
+    } as unknown as KeysharesExports.OfflineBrowser;
+    const copier = keyshares.createOfflineCopier({
+      registration: () => m.registration,
+      readAccount: async (context, options) => {
+        m.accountReads.push(performance.now());
+        await sleep(m.accountDelay);
+        if (!options.isCurrent(context)) {
+          return { ok: false, reason: "context-changed" };
+        }
+        return m.account;
+      },
+      browser: () => browser,
+      readHealth: async (asked: Operator[]) => {
+        m.healthReads.push({
+          askedAt: performance.now(),
+          operators: asked.map((o) => o.id),
+        });
+        await sleep(m.healthDelay);
+        if (m.health === "down") return { ok: false };
+        m.healthReplies.push(performance.now());
+        const reply = healthyReply(asked);
+        if (m.health === "issue") reply[1].isHealthy = false;
+        return { ok: true, reply, receivedAt: performance.now() };
+      },
+      refreshAccount: () => {
+        m.refreshes += 1;
+      },
+      changed: () => undefined,
+    });
+    // the page shows a command: the copier is told whenever it changes
+    let shownKey: string | null = null;
+    Object.defineProperty(m, "shown", {
+      get: () => shownKey,
+      set: (k: string | null) => {
+        shownKey = k;
+        copier.show(k);
+      },
+    });
+    m.shown = key;
+    const request = (
+      command = m.command,
+    ): KeysharesExports.OfflineCopyRequest => ({
+      target,
+      command,
+      tool: shape.tool,
+      operators,
+    });
+    const view = () => copier.view(operators);
+    const go = () =>
+      m.wentOn.push({
+        at: performance.now(),
+        clipboard: m.clipboard,
+        copiedKey: view().copiedKey,
+      });
+    return { m, copier, request, view, go };
+  };
+
+  /** A Blob whose text the fake browser reads at once. */
+  class FakeBlob {
+    readonly type: string;
+    constructor(
+      readonly parts: string[],
+      options?: { type?: string },
+    ) {
+      this.type = options?.type ?? "";
+    }
+  }
+
+  /** Runs `body` on fake time; every timer, Date and performance.now. */
+  const onFakeTime = async (body: () => Promise<void>) => {
+    vi.useFakeTimers({
+      toFake: ["setTimeout", "clearTimeout", "Date", "performance"],
+    });
+    vi.stubGlobal("Blob", FakeBlob);
+    try {
+      await body();
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  };
+  const pass = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+  const texts = (v: KeysharesExports.OfflinePageView) =>
+    [v.stale, v.notice, v.health?.text].filter(
+      (t): t is string => typeof t === "string",
+    );
+  const NOTHING_COPIED = /nothing was copied/i;
+  const STALE = /clipboard still holds[\s\S]*do not run it/i;
+
+  it("starts the write inside the click, on the item path, and clears inside the click", async () => {
+    await onFakeTime(async () => {
+      const p = page({ tool: "dkg", mode: "pop" }, "item");
+      void p.copier.copy(p.request());
+      // made before anything was awaited, while the click is still on
+      expect(p.m.calls.item).toBe(1);
+      await pass(20_000);
+      expect(p.view().copiedKey).toBe(p.m.key);
+
+      const s = page({ tool: "dkg", mode: "pop" }, "item");
+      s.m.writeDelays.push(11_000);
+      s.m.refuseClears = true;
+      void s.copier.copy(s.request());
+      await pass(20_000);
+      expect(s.view().stale).toMatch(STALE);
+      const before = s.m.calls.clear;
+      s.copier.removeStale();
+      expect(s.m.calls.clear).toBe(before + 1);
+      await pass(1_000);
+    });
+  });
+
+  it("copies on both paths, for every tool and target, when every input is still current once the write has taken effect", async () => {
+    await onFakeTime(async () => {
+      for (const shape of SHAPES) {
+        for (const path of PATHS) {
+          for (const delay of [0, 2_000, 9_000]) {
+            const p = page(shape, path);
+            p.m.writeDelays.push(delay);
+            await Promise.all([p.copier.copy(p.request()), pass(20_000)]);
+            const where = `${label(shape, path)}, write after ${delay} ms`;
+            expect(p.m.writes, where).toEqual([p.m.command]);
+            expect(p.m.clipboard, where).toBe(p.m.command);
+            const v = p.view();
+            expect(v.copiedKey, where).toBe(p.m.key);
+            expect(texts(v), where).toEqual([]);
+            expect(p.m.refreshes, where).toBe(0);
+          }
+        }
+      }
+    });
+  });
+
+  it("asks the health service for a proof ceremony once the account read is in, for exactly its operators, and for no other command", async () => {
+    await onFakeTime(async () => {
+      for (const shape of SHAPES) {
+        const p = page(shape, "item");
+        p.m.accountDelay = 12_000;
+        await Promise.all([p.copier.copy(p.request()), pass(30_000)]);
+        if (shape.tool === "dkg" && shape.mode === "pop") {
+          expect(p.m.healthReads).toHaveLength(1);
+          expect(p.m.healthReads[0].askedAt).toBeGreaterThanOrEqual(
+            p.m.accountReads[0] + 12_000,
+          );
+          expect(p.m.healthReads[0].operators).toEqual(
+            p.m.operators.map((o) => o.id),
+          );
+        } else {
+          expect(p.m.healthReads, label(shape)).toEqual([]);
+        }
+        expect(p.view().copiedKey, label(shape)).toBe(p.m.key);
+      }
+    });
+  });
+
+  it("copies nothing for a proof ceremony whose health check fails, and keeps the command waiting with a Retry that checks again", async () => {
+    await onFakeTime(async () => {
+      for (const path of PATHS) {
+        const p = page({ tool: "dkg", mode: "pop" }, path);
+        p.m.health = "down";
+        await Promise.all([p.copier.copy(p.request()), pass(20_000)]);
+        expect(p.m.writes, path).toEqual([]);
+        expect(p.m.clipboard).toBe("clipboard-sentinel");
+        const v = p.view();
+        expect(v.copiedKey).toBeNull();
+        expect(v.health?.checking).toBe(false);
+        expect(v.health?.text).toMatch(
+          /could not check[\s\S]*nothing was copied/i,
+        );
+        expect(v.stale).toBeNull();
+        // Retry: checking while the reply is out, gone once the service answers
+        p.m.health = "ok";
+        p.m.healthDelay = 2_000;
+        const retried = p.copier.retryHealth(p.m.operators);
+        await pass(500);
+        expect(p.view().health?.checking).toBe(true);
+        await Promise.all([retried, pass(3_000)]);
+        expect(p.view().health).toBeNull();
+        p.m.healthDelay = 0;
+        await Promise.all([p.copier.copy(p.request()), pass(1_000)]);
+        expect(p.view().copiedKey).toBe(p.m.key);
+      }
+      // an operator the reply names as not ready: no wait behind Retry, the
+      // page shows the operators' issues from the reply
+      const q = page({ tool: "dkg", mode: "pop" }, "item");
+      q.m.health = "issue";
+      await Promise.all([q.copier.copy(q.request()), pass(20_000)]);
+      expect(q.m.writes).toEqual([]);
+      expect(q.view().health).toBeNull();
+      expect(q.view().copiedKey).toBeNull();
+    });
+  });
+
+  it("removes a proof ceremony write that takes effect more than 10 seconds after its health reply, on both paths, and holds Next", async () => {
+    await onFakeTime(async () => {
+      for (const path of PATHS) {
+        for (const delay of [AGE_MS + 500, 11_000, 14_000]) {
+          const p = page({ tool: "dkg", mode: "pop" }, path);
+          p.m.writeDelays.push(delay);
+          await Promise.all([p.copier.copy(p.request()), pass(30_000)]);
+          const where = `${path} path, write after ${delay} ms`;
+          expect(p.m.writes, where).toEqual([p.m.command, ""]);
+          expect(p.m.clipboard, where).toBe("");
+          const v = p.view();
+          expect(v.copiedKey, where).toBeNull();
+          expect(v.stale, where).toBeNull();
+          expect(v.health?.text, where).toMatch(NOTHING_COPIED);
+          await Promise.all([p.copier.next(p.request(), p.go), pass(5_000)]);
+          expect(p.m.wentOn, where).toEqual([]);
+        }
+      }
+    });
+  });
+
+  it("removes a write that takes effect after the page moved to another command, for every tool and target, and says so", async () => {
+    await onFakeTime(async () => {
+      for (const shape of SHAPES) {
+        for (const path of PATHS) {
+          const p = page(shape, path);
+          p.m.writeDelays.push(3_000);
+          const copied = p.copier.copy(p.request());
+          await pass(1_500);
+          p.m.shown = p.m.otherKey; // the owner picked another system
+          await Promise.all([copied, pass(5_000)]);
+          const where = label(shape, path);
+          expect(p.m.writes, where).toEqual([p.m.command, ""]);
+          expect(p.m.clipboard, where).toBe("");
+          const v = p.view();
+          expect(v.copiedKey, where).toBeNull();
+          expect(v.stale, where).toBeNull();
+          expect(v.notice, where).toMatch(
+            /command changed while it was being copied, so nothing was copied/i,
+          );
+        }
+      }
+    });
+  });
+
+  it("keeps a copy of an ssv-keys command or of today's commands that takes effect late while nothing changed", async () => {
+    await onFakeTime(async () => {
+      for (const shape of SHAPES.filter(
+        (s) => !(s.tool === "dkg" && s.mode === "pop"),
+      )) {
+        for (const path of PATHS) {
+          const p = page(shape, path);
+          p.m.writeDelays.push(11_000);
+          await Promise.all([p.copier.copy(p.request()), pass(20_000)]);
+          expect(p.m.writes, label(shape, path)).toEqual([p.m.command]);
+          expect(p.view().copiedKey, label(shape, path)).toBe(p.m.key);
+        }
+      }
+    });
+  });
+
+  it("warns that the clipboard holds a command that must not be run when the browser refuses to remove it, never saying nothing was copied", async () => {
+    await onFakeTime(async () => {
+      for (const shape of SHAPES) {
+        for (const path of PATHS) {
+          const p = page(shape, path);
+          p.m.refuseClears = true;
+          p.m.writeDelays.push(11_000);
+          const copied = p.copier.copy(p.request());
+          await pass(1_000);
+          p.m.shown = p.m.otherKey;
+          await Promise.all([copied, pass(20_000)]);
+          const where = label(shape, path);
+          expect(p.m.clipboard, where).toBe(p.m.command);
+          const v = p.view();
+          expect(v.copiedKey, where).toBeNull();
+          expect(v.stale, where).toMatch(STALE);
+          expect(v.stale, where).toMatch(/retry/i);
+          for (const t of texts(v))
+            expect(t, where).not.toMatch(NOTHING_COPIED);
+          // Next does not go on, whatever the page shows
+          p.m.shown = p.m.key;
+          await Promise.all([p.copier.next(p.request(), p.go), pass(2_000)]);
+          expect(p.m.wentOn, where).toEqual([]);
+          expect(p.view().stale, where).toMatch(STALE);
+        }
+      }
+    });
+  });
+
+  it("removes a stale command only in a new click, says when the browser refuses again, and tells the reason once it is gone", async () => {
+    await onFakeTime(async () => {
+      for (const path of PATHS) {
+        const p = page({ tool: "dkg", mode: "pop" }, path);
+        p.m.refuseClears = true;
+        p.m.writeDelays.push(11_000);
+        await Promise.all([p.copier.copy(p.request()), pass(20_000)]);
+        expect(p.view().stale).toMatch(STALE);
+        // nothing is removed without the owner's click
+        await pass(30_000);
+        expect(p.m.clipboard).toBe(p.m.command);
+        // refused again
+        p.copier.removeStale();
+        await pass(1_000);
+        expect(p.m.clipboard).toBe(p.m.command);
+        expect(p.view().stale).toMatch(/again did not let/i);
+        expect(p.view().stale).toMatch(/do not run it/i);
+        for (const t of texts(p.view())) expect(t).not.toMatch(NOTHING_COPIED);
+        // allowed: the warning goes, and the reason behind it is now true
+        p.m.refuseClears = false;
+        p.copier.removeStale();
+        await pass(1_000);
+        expect(p.m.clipboard).toBe("");
+        const v = p.view();
+        expect(v.stale).toBeNull();
+        expect(v.copiedKey).toBeNull();
+        expect(v.health?.text).toMatch(NOTHING_COPIED);
+        // a current copy is the only way back to Copied and Next
+        await Promise.all([p.copier.retryHealth(p.m.operators), pass(1_000)]);
+        await Promise.all([p.copier.copy(p.request()), pass(1_000)]);
+        expect(p.view().copiedKey).toBe(p.m.key);
+        await Promise.all([p.copier.next(p.request(), p.go), pass(1_000)]);
+        expect(p.m.wentOn).toHaveLength(1);
+        expect(p.m.wentOn[0].clipboard).toBe(p.m.command);
+      }
+    });
+  });
+
+  it("writes a copy only once a clear asked for before its decision was in has taken effect", async () => {
+    await onFakeTime(async () => {
+      for (const path of PATHS) {
+        for (const order of ["retry-then-copy", "copy-then-retry"] as const) {
+          const p = page({ tool: "dkg", mode: "pop" }, path);
+          p.m.refuseClears = true;
+          p.m.writeDelays.push(11_000);
+          await Promise.all([p.copier.copy(p.request()), pass(20_000)]);
+          p.m.refuseClears = false;
+          p.m.clearDelays.push(3_000);
+          const writesBefore = p.m.writes.length;
+          let copied: Promise<void>;
+          if (order === "retry-then-copy") {
+            p.copier.removeStale();
+            copied = p.copier.copy(p.request());
+          } else {
+            // the copy's decision comes in after the Retry click
+            p.m.accountDelay = 1_000;
+            copied = p.copier.copy(p.request());
+            await pass(200);
+            p.copier.removeStale();
+          }
+          await Promise.all([copied, pass(10_000)]);
+          const where = `${path} path, ${order}`;
+          expect(p.m.writes.slice(writesBefore), where).toEqual([
+            "",
+            p.m.command,
+          ]);
+          expect(p.m.clipboard, where).toBe(p.m.command);
+          expect(p.view().copiedKey, where).toBe(p.m.key);
+          expect(p.view().stale, where).toBeNull();
+        }
+      }
+    });
+  });
+
+  it("writes nothing when the page moved to another command while a clear asked for before was on the way", async () => {
+    await onFakeTime(async () => {
+      for (const path of PATHS) {
+        const p = page({ tool: "dkg", mode: "pop" }, path);
+        p.m.refuseClears = true;
+        p.m.writeDelays.push(11_000);
+        await Promise.all([p.copier.copy(p.request()), pass(20_000)]);
+        p.m.refuseClears = false;
+        p.m.clearDelays.push(3_000);
+        const writesBefore = p.m.writes.length;
+        p.copier.removeStale();
+        const copied = p.copier.copy(p.request());
+        await pass(1_000);
+        p.m.shown = p.m.otherKey;
+        await Promise.all([copied, pass(5_000)]);
+        expect(p.m.writes.slice(writesBefore), path).toEqual([""]);
+        expect(p.m.clipboard, path).toBe("");
+        const v = p.view();
+        expect(v.copiedKey, path).toBeNull();
+        expect(v.stale, path).toBeNull();
+        expect(v.notice, path).toMatch(
+          /command changed while it was being copied/i,
+        );
+      }
+    });
+  });
+
+  it("withdraws Copied when a clear asked for takes effect after the copy did, and holds Next", async () => {
+    await onFakeTime(async () => {
+      for (const path of PATHS) {
+        const p = page({ tool: "dkg", mode: "pop" }, path);
+        p.m.refuseClears = true;
+        p.m.writeDelays.push(11_000);
+        await Promise.all([p.copier.copy(p.request()), pass(20_000)]);
+        p.m.refuseClears = false;
+        // a copy whose write takes 3 s, then Retry with a clear taking 5 s
+        p.m.writeDelays.push(3_000);
+        const copied = p.copier.copy(p.request());
+        await pass(1_000);
+        p.m.clearDelays.push(5_000);
+        p.copier.removeStale();
+        await Promise.all([copied, pass(2_500)]);
+        expect(p.view().copiedKey, path).toBe(p.m.key);
+        await pass(5_000);
+        expect(p.m.clipboard, path).toBe("");
+        const v = p.view();
+        expect(v.copiedKey, path).toBeNull();
+        expect(v.stale, path).toBeNull();
+        expect(v.notice, path).toMatch(
+          /clear you asked for took effect after the command was copied/i,
+        );
+        await Promise.all([p.copier.next(p.request(), p.go), pass(2_000)]);
+        expect(p.m.wentOn, path).toEqual([]);
+      }
+    });
+  });
+
+  it("changes nothing when a refused clear lands after a current copy", async () => {
+    await onFakeTime(async () => {
+      const p = page({ tool: "dkg", mode: "pop" }, "item");
+      p.m.refuseClears = true;
+      p.m.writeDelays.push(11_000);
+      await Promise.all([p.copier.copy(p.request()), pass(20_000)]);
+      p.m.writeDelays.push(1_000);
+      const copied = p.copier.copy(p.request());
+      await pass(200);
+      p.m.clearDelays.push(3_000);
+      p.copier.removeStale();
+      await Promise.all([copied, pass(5_000)]);
+      const v = p.view();
+      expect(p.m.clipboard).toBe(p.m.command);
+      expect(v.copiedKey).toBe(p.m.key);
+      expect(v.stale).toBeNull();
+      expect(texts(v)).toEqual([]);
+    });
+  });
+
+  it("holds Next when an older copy's late write lands after a newer copy, on both paths, and warns when it cannot be removed", async () => {
+    await onFakeTime(async () => {
+      for (const path of PATHS) {
+        for (const refuse of [false, true]) {
+          const p = page({ tool: "dkg", mode: "pop" }, path);
+          p.m.refuseClears = refuse;
+          p.m.writeDelays.push(11_000);
+          const older = p.copier.copy(p.request());
+          await pass(1_000);
+          p.m.writeDelays.push(0);
+          const newer = p.copier.copy(p.request());
+          await pass(1_000);
+          expect(p.view().copiedKey).toBe(p.m.key);
+          await Promise.all([older, newer, pass(15_000)]);
+          const where = `${path} path, clear ${refuse ? "refused" : "allowed"}`;
+          const v = p.view();
+          expect(v.copiedKey, where).toBeNull();
+          if (refuse) {
+            expect(p.m.clipboard, where).toBe(p.m.command);
+            expect(v.stale, where).toMatch(STALE);
+            for (const t of texts(v))
+              expect(t, where).not.toMatch(NOTHING_COPIED);
+          } else {
+            expect(p.m.clipboard, where).toBe("");
+            expect(v.stale, where).toBeNull();
+            expect(v.health?.text, where).toMatch(NOTHING_COPIED);
+          }
+          await Promise.all([p.copier.next(p.request(), p.go), pass(2_000)]);
+          expect(p.m.wentOn, where).toEqual([]);
+        }
+      }
+    });
+  });
+
+  it("goes on with Next only when the copy is current at the moment it goes on", async () => {
+    await onFakeTime(async () => {
+      // a proof ceremony: fresh account read, then a fresh health reply
+      const p = page({ tool: "dkg", mode: "pop" }, "item");
+      await Promise.all([p.copier.copy(p.request()), pass(1_000)]);
+      p.m.accountDelay = 14_500;
+      p.m.healthDelay = 9_500;
+      await Promise.all([p.copier.next(p.request(), p.go), pass(30_000)]);
+      expect(p.m.wentOn).toHaveLength(1);
+      expect(p.m.wentOn[0].clipboard).toBe(p.m.command);
+      expect(p.m.wentOn[0].copiedKey).toBe(p.m.key);
+      expect(p.m.healthReads.at(-1)!.askedAt).toBeGreaterThanOrEqual(
+        p.m.accountReads.at(-1)! + 14_500,
+      );
+      // the page moved to another command while the health reply was out
+      const q = page({ tool: "dkg", mode: "pop" }, "item");
+      await Promise.all([q.copier.copy(q.request()), pass(1_000)]);
+      q.m.healthDelay = 3_000;
+      const n = q.copier.next(q.request(), q.go);
+      await pass(1_000);
+      q.m.shown = q.m.otherKey;
+      await Promise.all([n, pass(5_000)]);
+      expect(q.m.wentOn).toEqual([]);
+      expect(q.view().notice).toMatch(
+        /command changed while it was being checked/i,
+      );
+      // the health service went down after the copy
+      const r = page({ tool: "dkg", mode: "pop" }, "text");
+      await Promise.all([r.copier.copy(r.request()), pass(1_000)]);
+      r.m.health = "down";
+      await Promise.all([r.copier.next(r.request(), r.go), pass(12_000)]);
+      expect(r.m.wentOn).toEqual([]);
+      expect(r.view().health?.text).toMatch(/cannot continue yet/i);
+      // an ssv-keys proof command: the nonce moved since the copy
+      const s = page({ tool: "ssv-keys", mode: "pop" }, "item");
+      await Promise.all([s.copier.copy(s.request()), pass(1_000)]);
+      s.m.account = {
+        ...s.m.account,
+        nonce: 65537,
+      } as AccountExports.AccountReadResult;
+      await Promise.all([s.copier.next(s.request(), s.go), pass(2_000)]);
+      expect(s.m.wentOn).toEqual([]);
+      expect(s.view().notice).toMatch(/nonce changed/i);
+      expect(s.m.refreshes).toBe(1);
+      // a command never copied
+      const t = page({ tool: "ssv-keys", mode: "pop" }, "item");
+      await Promise.all([t.copier.next(t.request(), t.go), pass(2_000)]);
+      expect(t.m.wentOn).toEqual([]);
+      // and the plain case
+      const u = page({ tool: "ssv-keys", mode: "pop" }, "text");
+      await Promise.all([u.copier.copy(u.request()), pass(1_000)]);
+      await Promise.all([u.copier.next(u.request(), u.go), pass(1_000)]);
+      expect(u.m.wentOn).toHaveLength(1);
+    });
+  });
+
+  it("removes a write that takes effect after a newer click found the account nonce moved, for every tool and target", async () => {
+    await onFakeTime(async () => {
+      for (const shape of SHAPES) {
+        for (const path of PATHS) {
+          const p = page(shape, path);
+          p.m.writeDelays.push(5_000);
+          const older = p.copier.copy(p.request());
+          await pass(1_000);
+          p.m.account = {
+            ...p.m.account,
+            nonce: 65537,
+          } as AccountExports.AccountReadResult;
+          const newer = p.copier.copy(p.request());
+          await Promise.all([older, newer, pass(10_000)]);
+          const where = label(shape, path);
+          expect(p.m.writes, where).toEqual([p.m.command, ""]);
+          expect(p.m.clipboard, where).toBe("");
+          const v = p.view();
+          expect(v.copiedKey, where).toBeNull();
+          expect(v.stale, where).toBeNull();
+          expect(v.notice, where).toMatch(/nonce changed/i);
+          expect(p.m.refreshes, where).toBeGreaterThan(0);
+        }
+      }
+    });
+  });
+
+  it("shows Copied only for the command the clipboard holds when an older copy's write takes effect after a newer one", async () => {
+    await onFakeTime(async () => {
+      for (const shape of SHAPES) {
+        for (const path of PATHS) {
+          const p = page(shape, path);
+          p.m.writeDelays.push(6_000);
+          const older = p.copier.copy(p.request());
+          await pass(1_000);
+          p.m.shown = p.m.otherKey;
+          p.m.writeDelays.push(0);
+          const newer = p.copier.copy(p.request(p.m.other));
+          await pass(1_000);
+          const where = label(shape, path);
+          expect(p.view().copiedKey, where).toBe(p.m.otherKey);
+          expect(p.m.clipboard, where).toBe(p.m.other);
+          // back to the first command before its write takes effect
+          p.m.shown = p.m.key;
+          await Promise.all([older, newer, pass(10_000)]);
+          expect(p.m.clipboard, where).toBe(p.m.command);
+          expect(p.view().copiedKey, where).toBe(p.m.key);
+          expect(p.view().stale, where).toBeNull();
+        }
+      }
+    });
+  });
+
+  it("warns while its own clear of a late write is on the way, never saying nothing was copied before it took effect", async () => {
+    await onFakeTime(async () => {
+      for (const path of PATHS) {
+        const p = page({ tool: "dkg", mode: "pop" }, path);
+        p.m.writeDelays.push(11_000);
+        p.m.clearDelays.push(4_000);
+        const copied = p.copier.copy(p.request());
+        await pass(12_000);
+        expect(p.m.clipboard, path).toBe(p.m.command);
+        const v = p.view();
+        expect(v.copiedKey, path).toBeNull();
+        expect(v.stale, path).toMatch(STALE);
+        expect(v.stale, path).toMatch(/removing it/i);
+        for (const t of texts(v)) expect(t, path).not.toMatch(NOTHING_COPIED);
+        await Promise.all([copied, pass(5_000)]);
+        expect(p.m.clipboard, path).toBe("");
+        expect(p.view().stale, path).toBeNull();
+        expect(p.view().health?.text, path).toMatch(NOTHING_COPIED);
+      }
+    });
+  });
+
+  it("judges its clear of a late write by what took effect in between", async () => {
+    await onFakeTime(async () => {
+      for (const path of PATHS) {
+        for (const refuse of [true, false]) {
+          const p = page({ tool: "dkg", mode: "pop" }, path);
+          p.m.refuseClears = refuse;
+          p.m.writeDelays.push(11_000);
+          p.m.clearDelays.push(3_000);
+          const older = p.copier.copy(p.request());
+          // a newer copy, current, takes effect while the older one's clear is on the way
+          await pass(11_500);
+          p.m.writeDelays.push(500);
+          const newer = p.copier.copy(p.request());
+          await pass(1_000);
+          const where = `${path} path, clear ${refuse ? "refused" : "allowed"}`;
+          expect(p.m.clipboard, where).toBe(p.m.command);
+          expect(p.view().copiedKey, where).toBe(p.m.key);
+          await Promise.all([older, newer, pass(5_000)]);
+          const v = p.view();
+          expect(v.stale, where).toBeNull();
+          if (refuse) {
+            // the clipboard holds the newer, current copy
+            expect(p.m.clipboard, where).toBe(p.m.command);
+            expect(v.copiedKey, where).toBe(p.m.key);
+            expect(texts(v), where).toEqual([]);
+          } else {
+            // the clear removed it too
+            expect(p.m.clipboard, where).toBe("");
+            expect(v.copiedKey, where).toBeNull();
+            expect(v.notice, where).toMatch(
+              /removing it also removed the command copied after it/i,
+            );
+            await Promise.all([p.copier.next(p.request(), p.go), pass(2_000)]);
+            expect(p.m.wentOn, where).toEqual([]);
+          }
+        }
+      }
+    });
+  });
+
+  it("keeps a newer copy when an older click that wrote nothing is decided after it", async () => {
+    await onFakeTime(async () => {
+      for (const shape of SHAPES) {
+        for (const path of PATHS) {
+          const p = page(shape, path);
+          p.m.accountDelay = 3_000;
+          const older = p.copier.copy(p.request());
+          await pass(1_000);
+          p.m.shown = p.m.otherKey;
+          p.m.accountDelay = 0;
+          const newer = p.copier.copy(p.request(p.m.other));
+          await Promise.all([older, newer, pass(5_000)]);
+          const where = label(shape, path);
+          expect(p.m.writes, where).toEqual([p.m.other]);
+          const v = p.view();
+          expect(v.copiedKey, where).toBe(p.m.otherKey);
+          expect(texts(v), where).toEqual([]);
+        }
+      }
+    });
+  });
+
+  it("copies nothing while the page shows no command", async () => {
+    await onFakeTime(async () => {
+      for (const shape of SHAPES) {
+        for (const path of PATHS) {
+          const p = page(shape, path);
+          p.m.shown = null;
+          await Promise.all([p.copier.copy(p.request()), pass(2_000)]);
+          expect(p.m.writes, label(shape, path)).toEqual([]);
+          expect(p.view().copiedKey, label(shape, path)).toBeNull();
+        }
+      }
+    });
+  });
+
+  it("copies nothing when the page moved to another registration context while the account was read, and tells a notice only in its own context", async () => {
+    await onFakeTime(async () => {
+      for (const shape of SHAPES) {
+        for (const path of PATHS) {
+          const p = page(shape, path);
+          const first = p.m.registration;
+          p.m.accountDelay = 2_000;
+          const copied = p.copier.copy(p.request());
+          await pass(1_000);
+          p.m.registration = okContext(
+            STAGE_HOODI,
+            shape.mode === "pop" ? "pop" : "legacy",
+            OWNER_B,
+          );
+          await Promise.all([copied, pass(3_000)]);
+          const where = label(shape, path);
+          expect(p.m.writes, where).toEqual([]);
+          expect(p.view().copiedKey, where).toBeNull();
+          // the notice belongs to the context the click was made in
+          expect(p.view().notice, where).toBeNull();
+          p.m.registration = first;
+          expect(p.view().notice, where).toMatch(/nothing was copied/i);
+        }
+      }
+    });
+  });
+
+  it("says the browser refused the copy, without blaming the account read", async () => {
+    await onFakeTime(async () => {
+      for (const path of PATHS) {
+        const p = page({ tool: "ssv-keys", mode: "pop" }, path);
+        p.m.refuseWrites = true;
+        await Promise.all([p.copier.copy(p.request()), pass(2_000)]);
+        const v = p.view();
+        expect(v.copiedKey, path).toBeNull();
+        expect(v.notice, path).toMatch(
+          /browser did not let the command be copied/i,
+        );
+        expect(v.notice, path).not.toMatch(/nonce/i);
+        expect(p.m.refreshes, path).toBe(0);
+        expect(p.m.clipboard, path).toBe("clipboard-sentinel");
+      }
+    });
+  });
+
+  it("keeps the clipboard and the page in agreement over seeded traces of copies, late writes, clears and Next", async () => {
+    // Each trace interleaves copy clicks (writes landing at once, after 2 s
+    // or after 11 s), Retry clicks on the warning (clears landing at once or
+    // after 1 or 3 s, allowed or refused), changes of the shown command and
+    // Next clicks, on a proof ceremony or a proof ssv-keys command, on either
+    // clipboard path. After every step:
+    // - a command shown as Copied is exactly what the clipboard holds;
+    // - a command still on the clipboard that was not current when it landed
+    //   (judged by the page model, not by the code) is never shown as Copied
+    //   and is warned of; no notice then says nothing was copied;
+    // - a command on the clipboard with no warning landed while current;
+    // - Next went on only with the shown command copied and on the clipboard.
+    const random = prng(SEED);
+    const seen = { lateKept: 0, stuck: 0, wentOn: 0, refusedAgain: 0 };
+    await onFakeTime(async () => {
+      for (let trace = 0; trace < 256; trace += 1) {
+        const shape: Shape =
+          trace % 2 === 0
+            ? { tool: "dkg", mode: "pop" }
+            : { tool: "ssv-keys", mode: "pop" };
+        const path: ClipPath = trace % 4 < 2 ? "item" : "text";
+        const p = page(shape, path);
+        const pending: Promise<unknown>[] = [];
+        const steps = 1 + Math.floor(random() * 16);
+        for (let step = 0; step < steps; step += 1) {
+          const r = random();
+          const where = `trace ${trace} (${label(shape, path)}) step ${step}`;
+          const asked = p.m.shown!;
+          if (r < 0.4) {
+            p.m.writeDelays.push([0, 2_000, 11_000][Math.floor(random() * 3)]);
+            pending.push(p.copier.copy(p.request(p.m.textOf.get(asked)!)));
+          } else if (r < 0.55) {
+            if (p.view().stale === null) continue;
+            p.m.refuseClears = random() < 0.4;
+            p.m.clearDelays.push([0, 1_000, 3_000][Math.floor(random() * 3)]);
+            if (p.view().stale && /again did not let/i.test(p.view().stale!))
+              seen.refusedAgain += 1;
+            p.copier.removeStale();
+          } else if (r < 0.7) {
+            p.m.shown = asked === p.m.key ? p.m.otherKey : p.m.key;
+          } else if (r < 0.8) {
+            p.m.refuseClears = random() < 0.5;
+          } else {
+            pending.push(
+              p.copier.next(p.request(p.m.textOf.get(asked)!), p.go),
+            );
+          }
+          await pass(1_000 + Math.floor(random() * 3_000));
+          const v = p.view();
+          if (v.copiedKey !== null) {
+            expect(p.m.clipboard, `${where}: Copied`).toBe(
+              p.m.textOf.get(v.copiedKey),
+            );
+          }
+          const last = [...p.m.landed]
+            .reverse()
+            .find((x) => x.text === p.m.clipboard);
+          if (last && !last.current) {
+            expect(v.copiedKey, `${where}: stale shown as Copied`).toBeNull();
+            expect(v.stale, `${where}: stale command not warned of`).toMatch(
+              STALE,
+            );
+            seen.stuck += 1;
+          }
+          if (last && last.current && shape.tool === "ssv-keys") {
+            seen.lateKept += 1;
+          }
+          if (v.stale !== null) {
+            expect(v.copiedKey, `${where}: Copied while stale`).toBeNull();
+            for (const t of texts(v)) {
+              expect(t, `${where}: says nothing was copied`).not.toMatch(
+                NOTHING_COPIED,
+              );
+            }
+          }
+          if (last && v.stale === null) {
+            expect(last.current, `${where}: unwarned command`).toBe(true);
+          }
+          for (const w of p.m.wentOn.splice(0)) {
+            seen.wentOn += 1;
+            expect(w.copiedKey, `${where}: Next`).toBe(asked);
+            expect(w.clipboard, `${where}: Next`).toBe(p.m.textOf.get(asked));
+          }
+        }
+        await Promise.all([Promise.allSettled(pending), pass(30_000)]);
+        const v = p.view();
+        if (v.copiedKey !== null) {
+          expect(p.m.clipboard, `trace ${trace} end`).toBe(
+            p.m.textOf.get(v.copiedKey),
+          );
+        }
+      }
+    });
+    // the traces reach the cases that matter
+    expect(seen.stuck).toBeGreaterThan(0);
+    expect(seen.wentOn).toBeGreaterThan(0);
+    expect(seen.refusedAgain).toBeGreaterThan(0);
+    expect(seen.lateKept).toBeGreaterThan(0);
+  });
+});

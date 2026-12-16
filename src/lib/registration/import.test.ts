@@ -2476,3 +2476,1007 @@ describe("selection of the validators to register", () => {
     );
   });
 });
+
+// ===========================================================================
+// The count field, the row badges and the page's wiring
+// ===========================================================================
+
+describe("the count field and every display of the selection", () => {
+  beforeAll(loadAll, 60_000);
+
+  /**
+   * A page over synthetic validators: the import state the page holds, the
+   * model it renders and the events its count field and buttons dispatch.
+   */
+  const page = (
+    validators: ImportedValidator[],
+    options: { nonce: number; capacity?: SelectionExports.Capacity },
+  ) => {
+    const context = contextFor("hoodi");
+    const file = syntheticFile(validators, context, 4);
+    let state = doneState(
+      SYNTHETIC_BYTES,
+      context,
+      {
+        ok: true,
+        keyshares: { ...file, digest: imp.keysharesDigest(SYNTHETIC_BYTES) },
+        registered: Object.fromEntries(
+          validators.map((v) => [v.publicKey, false]),
+        ),
+      },
+      idsFor(4),
+    );
+    let nonce = options.nonce;
+    let capacity = options.capacity ?? capacityOk(1000);
+    const model = () =>
+      sel.proofImportModel({
+        registration: readyRegistration(context, nonce),
+        operatorIds: idsFor(4),
+        state,
+        capacity,
+      });
+    const dispatch = (event: ImportExports.ImportEvent | null) => {
+      if (event) state = imp.importReducer(state, event);
+    };
+    return {
+      model,
+      control: () => sel.countControl(model()),
+      type: (text: string) => dispatch(sel.countFieldEvent(model(), text)),
+      plus: () => dispatch(sel.countStepEvent(model(), 1)),
+      minus: () => dispatch(sel.countStepEvent(model(), -1)),
+      setNonce: (n: number) => {
+        nonce = n;
+      },
+      setCapacity: (c: SelectionExports.Capacity) => {
+        capacity = c;
+      },
+    };
+  };
+  type Page = ReturnType<typeof page>;
+
+  /** Every display of the selection names exactly what Next would hand on. */
+  const expectTruthful = (p: Page, where: string) => {
+    const m = p.model();
+    const c = sel.countControl(m);
+    const shown = displayedSelection(m);
+    expect(c.value, `${where}: field`).toBe(
+      shown.length > 0 ? String(shown.length) : "",
+    );
+    expect(m.selectedCount, `${where}: count`).toBe(shown.length);
+    expect(
+      m.payload.map((v) => v.publicKey),
+      `${where}: payload`,
+    ).toEqual(shown);
+    expect(
+      (m.binding?.validators ?? []).map((v) => v.publicKey),
+      `${where}: binding`,
+    ).toEqual(shown);
+    expect(m.canProceed, `${where}: Next`).toBe(shown.length > 0);
+    expect(
+      m.rows
+        .filter((r) => sel.proofRowBadge(r).text === "Selected")
+        .map((r) => r.publicKey),
+      `${where}: badges`,
+    ).toEqual(shown);
+    const chosen = m.notice?.text.match(/(\d+) chosen/);
+    if (chosen)
+      expect(Number(chosen[1]), `${where}: notice`).toBe(shown.length);
+    return { m, c, shown };
+  };
+
+  const fit = () => [5, 6, 7].map((n, i) => synthetic(i, n));
+  const many = () =>
+    Array.from({ length: 66 }, (_, i) => synthetic(i, 70_000 + i));
+
+  it("shows the selected count, and a typed count replaces it", () => {
+    const p = page(fit(), { nonce: 5 });
+    expect(expectTruthful(p, "opened").c.value).toBe("3");
+    p.type("2");
+    expect(expectTruthful(p, "typed 2").shown.length).toBe(2);
+    p.type("1");
+    expect(expectTruthful(p, "typed 1").shown.length).toBe(1);
+    p.type("03");
+    expect(expectTruthful(p, "typed 03").c.value).toBe("3");
+    p.type("x");
+    expect(expectTruthful(p, "typed x").c.value).toBe("3");
+  });
+
+  it("+ and − move the selection and the field together", () => {
+    const p = page(fit(), { nonce: 5 });
+    p.type("2");
+    p.plus();
+    expect(expectTruthful(p, "typed 2, +").c.value).toBe("3");
+    p.minus();
+    p.minus();
+    expect(expectTruthful(p, "−, −").c.value).toBe("1");
+    expect(sel.countControl(p.model()).canDecrease).toBe(false);
+    p.minus();
+    expect(expectTruthful(p, "− at 1").c.value).toBe("1");
+    const o = page(many(), { nonce: 70_000 });
+    o.type("5");
+    o.plus();
+    expect(expectTruthful(o, "typed 5, +").c.value).toBe("6");
+    o.minus();
+    o.minus();
+    const { m } = expectTruthful(o, "typed 5, +, −, −");
+    expect(m.payload.map((v) => v.publicKey)).toEqual(
+      many()
+        .slice(0, 4)
+        .map((v) => v.publicKey),
+    );
+    expect(m.binding?.validators.map((v) => v.ownerNonce)).toEqual([
+      70_000, 70_001, 70_002, 70_003,
+    ]);
+  });
+
+  it("a typed 0 or an emptied field withdraws the selection, and the page says so", () => {
+    for (const withdraw of ["0", "", "000"]) {
+      const p = page(fit(), { nonce: 5 });
+      p.type("2");
+      p.type(withdraw);
+      const { m, c } = expectTruthful(
+        p,
+        `withdrawn by ${JSON.stringify(withdraw)}`,
+      );
+      expect(m.selectedCount).toBe(0);
+      expect(m.canProceed).toBe(false);
+      expect(m.binding).toBeNull();
+      expect(c.value).toBe("");
+      expect(c.alert).toBeNull();
+      expect(m.notice?.text ?? "").toMatch(/no validator is selected/i);
+      // the explicit "none" holds across a re-render, never back to all
+      expect(p.model().selectedCount).toBe(0);
+      p.plus();
+      expect(expectTruthful(p, "+ after withdrawal").c.value).toBe("1");
+      expect(p.model().notice).toBeNull();
+    }
+  });
+
+  it("a count above the limit is not applied: the field keeps the selection and an alert names the count", () => {
+    const p = page(fit(), { nonce: 5 });
+    p.type("2");
+    p.type("5");
+    let { c, shown } = expectTruthful(p, "typed 5 of 3");
+    expect(shown.length).toBe(2);
+    expect(c.value).toBe("2");
+    expect(c.alert ?? "").toMatch(/at most 3\b/i);
+    expect(c.alert ?? "").toMatch(/\b5 is not selected/);
+    p.plus();
+    ({ c } = expectTruthful(p, "+ after the alert"));
+    expect(c.alert).toBeNull();
+    expect(c.value).toBe("3");
+    const o = page(many(), { nonce: 70_000 });
+    o.type("66");
+    ({ c, shown } = expectTruthful(o, "typed 66 of 65"));
+    expect(shown.length).toBe(0);
+    expect(c.value).toBe("");
+    expect(c.alert ?? "").toMatch(/at most 65\b/i);
+    expect(c.alert ?? "").toMatch(/\b66 is not selected/);
+    o.plus();
+    ({ c } = expectTruthful(o, "+ after 66"));
+    expect(c.value).toBe("1");
+    expect(c.alert).toBeNull();
+    o.type("0066");
+    ({ c } = expectTruthful(o, "typed 0066"));
+    expect(c.value).toBe("1");
+    expect(c.alert ?? "").toMatch(/\b66 is not selected/);
+    o.type("2");
+    expect(expectTruthful(o, "typed 2").c.alert).toBeNull();
+    o.type("99999999999999999999");
+    ({ c } = expectTruthful(o, "typed an unsafe count"));
+    expect(c.value).toBe("2");
+    expect(c.alert ?? "").toMatch(/is not selected/);
+    o.minus();
+    expect(expectTruthful(o, "− after the alert").c.alert).toBeNull();
+  });
+
+  it("the alert belongs to the selection it was typed for", () => {
+    const o = page(many(), { nonce: 70_000 });
+    o.type("66");
+    expect(sel.countControl(o.model()).alert).not.toBeNull();
+    // the account's nonce moves: a new selection, no alert from the old one
+    o.setNonce(70_001);
+    expect(expectTruthful(o, "nonce moved").c.alert).toBeNull();
+    const p = page(fit(), { nonce: 5 });
+    p.type("4");
+    expect(sel.countControl(p.model()).alert).not.toBeNull();
+    p.type("");
+    expect(expectTruthful(p, "emptied").c.alert).toBeNull();
+  });
+
+  it("the field and buttons are off while nothing can be chosen", () => {
+    const p = page(fit(), { nonce: 5, capacity: capacityOk(0) });
+    const c = sel.countControl(p.model());
+    expect(c.disabled).toBe(true);
+    expect(c.canIncrease).toBe(false);
+    expect(c.canDecrease).toBe(false);
+    expect(sel.countFieldEvent(p.model(), "1")).toBeNull();
+    expect(sel.countStepEvent(p.model(), 1)).toBeNull();
+    expectTruthful(p, "no room");
+    const full = page(fit(), { nonce: 5 });
+    expect(sel.countControl(full.model()).canIncrease).toBe(false);
+    expect(sel.countStepEvent(full.model(), 1)).toBeNull();
+  });
+
+  it("row badges name the selection: Selected exactly on the selected rows", () => {
+    const row = (
+      status: SelectionExports.ValidatorStatus,
+      selected: boolean,
+    ): SelectionExports.ImportRow => ({
+      publicKey: "0xab",
+      ownerNonce: 1,
+      status,
+      selected,
+    });
+    expect(sel.proofRowBadge(row("eligible", true)).text).toBe("Selected");
+    expect(sel.proofRowBadge(row("eligible", false)).text).toBe("Available");
+    expect(sel.proofRowBadge(row("registered", false)).text).toBe("Registered");
+    expect(sel.proofRowBadge(row("incorrect", false)).text).toBe(
+      "Incorrect owner-nonce",
+    );
+    const vs = [5, 6, 7, 9].map((n, i) => synthetic(i, n));
+    const m = modelFor(vs, { nonce: 5, choice: 2, registered: [] });
+    expect(m.rows.map((r) => sel.proofRowBadge(r).text)).toEqual([
+      "Selected",
+      "Selected",
+      "Available",
+      "Incorrect owner-nonce",
+    ]);
+  });
+
+  it(`a seeded sweep of typing, +, −, nonce and capacity keeps every display equal to the payload (seed ${SEED})`, () => {
+    const random = rng(SEED);
+    const vs = Array.from({ length: 70 }, (_, i) => synthetic(i, 100 + i));
+    const texts = [
+      "",
+      "0",
+      "1",
+      "2",
+      "3",
+      "007",
+      "59",
+      "60",
+      "64",
+      "65",
+      "66",
+      "69",
+      "70",
+      "71",
+      "abc",
+      "-1",
+      "1.5",
+      "99999999999999999999",
+    ];
+    const coverage = new Set<string>();
+    for (let trace = 0; trace < 32; trace += 1) {
+      const p = page(vs, { nonce: 100 });
+      // reference: the explicit choice (0 is "none") and the nonce it was made for
+      let nonce = 100;
+      let room = 1000;
+      let choice: { nonce: number; count: number } | null = null;
+      let lastTyped: { text: string; refused: boolean; nonce: number } | null =
+        null;
+      const steps = 1 + Math.floor(random() * 12);
+      for (let step = 0; step < steps; step += 1) {
+        const before = p.model();
+        const bound = Math.min(PROOF_CAPS[4], Math.max(0, room));
+        const eligible = 70 - (nonce - 100);
+        const limit = Math.min(bound, eligible);
+        const kind = Math.floor(random() * 5);
+        let event = "";
+        if (kind === 0) {
+          const text = texts[Math.floor(random() * texts.length)];
+          p.type(text);
+          event = "type";
+          // the field dispatches only while a count can be chosen, and only digits
+          if (limit >= 1 && /^\d*$/.test(text)) {
+            lastTyped = null;
+            const n = text === "" ? 0 : Number(text);
+            if (n === 0) choice = { nonce, count: 0 };
+            else if (Number.isSafeInteger(n) && n <= limit)
+              choice = { nonce, count: n };
+            else {
+              lastTyped = { text, refused: true, nonce };
+              event = "type-over";
+            }
+          }
+        } else if (kind === 1) {
+          p.plus();
+          event = "plus";
+          if (limit >= 1 && before.selectedCount < limit) {
+            choice = { nonce, count: before.selectedCount + 1 };
+            lastTyped = null;
+          }
+        } else if (kind === 2) {
+          p.minus();
+          event = "minus";
+          if (limit >= 1 && before.selectedCount > 1) {
+            choice = { nonce, count: before.selectedCount - 1 };
+            lastTyped = null;
+          }
+        } else if (kind === 3) {
+          nonce = [100, 101, 110][Math.floor(random() * 3)];
+          p.setNonce(nonce);
+          event = "nonce";
+        } else {
+          room = [1000, 3, 64, 66, 0][Math.floor(random() * 5)];
+          p.setCapacity(capacityOk(room));
+          event = "room";
+        }
+        coverage.add(event);
+        const where = `seed ${SEED} trace ${trace} step ${step} (${event})`;
+        const { m, c } = expectTruthful(p, where);
+        // the reference count
+        const nowBound = Math.min(PROOF_CAPS[4], Math.max(0, room));
+        const nowEligible = 70 - (nonce - 100);
+        const nowLimit = Math.min(nowBound, nowEligible);
+        const valid =
+          choice !== null &&
+          choice.nonce === nonce &&
+          (choice.count === 0 || choice.count <= nowLimit);
+        const expected = valid
+          ? choice!.count
+          : nowEligible > nowBound
+            ? 0
+            : nowEligible;
+        expect(m.selectedCount, where).toBe(expected);
+        // the alert: only for a typed count that was not applied, for this selection
+        if (c.alert !== null) {
+          expect(
+            lastTyped,
+            `${where}: alert without a refused count`,
+          ).not.toBeNull();
+          expect(lastTyped!.nonce, where).toBe(nonce);
+          expect(c.alert, where).toContain(
+            `${lastTyped!.text.replace(/^0+(?=\d)/, "")} is not selected`,
+          );
+        } else if (event === "type-over") {
+          throw new Error(
+            `${where}: a count above the limit was dropped without an alert`,
+          );
+        }
+      }
+    }
+    expect([...coverage].sort()).toEqual(
+      ["minus", "nonce", "plus", "room", "type", "type-over"].sort(),
+    );
+  });
+});
+
+describe("the page's wiring, held by the functions the page calls", () => {
+  beforeAll(loadAll, 60_000);
+
+  const readState = (bytes: Uint8Array): ImportState => {
+    let s = imp.importReducer(imp.initialImportState, {
+      type: "file-selected",
+      token: 1,
+    });
+    s = imp.importReducer(s, { type: "file-read", token: 1, bytes });
+    return s;
+  };
+  const modelOf = (
+    state: ImportState,
+    operatorIds: readonly number[],
+    nonce = 65535,
+    capacity: SelectionExports.Capacity = capacityOk(1000),
+    context = contextFor("hoodi"),
+  ) =>
+    sel.proofImportModel({
+      registration: readyRegistration(context, nonce),
+      operatorIds,
+      state,
+      capacity,
+    });
+  const fileLike = (bytes: Uint8Array, reads = { n: 0 }) => ({
+    reads,
+    arrayBuffer: async () => {
+      reads.n += 1;
+      return bytes.slice().buffer;
+    },
+  });
+
+  it("the file reader reads each chosen file once, by its bytes, and ignores a superseded read", async () => {
+    let state = imp.initialImportState;
+    const events: ImportExports.ImportEvent[] = [];
+    const read = sel.createImportFileReader((e) => {
+      events.push(e);
+      state = imp.importReducer(state, e);
+    });
+    const a = utf8("file a");
+    const b = utf8("file b");
+    let release: () => void = () => undefined;
+    const slow = {
+      arrayBuffer: () =>
+        new Promise<ArrayBuffer>((done) => {
+          release = () => done(a.slice().buffer);
+        }),
+    };
+    read(slow);
+    read(fileLike(b));
+    await new Promise((r) => setTimeout(r, 0));
+    release();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(state.file.status).toBe("read");
+    if (state.file.status === "read")
+      expect(state.file.digest).toBe(imp.keysharesDigest(b));
+    read(null);
+    expect(state.file.status).toBe("none");
+    read({ arrayBuffer: async () => Promise.reject(new Error("gone")) });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(state.file.status).toBe("unreadable");
+    expect(events.map((e) => e.type)).toContain("file-selected");
+  });
+
+  it("the run is for the page's file, context and cluster operators, and is current only while the page needs it", async () => {
+    const bytes = utf8("wired file");
+    let state = readState(bytes);
+    const cluster = [58, 11, 37, 25];
+    const m = modelOf(state, cluster);
+    expect(m.run?.operatorIds).toEqual([11, 25, 37, 58]);
+    const calls: {
+      bytes: Uint8Array;
+      target: ImportExports.ImportTarget;
+      services: ImportExports.ImportServices;
+      finish: (o: ImportExports.ImportOutcome) => void;
+    }[] = [];
+    const readOperators = vi.fn(async () => ({
+      ok: true as const,
+      operators: [] as unknown[],
+    }));
+    const readRegistration = vi.fn(async () => ({
+      ok: true as const,
+      registered: false,
+    }));
+    const events: ImportExports.ImportEvent[] = [];
+    const runner = sel.createImportRunner(
+      (e) => {
+        events.push(e);
+        state = imp.importReducer(state, e);
+      },
+      {
+        run: (b, target, services) =>
+          new Promise((finish) =>
+            calls.push({ bytes: b, target, services, finish }),
+          ),
+        readOperators,
+        readRegistration,
+      },
+    );
+    runner.see(m);
+    runner.sync(m, state);
+    expect(calls.length).toBe(1);
+    expect(calls[0].target.operatorIds).toEqual([11, 25, 37, 58]);
+    expect(calls[0].target.context).toEqual(m.run!.context);
+    expect(imp.keysharesDigest(calls[0].bytes)).toBe(
+      imp.keysharesDigest(bytes),
+    );
+    expect(events[0]).toMatchObject({ type: "run-started", key: m.run!.key });
+    // the same page again starts nothing
+    runner.see(modelOf(state, cluster));
+    runner.sync(modelOf(state, cluster), state);
+    expect(calls.length).toBe(1);
+    // the services carry the run's context and its currency
+    expect(calls[0].services.isCurrent()).toBe(true);
+    await calls[0].services.readOperators([11, 25, 37, 58]);
+    expect(readOperators).toHaveBeenCalledWith(
+      m.run!.context,
+      [11, 25, 37, 58],
+    );
+    await calls[0].services.readRegistration("0xabc");
+    const [lookupContext, lookupKey, lookupOptions] = readRegistration.mock
+      .calls[0] as unknown as [unknown, string, ImportExports.LookupOptions];
+    expect(lookupContext).toEqual(m.run!.context);
+    expect(lookupKey).toBe("0xabc");
+    expect(lookupOptions.isCurrent()).toBe(true);
+    // the page moves to other operators: the first run and its lookups are stale
+    const moved = modelOf(state, idsFor(4));
+    runner.see(moved);
+    expect(calls[0].services.isCurrent()).toBe(false);
+    expect(lookupOptions.isCurrent()).toBe(false);
+    runner.sync(moved, state);
+    expect(calls.length).toBe(2);
+    expect(calls[1].target.operatorIds).toEqual(idsFor(4));
+    // the stale run's result is dropped; the current one's is kept
+    calls[0].finish({ ok: false, reason: "proof" });
+    calls[1].finish({ ok: false, reason: "metadata" });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(state.run.status).toBe("done");
+    if (state.run.status === "done") {
+      expect(state.run.key).toBe(moved.run!.key);
+      expect(state.run.outcome).toEqual({ ok: false, reason: "metadata" });
+    }
+    // a refusal is not run again by itself, only by Retry
+    runner.sync(modelOf(state, idsFor(4)), state);
+    expect(calls.length).toBe(2);
+    runner.retry(modelOf(state, idsFor(4)), state);
+    expect(calls.length).toBe(3);
+  });
+
+  it("with the real import, the run refuses a file made for other operators than the cluster's and holds on a thrown lookup", async () => {
+    const file = await multiFile("wiring", "hoodi", 4, 65535, 2);
+    const bytes = bytesOf(file);
+    const outcomeFor = async (
+      cluster: number[],
+      readRegistration: () => Promise<ImportExports.RegistrationLookup>,
+    ) => {
+      let state = readState(bytes);
+      const runner = sel.createImportRunner(
+        (e) => {
+          state = imp.importReducer(state, e);
+        },
+        {
+          readOperators: async () => ({
+            ok: true,
+            operators: apiOperatorsFor(4),
+          }),
+          readRegistration,
+        },
+      );
+      const m = modelOf(state, cluster);
+      runner.see(m);
+      runner.sync(m, state);
+      for (let i = 0; i < 2000 && state.run.status !== "done"; i += 1)
+        await new Promise((r) => setTimeout(r, 5));
+      return state.run.status === "done" ? state.run.outcome : null;
+    };
+    const unregistered = async () => ({ ok: true as const, registered: false });
+    const other = await outcomeFor([11, 25, 37, 58], unregistered);
+    expect(other?.ok ? "accepted" : other?.reason).toBe("operator-mismatch");
+    const own = await outcomeFor(idsFor(4), unregistered);
+    expect(own?.ok).toBe(true);
+    const thrown = await outcomeFor(idsFor(4), async () => {
+      throw new Error("network");
+    });
+    expect(thrown?.ok ? "accepted" : thrown?.reason).toBe("lookup-failed");
+  }, 60_000);
+
+  it("a lookup that throws holds the import instead of counting the validator as unregistered", async () => {
+    const file = await multiFile("thrown", "hoodi", 4, 65535, 2);
+    const r = await imp.runProofImport(
+      bytesOf(file),
+      { context: contextFor("hoodi"), operatorIds: [] },
+      {
+        readOperators: async () => ({
+          ok: true,
+          operators: apiOperatorsFor(4),
+        }),
+        readRegistration: async () => {
+          throw new Error("network");
+        },
+        isCurrent: () => true,
+      },
+    );
+    expect(r.ok ? "accepted" : r.reason).toBe("lookup-failed");
+  }, 30_000);
+
+  it("a context that changed while the file was read stops the import before any read", async () => {
+    const file = await multiFile("stale-read", "hoodi", 4, 65535, 2);
+    const readOperators = vi.fn(async () => ({
+      ok: true as const,
+      operators: apiOperatorsFor(4),
+    }));
+    const readRegistration = vi.fn(async () => ({
+      ok: true as const,
+      registered: false,
+    }));
+    const r = await imp.runProofImport(
+      bytesOf(file),
+      { context: contextFor("hoodi"), operatorIds: [] },
+      { readOperators, readRegistration, isCurrent: () => false },
+    );
+    expect(r.ok ? "accepted" : r.reason).toBe("context-changed");
+    expect(readOperators).not.toHaveBeenCalled();
+    expect(readRegistration).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it("an outcome for other bytes than the page's file is never shown", () => {
+    const vs = [5, 6].map((n, i) => synthetic(i, n));
+    const context = contextFor("hoodi");
+    const file = syntheticFile(vs, context, 4);
+    const state = doneState(
+      SYNTHETIC_BYTES,
+      context,
+      {
+        ok: true,
+        keyshares: { ...file, digest: imp.keysharesDigest(utf8("other")) },
+        registered: Object.fromEntries(vs.map((v) => [v.publicKey, false])),
+      },
+      idsFor(4),
+    );
+    const m = sel.proofImportModel({
+      registration: readyRegistration(context, 5),
+      operatorIds: idsFor(4),
+      state,
+      capacity: capacityOk(1000),
+    });
+    expect(m.phase).toBe("waiting");
+    expect(m.rows).toEqual([]);
+    expect(m.canProceed).toBe(false);
+    expect(m.payload).toEqual([]);
+  });
+
+  it("Next refuses a clicked model that is not ready, even with a binding", () => {
+    const vs = [5, 6].map((n, i) => synthetic(i, n));
+    const m = modelFor(vs, { nonce: 5 });
+    const d = sel.decideImportNext(
+      { ...m, canProceed: false },
+      m,
+      imp.keysharesDigest(SYNTHETIC_BYTES),
+    );
+    expect(d.ok ? "ok" : d.reason).toBe("not-ready");
+  });
+
+  it("Next reads the file again at the click, compares the page after the read, and writes exactly the selection shown", async () => {
+    const vs = [5, 6, 7].map((n, i) => synthetic(i, n));
+    const shown = modelFor(vs, { nonce: 5, choice: 2 });
+    const reads = { n: 0 };
+    const wizard = {
+      keysharesFile: { files: [fileLike(SYNTHETIC_BYTES, reads)] },
+      shares: [] as unknown[],
+      sharesImport: null as unknown,
+      sharesBinding: "earlier" as unknown,
+      selectedValidatorsCount: 0,
+    };
+    const navigate = vi.fn();
+    const next = sel.createImportNext({ wizard: wizard as never, navigate });
+    next.see(shown);
+    expect(await next.click()).toBeNull();
+    expect(reads.n).toBe(1);
+    expect(navigate).toHaveBeenCalledWith("../effective-balance");
+    expect(
+      (wizard.shares as { publicKey: string }[]).map((s) => s.publicKey),
+    ).toEqual(displayedSelection(shown));
+    expect(wizard.shares).toEqual(shown.payload);
+    expect(wizard.sharesImport).toEqual(shown.binding);
+    expect(wizard.sharesBinding).toBeNull();
+    expect(wizard.selectedValidatorsCount).toBe(2);
+    expect(String(wizard.selectedValidatorsCount)).toBe(
+      sel.countControl(shown).value,
+    );
+  });
+
+  it("Next writes nothing when the file, the page or the readiness changed by the click", async () => {
+    const vs = [5, 6, 7].map((n, i) => synthetic(i, n));
+    const shown = modelFor(vs, { nonce: 5 });
+    const fresh = () => ({
+      keysharesFile: { files: [fileLike(SYNTHETIC_BYTES)] } as {
+        files: { arrayBuffer: () => Promise<ArrayBuffer> }[];
+      },
+      shares: [] as unknown[],
+      sharesImport: null as unknown,
+      sharesBinding: null as unknown,
+      selectedValidatorsCount: 0,
+    });
+    const untouched = (w: ReturnType<typeof fresh>) => {
+      expect(w.shares).toEqual([]);
+      expect(w.sharesImport).toBeNull();
+      expect(w.selectedValidatorsCount).toBe(0);
+    };
+    // another file with the same name, size and time replaced it
+    {
+      const w = fresh();
+      const navigate = vi.fn();
+      const next = sel.createImportNext({ wizard: w as never, navigate });
+      next.see(shown);
+      w.keysharesFile.files = [fileLike(utf8("synthetic keyshares filf"))];
+      expect(await next.click()).toMatch(/file changed/i);
+      untouched(w);
+      expect(navigate).not.toHaveBeenCalled();
+    }
+    // the file is gone or cannot be read
+    for (const files of [
+      [],
+      [{ arrayBuffer: () => Promise.reject(new Error("x")) }],
+    ]) {
+      const w = fresh();
+      w.keysharesFile.files = files;
+      const navigate = vi.fn();
+      const next = sel.createImportNext({ wizard: w as never, navigate });
+      next.see(shown);
+      expect(await next.click()).toMatch(/file changed/i);
+      untouched(w);
+      expect(navigate).not.toHaveBeenCalled();
+    }
+    // the page changed while the file was read again
+    {
+      const w = fresh();
+      const navigate = vi.fn();
+      const next = sel.createImportNext({ wizard: w as never, navigate });
+      w.keysharesFile.files = [
+        {
+          arrayBuffer: async () => {
+            next.see(modelFor(vs, { nonce: 6 }));
+            return SYNTHETIC_BYTES.slice().buffer;
+          },
+        },
+      ];
+      next.see(shown);
+      expect(await next.click()).toMatch(/selection changed/i);
+      untouched(w);
+      expect(navigate).not.toHaveBeenCalled();
+    }
+    // the page shows nothing to hand on
+    {
+      const w = fresh();
+      const navigate = vi.fn();
+      const next = sel.createImportNext({ wizard: w as never, navigate });
+      next.see(modelFor(vs, { nonce: 5, capacity: { status: "loading" } }));
+      expect(await next.click()).not.toBeNull();
+      untouched(w);
+      expect(navigate).not.toHaveBeenCalled();
+    }
+  });
+
+  it("the account is read when the context needs it and again when the owner comes back", () => {
+    const context = contextFor("hoodi");
+    const ok = { ok: true as const, context };
+    expect(sel.needsAccountRead(ok, { status: "idle" } as never)).toBe(true);
+    expect(
+      sel.needsAccountRead(ok, readyRegistration(context, 5).account as never),
+    ).toBe(false);
+    expect(
+      sel.needsAccountRead({ ok: true, context: contextFor("hoodi", "hold") }, {
+        status: "idle",
+      } as never),
+    ).toBe(false);
+    expect(
+      sel.needsAccountRead(
+        { ok: false, reason: "disconnected" } as never,
+        {
+          status: "idle",
+        } as never,
+      ),
+    ).toBe(false);
+    const win = new EventTarget();
+    const doc = Object.assign(new EventTarget(), {
+      visibilityState: "visible",
+    });
+    let reads = 0;
+    const stop = sel.watchAccountRereads({ window: win, document: doc }, () => {
+      reads += 1;
+    });
+    win.dispatchEvent(new Event("focus"));
+    expect(reads).toBe(1);
+    doc.visibilityState = "hidden";
+    doc.dispatchEvent(new Event("visibilitychange"));
+    expect(reads).toBe(1);
+    doc.visibilityState = "visible";
+    doc.dispatchEvent(new Event("visibilitychange"));
+    expect(reads).toBe(2);
+    stop();
+    win.dispatchEvent(new Event("focus"));
+    expect(reads).toBe(2);
+  });
+
+  it("the import's binding is cleared on the upload page and names the operators afterwards", () => {
+    const state = {
+      sharesBinding: "x" as unknown,
+      sharesImport: { operatorIds: [1] } as unknown,
+    };
+    sel.clearImportSelection(state as never);
+    expect(state.sharesBinding).toBeNull();
+    expect(state.sharesImport).toBeNull();
+    const binding = { operatorIds: Object.freeze([42, 11, 37, 25]) };
+    const base = {
+      inCluster: false,
+      clusterOperatorIds: [] as number[],
+      hasSelectedOperators: false,
+      selectedOperatorsIds: [] as number[],
+      sharesImport: null as unknown,
+      legacyShares: undefined as unknown,
+    };
+    const ids = (over: Partial<typeof base>) =>
+      sel.selectedOperatorIdsFrom({ ...base, ...over } as never);
+    expect(ids({ sharesImport: binding })).toEqual([11, 25, 37, 42]);
+    expect(
+      ids({
+        sharesImport: binding,
+        legacyShares: [{ payload: { operatorIds: [1, 2, 3, 4] } }],
+      }),
+    ).toEqual([11, 25, 37, 42]);
+    expect(
+      ids({ legacyShares: [{ payload: { operatorIds: [4, 3, 2, 1] } }] }),
+    ).toEqual([1, 2, 3, 4]);
+    expect(
+      ids({
+        hasSelectedOperators: true,
+        selectedOperatorsIds: [9, 5],
+        sharesImport: binding,
+      }),
+    ).toEqual([5, 9]);
+    expect(
+      ids({
+        inCluster: true,
+        clusterOperatorIds: [8, 6],
+        hasSelectedOperators: true,
+        selectedOperatorsIds: [9, 5],
+      }),
+    ).toEqual([6, 8]);
+    expect(ids({})).toEqual([]);
+  });
+
+  describe("the operators' capacity", () => {
+    const records = (
+      counts: Record<number, number>,
+      extra: Record<number, object> = {},
+    ) =>
+      Object.entries(counts).map(([id, validators_count]) => ({
+        id: Number(id),
+        validators_count,
+        ...(extra[Number(id)] ?? {}),
+      }));
+    const ok = <T>(value: T) => ({ status: "ok" as const, value });
+    const cap = (
+      over: Partial<Parameters<SelectionModule["importCapacity"]>[0]>,
+    ) =>
+      sel.importCapacity({
+        limit: ok(3000),
+        operators: {
+          status: "ok",
+          records: records({ 11: 0, 25: 0, 37: 0, 42: 0 }),
+        },
+        operatorIds: [11, 25, 37, 42],
+        permitted: ok([true, true, true, true]),
+        ...over,
+      });
+
+    it("is failed when any read failed and loading until every read is in", () => {
+      for (const failed of ["limit", "operators", "permitted"] as const)
+        expect(
+          cap({ [failed]: { status: "failed" } } as never).status,
+          failed,
+        ).toBe("failed");
+      for (const loading of ["limit", "operators", "permitted"] as const)
+        expect(
+          cap({ [loading]: { status: "loading" } } as never).status,
+          loading,
+        ).toBe("loading");
+      expect(cap({ limit: { status: "ok" } }).status).toBe("failed");
+    });
+
+    it("is limited by every operator's own count, not by one of them", () => {
+      const c = cap({
+        operators: {
+          status: "ok",
+          records: records({ 11: 100, 25: 2000, 37: 2998, 42: 10 }),
+        },
+      });
+      expect(c).toMatchObject({ status: "ok", maxAddable: 2, exceeded: false });
+      const full = cap({
+        operators: {
+          status: "ok",
+          records: records({ 11: 0, 25: 0, 37: 3000, 42: 0 }),
+        },
+      });
+      expect(full).toMatchObject({
+        status: "ok",
+        maxAddable: 0,
+        exceeded: true,
+      });
+      expect(cap({ limit: ok(0) })).toMatchObject({
+        status: "ok",
+        maxAddable: 0,
+        exceeded: true,
+      });
+      expect(sel.importCapacityIds([42, 11, 37, 25])).toEqual([11, 25, 37, 42]);
+    });
+
+    it("is failed unless the records cover exactly the file's operators", () => {
+      expect(
+        cap({
+          operators: {
+            status: "ok",
+            records: records({ 11: 0, 25: 0, 37: 0 }),
+          },
+        }).status,
+      ).toBe("failed");
+      expect(
+        cap({
+          operators: {
+            status: "ok",
+            records: records({ 11: 0, 25: 0, 37: 0, 58: 0 }),
+          },
+        }).status,
+      ).toBe("failed");
+      expect(
+        cap({
+          operatorIds: [],
+          operators: { status: "ok", records: [] },
+          permitted: ok([]),
+        }).status,
+      ).toBe("failed");
+      expect(cap({ permitted: ok([true, true, true]) }).status).toBe("failed");
+      expect(
+        cap({
+          operators: {
+            status: "ok",
+            records: records({ 11: 0, 25: 1.5, 37: 0, 42: 0 }),
+          },
+        }).status,
+      ).toBe("failed");
+    });
+
+    it("reports a permissioned or removed operator", () => {
+      expect(cap({ permitted: ok([true, false, true, true]) })).toMatchObject({
+        status: "ok",
+        permissioned: true,
+      });
+      expect(cap({})).toMatchObject({
+        status: "ok",
+        permissioned: false,
+        deleted: false,
+      });
+      expect(
+        cap({
+          operators: {
+            status: "ok",
+            records: records(
+              { 11: 0, 25: 0, 37: 0, 42: 0 },
+              { 37: { is_deleted: true } },
+            ),
+          },
+        }),
+      ).toMatchObject({ status: "ok", deleted: true });
+    });
+
+    it("is built from the page's raw reads, the permission read included", () => {
+      const q = <T>(data: T) => ({ isError: false, isSuccess: true, data });
+      const operators = q(
+        [11, 25, 37, 42].map((id) => ({
+          id: String(id),
+          validators_count: id === 37 ? 2999 : 5,
+          is_deleted: false,
+        })),
+      );
+      const from = (over: object) =>
+        sel.importCapacityFrom({
+          operatorIds: [42, 11, 37, 25],
+          limit: q(3000n),
+          operators,
+          permitted: q([true, true, true, true]),
+          ...over,
+        } as never);
+      expect(from({})).toMatchObject({
+        status: "ok",
+        maxAddable: 1,
+        permissioned: false,
+      });
+      expect(from({ permitted: q([true, true, false, true]) })).toMatchObject({
+        status: "ok",
+        permissioned: true,
+      });
+      expect(
+        from({
+          permitted: { isError: true, isSuccess: false, data: undefined },
+        }).status,
+      ).toBe("failed");
+      expect(
+        from({
+          permitted: { isError: false, isSuccess: false, data: undefined },
+        }).status,
+      ).toBe("loading");
+      expect(
+        from({ limit: { isError: true, isSuccess: false, data: undefined } })
+          .status,
+      ).toBe("failed");
+      expect(from({ operatorIds: [11, 25, 37, 42, 58] }).status).toBe("failed");
+    });
+  });
+
+  describe.each(Object.keys(DEPLOYMENTS) as DeploymentName[])(
+    "on %s",
+    (network) => {
+      it("a nonce that cannot be represented exactly is refused as an invalid nonce", async () => {
+        const item = await releaseItem("nonce-reason", network, 4, 7);
+        for (const bad of [-1, 1.5, 2 ** 53, "7", null]) {
+          const altered = structuredClone(item);
+          (altered.data as Record<string, unknown>).ownerNonce = bad;
+          expect(
+            refusal(await readFor(proofFile([altered]), network)),
+            String(bad),
+          ).toBe("invalid-nonce");
+        }
+      }, 30_000);
+    },
+  );
+});

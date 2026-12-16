@@ -12,9 +12,13 @@ import { links } from "@/config/links";
 import type {
   ContextBlockReason,
   ContextResult,
+  RegistrationContext,
 } from "@/lib/registration/context";
 import type { AccountState } from "@/lib/registration/context-session";
-import type { AccountReadResult } from "@/lib/registration/context-account";
+import type {
+  AccountReadOptions,
+  AccountReadResult,
+} from "@/lib/registration/context-account";
 export enum KeysharesValidationErrors {
   OPERATOR_NOT_EXIST_ID,
   OPERATOR_NOT_MATCHING_ID,
@@ -693,4 +697,737 @@ export const decideOfflineStep = ({
     return { action: "hold", reason: "not-copied" };
   }
   return { action: "go", text: decision.text };
+};
+
+// ---------------------------------------------------------------------------
+// Copying an offline command, judged when the browser's write takes effect
+// ---------------------------------------------------------------------------
+
+/** The browser's clipboard, as the offline command page uses it. */
+export type OfflineClipboard = {
+  /**
+   * Writes text given later, as one write started by the click (a
+   * ClipboardItem write), so the browser keeps it a user action while the
+   * click's checks are made; absent when the browser takes text only. It
+   * rejects when the text is not given or the browser refuses the write.
+   */
+  writeLater?: (text: Promise<string>) => Promise<void>;
+  writeText: (text: string) => Promise<void>;
+};
+
+export type OfflineHold = Extract<OfflineStepDecision, { action: "hold" }>;
+
+export type OfflineCopyOutcome =
+  /** The command is on the clipboard and everything was current when it got there. */
+  | { status: "copied" }
+  /** Nothing was written: the click held before the write. */
+  | { status: "held"; decision: OfflineHold }
+  /** The browser refused the write. */
+  | { status: "refused" }
+  /**
+   * The write took effect when something the copy acts on was no longer
+   * current; the clipboard was cleared again.
+   */
+  | { status: "withdrawn"; decision: OfflineHold }
+  /** As withdrawn, but the browser refused to clear the clipboard. */
+  | { status: "stuck"; decision: OfflineHold };
+
+/**
+ * What a copy's clipboard writes did, told when each takes effect: the
+ * command write (with the decision made again at that moment), then, for a
+ * write that was too late, the page's clear of it (allowed or refused).
+ */
+export type OfflineCopyEffect =
+  | { kind: "written"; now: OfflineStepDecision }
+  | { kind: "cleared"; ok: boolean };
+
+/**
+ * Copies a command for one click. `decided` is the click's decision (made
+ * once its checks are in); `atEffect` decides again on what is current at
+ * the moment it is called. The browser chooses when a clipboard write takes
+ * effect, so the copy counts only if `atEffect` still goes once the write has
+ * taken effect, on either path: the ClipboardItem write started by the click
+ * (its text given when the decision is in), or a text-only write; both are
+ * decided again right before the text is given. A write that took effect too late is cleared
+ * at once, so the command does not stay on the clipboard. `before`, called
+ * once the decision is in and goes, resolves when the clears the page asked
+ * for until then have taken effect; the command is written only after them,
+ * so they cannot remove it. `effect` is told of each write as it takes
+ * effect, in the order the browser completes them.
+ */
+export const copyOfflineCommand = async ({
+  decided: decision,
+  clipboard,
+  atEffect,
+  before,
+  effect = () => undefined,
+}: {
+  decided: Promise<OfflineStepDecision>;
+  clipboard: OfflineClipboard;
+  atEffect: () => OfflineStepDecision;
+  before: () => Promise<unknown>;
+  effect?: (e: OfflineCopyEffect) => void;
+}): Promise<OfflineCopyOutcome> => {
+  const decided = decision.then(async (d) => {
+    if (d.action !== "go") return d;
+    await before().catch(() => undefined);
+    // decided again once those clears are done, right before the write
+    return atEffect();
+  });
+  const afterWrite = async (): Promise<OfflineCopyOutcome> => {
+    const now = atEffect();
+    effect({ kind: "written", now });
+    if (now.action === "go") return { status: "copied" };
+    let ok = true;
+    try {
+      await clipboard.writeText("");
+    } catch {
+      ok = false;
+    }
+    effect({ kind: "cleared", ok });
+    return ok
+      ? { status: "withdrawn", decision: now }
+      : { status: "stuck", decision: now };
+  };
+  if (clipboard.writeLater) {
+    const text = decided.then((d) => {
+      if (d.action !== "go") throw new Error("not copied");
+      return d.text;
+    });
+    text.catch(() => undefined);
+    let written = false;
+    try {
+      await clipboard.writeLater(text);
+      written = true;
+    } catch {
+      // held, refused, or a browser that takes text only: below
+    }
+    if (written) return afterWrite();
+  }
+  const d = await decided;
+  if (d.action !== "go") return { status: "held", decision: d };
+  try {
+    await clipboard.writeText(d.text);
+  } catch {
+    return { status: "refused" };
+  }
+  return afterWrite();
+};
+
+/** What the last copy or Next click left to tell, other than a stale clipboard. */
+export type OfflineOwnNotice =
+  /** Nothing to tell: copied, gone on, or nothing happened. */
+  | { kind: "none" }
+  /** The click held, and the clipboard holds nothing of its command. */
+  | { kind: "hold"; decision: OfflineHold; at: "copy" | "next" }
+  /** The browser refused the write. */
+  | { kind: "refused" }
+  /**
+   * A clear the owner asked for took effect after a copy did, so the
+   * clipboard no longer holds the command shown as Copied.
+   */
+  | { kind: "cleared" }
+  /**
+   * The page's clear of a late write took effect after a later copy did, so
+   * the clipboard no longer holds the command shown as Copied.
+   */
+  | { kind: "removed" };
+
+/**
+ * What the page knows of the clipboard and what it tells; it cannot read the
+ * clipboard, only what its own writes did, in the order they took effect.
+ */
+export type OfflineCopyState = {
+  /** Key of the command shown as Copied, the one Next may go on with. */
+  copied: string | null;
+  /**
+   * The clipboard holds a command the browser wrote after its checks no
+   * longer held: the page is clearing it (`pending`), or the browser did not
+   * let it (`refused`), also when the owner asked (`refused-again`).
+   */
+  stale: { clear: "pending" | "refused" | "refused-again" } | null;
+  /** The reason of the latest click that did not do what was asked. */
+  notice: OfflineOwnNotice;
+  /** Key of the registration context that click was made in. */
+  context: string | null;
+  /**
+   * A proof ceremony command waits for its operators' health (for the
+   * operators of `key`): no current reply was had at the click.
+   */
+  healthHold: { key: string; at: "copy" | "next"; checking: boolean } | null;
+};
+
+export const initialOfflineCopyState: OfflineCopyState = {
+  copied: null,
+  stale: null,
+  notice: { kind: "none" },
+  context: null,
+  healthHold: null,
+};
+
+/**
+ * A copy's command write took effect, whichever click it came from: the
+ * clipboard holds that command now. It counts as Copied only if `now`, the
+ * decision made again at that moment, still goes; otherwise it is stale
+ * until a clear takes effect.
+ */
+export const offlineWriteResult = (
+  state: OfflineCopyState,
+  { key, now }: { key: string; now: OfflineStepDecision },
+): OfflineCopyState =>
+  now.action === "go"
+    ? {
+        ...state,
+        copied: key,
+        stale: null,
+        notice: { kind: "none" },
+        // everything was current when it took effect, health included
+        healthHold: null,
+      }
+    : {
+        ...state,
+        copied: null,
+        stale: { clear: "pending" },
+        notice: { kind: "hold", decision: now, at: "copy" },
+      };
+
+/**
+ * The page's clear of a write that took effect too late. Allowed, the
+ * clipboard is empty, whatever took effect in between (a copy shown as
+ * Copied meanwhile no longer counts, and the page says so). Refused, the
+ * clipboard is as it was: the stale command, unless another write or clear
+ * took effect after it (`overtaken`), which the state already tells.
+ */
+export const offlineWithdrawResult = (
+  state: OfflineCopyState,
+  {
+    ok,
+    overtaken,
+    decision,
+  }: { ok: boolean; overtaken: boolean; decision: OfflineHold },
+): OfflineCopyState => {
+  if (ok) {
+    return {
+      ...state,
+      copied: null,
+      stale: null,
+      notice:
+        overtaken && state.copied !== null
+          ? { kind: "removed" }
+          : { kind: "hold", decision, at: "copy" },
+    };
+  }
+  return overtaken ? state : { ...state, stale: { clear: "refused" } };
+};
+
+/**
+ * The latest copy click wrote nothing: it held, or the browser refused the
+ * write. The clipboard is unchanged, so a stale command stays warned of.
+ */
+export const offlineCopyResult = (
+  state: OfflineCopyState,
+  outcome: Extract<OfflineCopyOutcome, { status: "held" | "refused" }>,
+): OfflineCopyState => ({
+  ...state,
+  copied: null,
+  notice:
+    outcome.status === "held"
+      ? { kind: "hold", decision: outcome.decision, at: "copy" }
+      : { kind: "refused" },
+});
+
+/**
+ * When a clear the owner asked for takes effect, judged on what the page
+ * shows at that moment (a copy may have taken effect meanwhile). Allowed,
+ * the clipboard is empty: no stale command is left, and a command shown as
+ * Copied meanwhile no longer counts. Refused, the clipboard is as it was:
+ * the warning stays and says so, if a stale command is still there.
+ */
+export const offlineClearResult = (
+  state: OfflineCopyState,
+  cleared: boolean,
+): OfflineCopyState => {
+  if (cleared && state.copied !== null) {
+    return { ...state, copied: null, stale: null, notice: { kind: "cleared" } };
+  }
+  if (cleared) return { ...state, stale: null };
+  if (state.stale === null) return state;
+  return { ...state, stale: { clear: "refused-again" } };
+};
+
+/** A Next click's decision, for the latest Next click only. */
+export const offlineNextResult = (
+  state: OfflineCopyState,
+  decision: OfflineStepDecision,
+): OfflineCopyState =>
+  decision.action === "go"
+    ? { ...state, notice: { kind: "none" } }
+    : { ...state, notice: { kind: "hold", decision, at: "next" } };
+
+/** Identity of the operators a ceremony command names, for its health check. */
+export const offlineOperatorsKey = (operators: Operator[]) =>
+  JSON.stringify(operators.map(({ id, dkg_address }) => [id, dkg_address]));
+
+const OFFLINE_NOTICE = {
+  account: (at: "copy" | "next") =>
+    at === "copy"
+      ? "We could not confirm your account nonce, so nothing was copied. Try again."
+      : "We could not confirm your account nonce, so you cannot continue yet. Try again.",
+  nonce: (at: "copy" | "next") =>
+    at === "copy"
+      ? "Your account nonce changed, so the command was updated and nothing was copied. Copy the new command."
+      : "Your account nonce changed since the copy, so the command was updated. Copy the new command and run it instead of the earlier one.",
+  changed: (at: "copy" | "next") =>
+    at === "copy"
+      ? "The command changed while it was being copied, so nothing was copied. Copy the command shown now."
+      : "The command changed while it was being checked, so you cannot continue yet. Copy the command shown now.",
+  health: (at: "copy" | "next") =>
+    at === "copy"
+      ? "We could not check the selected operators' DKG nodes, so nothing was copied. Try again in a moment."
+      : "We could not check the selected operators' DKG nodes, so you cannot continue yet. Try again in a moment.",
+  refused: "The browser did not let the command be copied. Copy it again.",
+  cleared:
+    "The clear you asked for took effect after the command was copied, so your clipboard no longer holds it. Copy the command again.",
+  removed:
+    "An earlier copy took effect when it was no longer current, and removing it also removed the command copied after it. Copy the command again.",
+  stale: (clear: "pending" | "refused" | "refused-again") => {
+    const held =
+      "Your clipboard still holds a command that was no longer current when the browser wrote it";
+    switch (clear) {
+      case "pending":
+        return `${held}, and this page is removing it. Do not run it.`;
+      case "refused":
+        return `${held}, and the browser did not let this page remove it. Do not run it. Select Retry to remove it, then copy the command again.`;
+      case "refused-again":
+        return `${held}, and the browser again did not let this page remove it. Do not run it: replace it by copying any other text, or select Retry to try again.`;
+    }
+  },
+};
+
+const ownNoticeText = (notice: OfflineOwnNotice): string | null => {
+  switch (notice.kind) {
+    case "none":
+      return null;
+    case "refused":
+      return OFFLINE_NOTICE.refused;
+    case "cleared":
+      return OFFLINE_NOTICE.cleared;
+    case "removed":
+      return OFFLINE_NOTICE.removed;
+    case "hold":
+      switch (notice.decision.reason) {
+        case "unavailable":
+          return OFFLINE_NOTICE.account(notice.at);
+        case "context-changed":
+        case "nonce-changed":
+          return OFFLINE_NOTICE.nonce(notice.at);
+        case "changed":
+        case "not-copied":
+          return OFFLINE_NOTICE.changed(notice.at);
+        default:
+          // a health hold is told where the command waits; an operator the
+          // reply names as not ready is shown in the operators' list
+          return null;
+      }
+  }
+};
+
+/** What the offline command page shows of the copy, for one operator set. */
+export type OfflinePageView = {
+  /** Key of the command shown as Copied, the one Next may go on with. */
+  copiedKey: string | null;
+  /**
+   * The clipboard holds a command that must not be run: the warning, shown
+   * with a Retry that removes it.
+   */
+  stale: string | null;
+  /** Why the last copy or Next click did not do what was asked. */
+  notice: string | null;
+  /**
+   * The proof ceremony command waits for its operators' health: shown in its
+   * place (a Retry checks again), with no text while it is being checked or
+   * while the clipboard warning is shown.
+   */
+  health: { checking: boolean; text: string | null } | null;
+};
+
+/**
+ * The page's view of a state, for the operators and the registration context
+ * it shows. While the clipboard holds a stale command, the page tells only
+ * that (and the reason behind it once it is removed), so no notice says
+ * nothing was copied while a command is there. A click's notice is told only
+ * in the context it was made in.
+ */
+export const offlinePageView = (
+  state: OfflineCopyState,
+  {
+    operatorsKey,
+    contextKey,
+  }: { operatorsKey: string; contextKey: string | null },
+): OfflinePageView => {
+  const hold =
+    state.healthHold && state.healthHold.key === operatorsKey
+      ? state.healthHold
+      : null;
+  const holdText = hold && OFFLINE_NOTICE.health(hold.at);
+  return {
+    copiedKey: state.copied,
+    stale: state.stale ? OFFLINE_NOTICE.stale(state.stale.clear) : null,
+    notice:
+      state.stale || state.context !== contextKey
+        ? null
+        : ownNoticeText(state.notice),
+    health: hold
+      ? {
+          checking: hold.checking,
+          text: hold.checking || state.stale ? null : holdText,
+        }
+      : null,
+  };
+};
+
+/** A health read made on demand: the reply as received, or none in time. */
+export type OfflineHealthRead =
+  | { ok: true; reply: unknown; receivedAt?: number }
+  | { ok: false };
+
+/** The parts of the browser the copier writes the clipboard with. */
+export type OfflineBrowser = {
+  navigator?: { clipboard?: Partial<Pick<Clipboard, "write" | "writeText">> };
+  ClipboardItem?: typeof ClipboardItem;
+};
+
+/**
+ * The browser's clipboard as the copier uses it: a ClipboardItem write whose
+ * text is given later, where the browser has one, and a text write.
+ */
+export const offlineBrowserClipboard = (
+  browser: OfflineBrowser,
+): OfflineClipboard => {
+  const clipboard = browser.navigator?.clipboard;
+  const Item = browser.ClipboardItem;
+  const writeText = async (text: string) => {
+    if (!clipboard?.writeText) throw new Error("no clipboard");
+    await clipboard.writeText(text);
+  };
+  if (!Item || !clipboard?.write) return { writeText };
+  return {
+    writeLater: async (text) => {
+      const blob = text.then((t) => new Blob([t], { type: "text/plain" }));
+      blob.catch(() => undefined);
+      await clipboard.write!([new Item({ "text/plain": blob })]);
+    },
+    writeText,
+  };
+};
+
+/** What the offline command page gives the copier to work with. */
+export type OfflineCopierSources = {
+  /** The registration context the page shows now. */
+  registration: () => ContextResult;
+  /** Reads the account of a context afresh (`readRegistrationAccount`). */
+  readAccount: (
+    context: RegistrationContext,
+    options: AccountReadOptions,
+  ) => Promise<AccountReadResult>;
+  /** A fresh health read for exactly these operators, outside any cache. */
+  readHealth: (operators: Operator[]) => Promise<OfflineHealthRead>;
+  /** The browser, for its clipboard. */
+  browser: () => OfflineBrowser;
+  /** Reads the account again for the page, after a click that calls for it. */
+  refreshAccount: () => void;
+  /** The state changed. */
+  changed: (state: OfflineCopyState) => void;
+};
+
+/** One copy or Next click: the shown command, its target, tool and operators. */
+export type OfflineCopyRequest = {
+  target: OfflineCommandTarget;
+  command: string;
+  /** The tool that runs the command; a proof ceremony needs healthy operators. */
+  tool: "ssv-keys" | "dkg";
+  /** The operators the command names. */
+  operators: Operator[];
+};
+
+export type OfflineCopier = {
+  state: () => OfflineCopyState;
+  /** The page's view, for the operators the page shows. */
+  view: (operators: Operator[]) => OfflinePageView;
+  /**
+   * The page tells which command it shows now (its `offlineCommandKey`, null
+   * for none); a copy or Next acts only on the command shown when it takes
+   * effect, so with none shown, nothing is copied.
+   */
+  show: (key: string | null) => void;
+  /** Copies the shown command; call it in the owner's click. */
+  copy: (request: OfflineCopyRequest) => Promise<void>;
+  /**
+   * Next: checks again what a copy checks and calls `go` only if the shown
+   * command is the one copied and every check is current at that moment.
+   */
+  next: (request: OfflineCopyRequest, go: () => void) => Promise<void>;
+  /** Removes a stale command from the clipboard; call it in the owner's click. */
+  removeStale: () => void;
+  /** Asks the health service again for a command waiting on it. */
+  retryHealth: (operators: Operator[]) => Promise<void>;
+};
+
+const readsAccountAgain = (reason: OfflineHold["reason"]) =>
+  reason === "unavailable" ||
+  reason === "context-changed" ||
+  reason === "nonce-changed";
+
+/**
+ * The copy and Next of the offline command page, with everything they check
+ * and when. A click reads the account first; a proof ceremony then asks for
+ * its operators' health (so the reply is as new as it can be when the click
+ * takes effect). A copy counts only if all of it is still current when the
+ * browser's write has taken effect (the account as the newest read has it),
+ * a late write is cleared, and a write the browser does not let the page
+ * clear is warned of until the owner removes or replaces it. What the page
+ * shows follows the writes in the order they took effect, whichever click
+ * made them. Next goes on only for the command shown and copied, with every
+ * check current at the moment it goes on.
+ */
+export const createOfflineCopier = (
+  sources: OfflineCopierSources,
+): OfflineCopier => {
+  let state = initialOfflineCopyState;
+  let shown: string | null = null;
+  let copyClicks = 0;
+  let nextClicks = 0;
+  // writes and clears that took effect, counted in the order they did
+  let effects = 0;
+  // the latest clear asked for from the warning; a copy writes after it
+  let clearing: Promise<unknown> = Promise.resolve();
+  // the newest account read that answered, by when it was asked
+  let accountReads = 0;
+  let newestAccount: { read: number; result: AccountReadResult } | null = null;
+  const set = (next: OfflineCopyState) => {
+    if (next === state) return;
+    state = next;
+    sources.changed(state);
+  };
+  const contextNow = () => {
+    const result = sources.registration();
+    return result.ok ? result.context : null;
+  };
+
+  const readAccount = async (target: OfflineCommandTarget) => {
+    const read = ++accountReads;
+    const context = contextNow();
+    const result: AccountReadResult =
+      context === null || context.key !== target.contextKey
+        ? { ok: false, reason: "context-changed" }
+        : await sources
+            .readAccount(context, {
+              isCurrent: (c) => contextNow()?.key === c.key,
+            })
+            .catch(
+              (): AccountReadResult => ({ ok: false, reason: "unavailable" }),
+            );
+    if (result.ok && (newestAccount === null || read > newestAccount.read)) {
+      newestAccount = { read, result };
+    }
+    return { read, result };
+  };
+
+  const readHealth = async (operators: Operator[]) => {
+    const fresh = await sources
+      .readHealth(operators)
+      .catch((): OfflineHealthRead => ({ ok: false }));
+    const now = performance.now();
+    return fresh.ok
+      ? {
+          passed: checkPopDkgOperators(operators, fresh.reply).ok,
+          receivedAt: Math.min(fresh.receivedAt ?? now, now),
+          reached: true,
+        }
+      : { passed: false, receivedAt: now, reached: false };
+  };
+
+  /** The checks for one click, and a decision that can be made again. */
+  const decideClick = async (
+    effect: "copy" | "next",
+    { target, command, tool, operators }: OfflineCopyRequest,
+  ) => {
+    const own = await readAccount(target);
+    const decide = (ready: boolean | FurtherCheckResult) =>
+      decideOfflineStep({
+        effect,
+        started: { target, command },
+        shownNow: shown,
+        copiedNow: state.copied,
+        // a read asked for after this click's own knows better
+        account:
+          newestAccount !== null && newestAccount.read > own.read
+            ? newestAccount.result
+            : own.result,
+        ready,
+        effectAt: performance.now(),
+      });
+    const first = decide(true);
+    const needsHealth = tool === "dkg" && target.kind === "pop";
+    if (first.action === "hold" || !needsHealth) {
+      return {
+        decision: first,
+        atEffect: () => decide(true),
+        healthReached: true,
+      };
+    }
+    const checked = await readHealth(operators);
+    return {
+      decision: decide(checked),
+      atEffect: () => decide(checked),
+      healthReached: checked.reached,
+    };
+  };
+
+  /** A hold that leaves the ceremony command waiting on its health, or a new account read. */
+  const afterHold = (
+    s: OfflineCopyState,
+    decision: OfflineHold,
+    at: "copy" | "next",
+    request: OfflineCopyRequest,
+    healthReached: boolean,
+  ): OfflineCopyState => {
+    if (readsAccountAgain(decision.reason)) sources.refreshAccount();
+    const waits =
+      decision.reason === "aged" ||
+      (decision.reason === "not-ready" && !healthReached);
+    return waits
+      ? {
+          ...s,
+          healthHold: {
+            key: offlineOperatorsKey(request.operators),
+            at,
+            checking: false,
+          },
+        }
+      : s;
+  };
+
+  const copy = async (request: OfflineCopyRequest) => {
+    if (contextNow()?.key !== request.target.contextKey) return;
+    const click = ++copyClicks;
+    const key = offlineCommandKey(request.target, request.command);
+    const inContext = (s: OfflineCopyState) => ({
+      ...s,
+      context: request.target.contextKey,
+    });
+    let atEffect: (() => OfflineStepDecision) | undefined;
+    let healthReached = true;
+    const decided = decideClick("copy", request).then((r) => {
+      atEffect = r.atEffect;
+      healthReached = r.healthReached;
+      return r.decision;
+    });
+    // this click's write, by when it took effect, and the decision then
+    let written: { at: number; now: OfflineHold } | null = null;
+    const outcome = await copyOfflineCommand({
+      decided,
+      clipboard: offlineBrowserClipboard(sources.browser()),
+      // called only once the click's decision is in
+      atEffect: () =>
+        atEffect ? atEffect() : { action: "hold", reason: "not-ready" },
+      before: () => clearing,
+      effect: (e) => {
+        if (e.kind === "written") {
+          const at = ++effects;
+          const next = inContext(
+            offlineWriteResult(state, { key, now: e.now }),
+          );
+          if (e.now.action === "go") {
+            set(next);
+            return;
+          }
+          written = { at, now: e.now };
+          set(afterHold(next, e.now, "copy", request, healthReached));
+          return;
+        }
+        if (written === null) return;
+        const overtaken = effects !== written.at;
+        if (e.ok) effects += 1;
+        set(
+          inContext(
+            offlineWithdrawResult(state, {
+              ok: e.ok,
+              overtaken,
+              decision: written.now,
+            }),
+          ),
+        );
+      },
+    });
+    if (outcome.status !== "held" && outcome.status !== "refused") return;
+    // a click that wrote nothing tells only while it is the latest
+    if (click !== copyClicks) return;
+    const next = inContext(offlineCopyResult(state, outcome));
+    set(
+      outcome.status === "held"
+        ? afterHold(next, outcome.decision, "copy", request, healthReached)
+        : next,
+    );
+  };
+
+  const next = async (request: OfflineCopyRequest, go: () => void) => {
+    if (contextNow()?.key !== request.target.contextKey) return;
+    const click = ++nextClicks;
+    // decided once every check is in, at the moment the page goes on
+    const { decision, healthReached } = await decideClick("next", request);
+    if (click !== nextClicks) return;
+    set({
+      ...offlineNextResult(state, decision),
+      context: request.target.contextKey,
+    });
+    if (decision.action === "go") {
+      go();
+      return;
+    }
+    set(afterHold(state, decision, "next", request, healthReached));
+  };
+
+  const removeStale = () => {
+    if (state.stale === null) return;
+    // asked for within the click, which the browser may require for a write
+    const cleared = (async () => {
+      await offlineBrowserClipboard(sources.browser()).writeText("");
+      return true;
+    })().catch(() => false);
+    clearing = cleared;
+    void cleared.then((ok) => {
+      if (ok) effects += 1;
+      set(offlineClearResult(state, ok));
+    });
+  };
+
+  const retryHealth = async (operators: Operator[]) => {
+    const key = offlineOperatorsKey(operators);
+    const at = state.healthHold?.key === key ? state.healthHold.at : "copy";
+    set({ ...state, healthHold: { key, at, checking: true } });
+    const fresh = await sources
+      .readHealth(operators)
+      .catch((): OfflineHealthRead => ({ ok: false }));
+    set({
+      ...state,
+      healthHold: fresh.ok ? null : { key, at, checking: false },
+    });
+  };
+
+  return {
+    state: () => state,
+    view: (operators) =>
+      offlinePageView(state, {
+        operatorsKey: offlineOperatorsKey(operators),
+        contextKey: contextNow()?.key ?? null,
+      }),
+    show: (key) => {
+      shown = key;
+    },
+    copy,
+    next,
+    removeStale,
+    retryHealth,
+  };
 };

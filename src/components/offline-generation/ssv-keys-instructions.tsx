@@ -56,12 +56,15 @@ export const SSVKeysInstructions: FC<SSVKeysInstructionsProps> = ({
   const goNext = async () => {
     if (built.command === undefined) return;
     setCheckingNext(true);
-    const ok = await offline
-      .next(target, built.command)
+    await offline
+      .next(
+        { target, command: built.command, tool: "ssv-keys", operators },
+        () => {
+          useRegisterValidatorContext.state.keysharesFile.files = null;
+          navigate("../keyshares");
+        },
+      )
       .finally(() => setCheckingNext(false));
-    if (!ok) return;
-    useRegisterValidatorContext.state.keysharesFile.files = null;
-    navigate("../keyshares");
   };
 
   if (built.error) {
@@ -113,7 +116,14 @@ export const SSVKeysInstructions: FC<SSVKeysInstructionsProps> = ({
           size="sm"
           className="h-8"
           variant={copied ? "success" : "secondary"}
-          onClick={() => void offline.copy(target, cmd)}
+          onClick={() =>
+            void offline.copy({
+              target,
+              command: cmd,
+              tool: "ssv-keys",
+              operators,
+            })
+          }
         >
           <Text>{copied ? "Copied" : "Copy"}</Text>
           {copied ? (

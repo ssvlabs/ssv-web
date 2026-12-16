@@ -97,23 +97,23 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
   }, [show, shownKey]);
 
   // Next on a proof command checks again, at the click, what the copy
-  // checked: the account and the operators' DKG nodes
+  // checked: the account and the operators' DKG nodes; it goes on only for
+  // the command shown and copied, with every check current at that moment
   const [checkingNext, setCheckingNext] = useState(false);
   const submit = form.handleSubmit(async (data) => {
-    if (target?.kind === "pop") {
-      if (built.command === undefined) return;
-      setCheckingNext(true);
-      const ok = await offline
-        .next(target, built.command)
-        .finally(() => setCheckingNext(false));
-      if (!ok) return;
-    }
-    useRegisterValidatorContext.state.dkgCeremonyState.validatorsAmount =
-      data.validators;
-    useRegisterValidatorContext.state.dkgCeremonyState.withdrawalAddress =
-      data.withdrawalAddress;
-
-    navigate("../ceremony-summary");
+    const go = () => {
+      useRegisterValidatorContext.state.dkgCeremonyState.validatorsAmount =
+        data.validators;
+      useRegisterValidatorContext.state.dkgCeremonyState.withdrawalAddress =
+        data.withdrawalAddress;
+      navigate("../ceremony-summary");
+    };
+    if (target?.kind !== "pop") return go();
+    if (built.command === undefined) return;
+    setCheckingNext(true);
+    await offline
+      .next({ target, command: built.command, tool: "dkg", operators }, go)
+      .finally(() => setCheckingNext(false));
   });
 
   return (
@@ -280,7 +280,14 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
                     size="sm"
                     className="h-8"
                     variant={copied ? "success" : "secondary"}
-                    onClick={() => void offline.copy(target!, built.command!)}
+                    onClick={() =>
+                      void offline.copy({
+                        target: target!,
+                        command: built.command!,
+                        tool: "dkg",
+                        operators,
+                      })
+                    }
                   >
                     <Text>{copied ? "Copied" : "Copy"}</Text>
                     {copied ? (

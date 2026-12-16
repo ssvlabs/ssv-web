@@ -20,66 +20,20 @@ import { NavigateBackBtn } from "@/components/ui/navigate-back-btn";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useRegistrationContext } from "@/hooks/use-registration-context";
 import { readRegistrationAccount } from "@/lib/registration/context-account";
-import type { AccountReadResult } from "@/lib/registration/context-account";
 import type {
-  FurtherCheckResult,
   OfflineCommandTarget,
   OfflineCommandTargetResult,
-  OfflineStepDecision,
+  OfflineCopyRequest,
+  OfflineHealthRead,
+  OfflinePageView,
 } from "@/lib/utils/keyshares";
 import {
   checkPopDkgOperators,
-  decideOfflineStep,
-  isFurtherCheckCurrent,
-  offlineCommandKey,
+  createOfflineCopier,
+  initialOfflineCopyState,
   resolveOfflineCommandTarget,
 } from "@/lib/utils/keyshares";
-
-/**
- * Writes the text once it is known. The write is started inside the click, so
- * the browser keeps it a user action while the checks are made; when
- * the text turns out to be null, nothing is written. A browser that takes
- * text only writes it later, and only while `stillCurrent` holds.
- */
-const writeClipboard = async (
-  text: Promise<string | null>,
-  stillCurrent: () => boolean,
-) => {
-  const blob = text.then((t) => {
-    if (t === null) throw new Error("not copied");
-    return new Blob([t], { type: "text/plain" });
-  });
-  blob.catch(() => undefined);
-  if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
-    try {
-      await navigator.clipboard.write([
-        new ClipboardItem({ "text/plain": blob }),
-      ]);
-      return true;
-    } catch {
-      // the text was refused, or this browser takes text only: below
-    }
-  }
-  const t = await text;
-  if (t === null || !stillCurrent()) return false;
-  try {
-    await navigator.clipboard.writeText(t);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-/**
- * A further check for a copy or Next (the operators' DKG health), made once
- * the click's account read is in.
- */
-export type FurtherCheck = {
-  /** Makes the check now and says whether it passed and when its reply came. */
-  run: () => Promise<FurtherCheckResult>;
-  /** Its reply had stopped being current when the click would take effect. */
-  aged: () => void;
-};
+import type { Operator } from "@/types/api";
 
 export type OfflineCommandState = {
   resolved: OfflineCommandTargetResult;
@@ -93,79 +47,58 @@ export type OfflineCommandState = {
   /** Why the last copy or Next click did nothing, in the owner's words. */
   notice: string | null;
   /**
-   * Copies the shown command after a fresh account read. `further`, when
-   * given, is a further check made once that read is in; the command is
-   * copied only when it passed and its reply is still current at the write,
-   * and only if the page still shows the same command by then.
+   * The clipboard holds a command that must not be run (the browser wrote
+   * it after its checks no longer held and did not let the page remove it).
    */
-  copy: (
-    target: OfflineCommandTarget,
-    command: string,
-    further?: FurtherCheck,
-  ) => Promise<void>;
+  stale: string | null;
+  /** A proof ceremony command waiting for its operators' health. */
+  health: OfflinePageView["health"];
   /**
-   * For Next on a proof command: the same fresh checks as a copy, made at
-   * the click. Resolves true when the page may go on: the checks passed and
-   * the page still shows the command that was copied.
+   * Copies the shown command. The copy counts only if the account, the shown
+   * command and, for a proof ceremony, a fresh health reply are all still
+   * current when the browser's write has taken effect.
    */
-  next: (
-    target: OfflineCommandTarget,
-    command: string,
-    further?: FurtherCheck,
-  ) => Promise<boolean>;
+  copy: (request: OfflineCopyRequest) => Promise<void>;
+  /**
+   * Next on a proof command: the same fresh checks as a copy, made at the
+   * click; `go` is called only for the command shown and copied, with every
+   * check current at that moment.
+   */
+  next: (request: OfflineCopyRequest, go: () => void) => Promise<void>;
   /**
    * The page says which command it shows now (its `offlineCommandKey`, null
    * for none), so that a copy or Next whose checks are still out can tell.
    */
   show: (key: string | null) => void;
   retry: () => void;
+  /** Removes the stale command from the clipboard, in the owner's click. */
+  removeStale: () => void;
+  /** Asks the health service again for a command waiting on it. */
+  retryHealth: (operators: Operator[]) => Promise<void>;
 };
-
-type HoldReason = Extract<OfflineStepDecision, { action: "hold" }>["reason"];
-
-/** What the owner is told when a copy or a Next click did nothing. */
-const noticeFor = (reason: HoldReason, at: "copy" | "next") => {
-  switch (reason) {
-    case "unavailable":
-      return at === "copy"
-        ? "We could not confirm your account nonce, so nothing was copied. Try again."
-        : "We could not confirm your account nonce, so you cannot continue yet. Try again.";
-    case "context-changed":
-    case "nonce-changed":
-      return at === "copy"
-        ? "Your account nonce changed, so the command was updated and nothing was copied. Copy the new command."
-        : "Your account nonce changed since the copy, so the command was updated. Copy the new command and run it instead of the earlier one.";
-    case "changed":
-    case "not-copied":
-      return at === "copy"
-        ? "The command changed while it was being copied, so nothing was copied. Copy the command shown now."
-        : "The command changed while it was being checked, so you cannot continue yet. Copy the command shown now.";
-    default:
-      // the further check shows its own notice
-      return null;
-  }
-};
-
-/** Whether a refused click calls for reading the account again. */
-const readsAccountAgain = (reason: HoldReason) =>
-  reason === "unavailable" ||
-  reason === "context-changed" ||
-  reason === "nonce-changed";
 
 /**
  * The registration context the offline commands are made for, with an
  * account read for exactly that context: read when the context is new and
- * again when the owner comes back to the page. A copy reads the account once
- * more and copies only while the context and nonce are unchanged.
+ * again when the owner comes back to the page. Copy and Next go through the
+ * copier, which reads the account (and a proof ceremony's operators' health)
+ * again at the click and judges a copy when the browser's write has taken
+ * effect.
  */
-const useOfflineCommand = (): OfflineCommandState => {
+const useOfflineCommand = ({
+  operators,
+  readHealth,
+}: {
+  /** The operators the page shows. */
+  operators: Operator[];
+  /** A fresh health read for exactly these operators. */
+  readHealth: (operators: Operator[]) => Promise<OfflineHealthRead>;
+}): OfflineCommandState => {
   const registration = useRegistrationContext();
   const { requestAccount } = registration;
   const contextKey = registration.result.ok
     ? registration.result.context.key
     : null;
-  const contextKeyRef = useRef(contextKey);
-  contextKeyRef.current = contextKey;
 
   useEffect(() => {
     if (contextKey) void requestAccount();
@@ -187,139 +120,29 @@ const useOfflineCommand = (): OfflineCommandState => {
     account: registration.account,
   });
 
-  // The command the page shows now and the one whose copy counts, read when
-  // the checks of a copy or Next click are in (the owner may have changed an
-  // input meanwhile).
-  const shownRef = useRef<string | null>(null);
-  const show = useCallback((key: string | null) => {
-    shownRef.current = key;
-  }, []);
-  const [copied, setCopiedState] = useState<string | null>(null);
-  const copiedRef = useRef<string | null>(null);
-  const setCopied = useCallback((key: string | null) => {
-    copiedRef.current = key;
-    setCopiedState(key);
-  }, []);
-  const [notice, setNotice] = useState<string | null>(null);
-  useEffect(() => setNotice(null), [contextKey]);
-  // only the latest click of each kind updates the page
-  const copyClicks = useRef(0);
-  const nextClicks = useRef(0);
-
-  const result = registration.result;
-  /**
-   * The checks for one click and the decision on them. The account is read
-   * first, and the further check is asked for only once that read is in:
-   * the account read can take longer than a further reply stays current, so
-   * the reply is as new as it can be when the click takes effect, and the
-   * decision measures its age at that moment. When the account read or the
-   * page already rules the click out, no further check is asked for.
-   */
-  const decideClick = useCallback(
-    async (
-      effect: "copy" | "next",
-      target: OfflineCommandTarget,
-      command: string,
-      further?: FurtherCheck,
-    ): Promise<{
-      decision: OfflineStepDecision;
-      checked?: FurtherCheckResult;
-    }> => {
-      const account: AccountReadResult = result.ok
-        ? await readRegistrationAccount(result.context, {
-            isCurrent: (c) => contextKeyRef.current === c.key,
-          }).catch(() => ({ ok: false, reason: "unavailable" }) as const)
-        : { ok: false, reason: "context-changed" };
-      const decide = (ready: boolean | FurtherCheckResult, effectAt?: number) =>
-        decideOfflineStep({
-          effect,
-          started: { target, command },
-          shownNow: shownRef.current,
-          copiedNow: copiedRef.current,
-          account,
-          ready,
-          effectAt,
-        });
-      const first = decide(true);
-      if (first.action === "hold" || !further) return { decision: first };
-      const checked = await further
-        .run()
-        .catch(() => ({ passed: false, receivedAt: performance.now() }));
-      return { decision: decide(checked, performance.now()), checked };
-    },
-    [result],
+  // what the copier reads when a click's checks are in or its write has
+  // taken effect: the page as it is then
+  const resultRef = useRef(registration.result);
+  resultRef.current = registration.result;
+  const readHealthRef = useRef(readHealth);
+  readHealthRef.current = readHealth;
+  const requestAccountRef = useRef(requestAccount);
+  requestAccountRef.current = requestAccount;
+  const [, setCopyState] = useState(initialOfflineCopyState);
+  const [copier] = useState(() =>
+    createOfflineCopier({
+      registration: () => resultRef.current,
+      readAccount: readRegistrationAccount,
+      readHealth: (shown) => readHealthRef.current(shown),
+      browser: () => globalThis,
+      refreshAccount: () => void requestAccountRef.current(),
+      changed: setCopyState,
+    }),
   );
-  const copy = useCallback(
-    async (
-      target: OfflineCommandTarget,
-      command: string,
-      further?: FurtherCheck,
-    ) => {
-      if (!result.ok || result.context.key !== target.contextKey) return;
-      const click = ++copyClicks.current;
-      const key = offlineCommandKey(target, command);
-      let checked: FurtherCheckResult | undefined;
-      const decided = decideClick("copy", target, command, further).then(
-        (r) => {
-          checked = r.checked;
-          return r.decision;
-        },
-      );
-      const written = await writeClipboard(
-        decided.then((d) => (d.action === "go" ? d.text : null)),
-        () =>
-          shownRef.current === key &&
-          (checked === undefined ||
-            isFurtherCheckCurrent(checked, performance.now())),
-      );
-      const d = await decided;
-      if (click !== copyClicks.current) return;
-      if (d.action === "go" && written) {
-        setCopied(key);
-        setNotice(null);
-        return;
-      }
-      setCopied(null);
-      if (d.action === "go") {
-        // the browser refused the write
-        setNotice(noticeFor("unavailable", "copy"));
-        void requestAccount();
-        return;
-      }
-      if (d.reason === "aged") further?.aged();
-      setNotice(noticeFor(d.reason, "copy"));
-      if (readsAccountAgain(d.reason)) void requestAccount();
-    },
-    [result, decideClick, requestAccount, setCopied],
-  );
-  const next = useCallback(
-    async (
-      target: OfflineCommandTarget,
-      command: string,
-      further?: FurtherCheck,
-    ) => {
-      if (!result.ok || result.context.key !== target.contextKey) return false;
-      const click = ++nextClicks.current;
-      const { decision: d } = await decideClick(
-        "next",
-        target,
-        command,
-        further,
-      );
-      if (click !== nextClicks.current) return false;
-      if (d.action === "go") {
-        setNotice(null);
-        return true;
-      }
-      if (d.reason === "aged") further?.aged();
-      setNotice(noticeFor(d.reason, "next"));
-      if (readsAccountAgain(d.reason)) void requestAccount();
-      return false;
-    },
-    [result, decideClick, requestAccount],
-  );
+  const view = copier.view(operators);
   const retry = useCallback(() => void requestAccount(), [requestAccount]);
 
+  const result = registration.result;
   const kind: OfflineCommandState["kind"] =
     !result.ok || result.context.mode === "hold"
       ? null
@@ -330,12 +153,16 @@ const useOfflineCommand = (): OfflineCommandState => {
   return {
     resolved,
     kind,
-    copiedKey: copied,
-    notice,
-    copy,
-    next,
-    show,
+    copiedKey: view.copiedKey,
+    notice: view.notice,
+    stale: view.stale,
+    health: view.health,
+    copy: copier.copy,
+    next: copier.next,
+    show: copier.show,
     retry,
+    removeStale: copier.removeStale,
+    retryHealth: copier.retryHealth,
   };
 };
 
@@ -402,15 +229,26 @@ export const DistributeOffline: FC = () => {
 
   const isNew = selectedOption === "new";
 
-  const offline = useOfflineCommand();
-  const isPop = offline.kind === "pop";
-
   const selectedOperators = useSelectedOperatorIds();
   const operators = useOperators(selectedOperators);
   const shownOperators = operators.data ?? [];
   const health = useOperatorsDKGHealth(shownOperators, {
     enabled: isNew,
   });
+
+  // The health reply above may be old by the time the owner copies the proof
+  // ceremony command or goes on with Next. Both therefore ask the health
+  // service again for exactly the operators in the command, once the click's
+  // account read is in, and act only when that reply is healthy for all of
+  // them and still current when the clipboard write has taken effect or the
+  // page moves on. When the service gives no reply, or the reply is no longer
+  // current by then, the command waits behind a notice with Retry (the form
+  // keeps what was entered).
+  const offline = useOfflineCommand({
+    operators: shownOperators,
+    readHealth: health.readFresh,
+  });
+  const isPop = offline.kind === "pop";
   const hasOutdatedOperator = health.data?.some(({ isOutdated }) => isOutdated);
   const isAllOperatorsAreOutdated =
     health.data?.every(({ isOutdated }) => isOutdated) || false;
@@ -439,50 +277,7 @@ export const DistributeOffline: FC = () => {
   const popChecking =
     isPop && (operators.isLoading || health.isLoading || health.isFetching);
 
-  // The health reply above may be old by the time the owner copies the proof
-  // ceremony command or goes on with Next. Both therefore ask the health
-  // service again for exactly the operators in the command, once the click's
-  // account read is in, and act only when that reply is healthy for all of
-  // them and still current when the clipboard is written or the page moves
-  // on. When the service gives no reply, or the reply is no longer current by
-  // then, the command waits behind a notice with Retry (the form keeps what
-  // was entered).
-  const operatorsKey = JSON.stringify(
-    shownOperators.map(({ id, dkg_address }) => [id, dkg_address]),
-  );
-  const [healthHold, setHealthHold] = useState<{
-    operatorsKey: string;
-    checking: boolean;
-    at: "copy" | "next";
-  } | null>(null);
-  const held = healthHold?.operatorsKey === operatorsKey ? healthHold : null;
-  const confirmOperatorsNow = (at: "copy" | "next"): FurtherCheck => ({
-    run: async () => {
-      const fresh = await health.readFresh(shownOperators);
-      if (!fresh.ok) {
-        setHealthHold({ operatorsKey, checking: false, at });
-        return { passed: false, receivedAt: performance.now() };
-      }
-      return {
-        passed: checkPopDkgOperators(shownOperators, fresh.reply).ok,
-        receivedAt: fresh.receivedAt,
-      };
-    },
-    aged: () => setHealthHold({ operatorsKey, checking: false, at }),
-  });
-  const retryOperatorsCheck = async () => {
-    const at = held?.at ?? "copy";
-    setHealthHold({ operatorsKey, checking: true, at });
-    const fresh = await health.readFresh(shownOperators);
-    setHealthHold(fresh.ok ? null : { operatorsKey, checking: false, at });
-  };
-  const popOffline: OfflineCommandState = {
-    ...offline,
-    copy: (target, command) =>
-      offline.copy(target, command, confirmOperatorsNow("copy")),
-    next: (target, command) =>
-      offline.next(target, command, confirmOperatorsNow("next")),
-  };
+  const held = offline.health;
 
   // While the account is read again, the instructions stay on the page (with
   // what the owner entered) and only the command waits for the read.
@@ -581,7 +376,7 @@ export const DistributeOffline: FC = () => {
       <DockerInstructions
         isOutdatedOperators={false}
         operators={shownOperators}
-        offline={popOffline}
+        offline={offline}
         target={held ? null : dkgTarget}
         pending={
           !held ? (
@@ -590,22 +385,20 @@ export const DistributeOffline: FC = () => {
             <Text variant="body-2-medium">
               Checking the selected operators&apos; DKG nodes…
             </Text>
-          ) : (
+          ) : held.text ? (
             <Alert variant="error">
               <AlertDescription className="flex items-center justify-between gap-4">
-                {held.at === "copy"
-                  ? "We could not check the selected operators' DKG nodes, so nothing was copied. Try again in a moment."
-                  : "We could not check the selected operators' DKG nodes, so you cannot continue yet. Try again in a moment."}
+                {held.text}
                 <Button
                   size="sm"
                   variant="secondary"
-                  onClick={() => void retryOperatorsCheck()}
+                  onClick={() => void offline.retryHealth(shownOperators)}
                 >
                   Retry
                 </Button>
               </AlertDescription>
             </Alert>
-          )
+          ) : null
         }
       />
     );
@@ -635,6 +428,20 @@ export const DistributeOffline: FC = () => {
             isLoading={health.isLoading}
           />
         </div>
+        {offline.stale && (
+          <Alert variant="error">
+            <AlertDescription className="flex items-center justify-between gap-4">
+              {offline.stale}
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={offline.removeStale}
+              >
+                Retry
+              </Button>
+            </AlertDescription>
+          </Alert>
+        )}
         {isNew && renderDkg()}
         {selectedOption === "existing" &&
           (offline.resolved.ok ? (

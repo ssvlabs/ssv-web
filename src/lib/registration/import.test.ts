@@ -2382,7 +2382,7 @@ describe("selection of the validators to register", () => {
                 ok: true,
                 keyshares: {
                   ...syntheticFile(vs, context),
-                  digest: s.file.digest,
+                  digest: (s.file as { digest: string }).digest,
                 },
                 registered: Object.fromEntries(
                   vs.map((v, i) => [

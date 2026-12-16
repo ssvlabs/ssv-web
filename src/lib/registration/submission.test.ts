@@ -1,0 +1,2683 @@
+/**
+ * Submitting a validator registration once, and reporting only what was
+ * observed about it.
+ *
+ * Expected values come from outside the code under test:
+ * - the reviewed deployment addresses and the build configuration in the
+ *   deployment workflow, read from the file,
+ * - the node's fork schedule (proofs from the start of Hoodi epoch 143616,
+ *   registrations held two epochs before it) and its share layouts: a 96-byte
+ *   signature followed, per operator, by a 48-byte share public key and a
+ *   256-byte encrypted key, plus a 96-byte proof per operator with proofs,
+ * - the registration limits per transaction with proofs: 65, 40, 28 and 20
+ *   validators for 4, 7, 10 and 13 operators,
+ * - the registry's own interface (the committed contract interface) for the
+ *   two registration calls and their argument order,
+ * - keyshares files written by the released SDK's writer, imported and
+ *   selected by the existing import and selection code, whose output is the
+ *   input here.
+ *
+ * The new modules are imported dynamically, so that every case fails on its
+ * own where they are missing.
+ */
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  createShares as releaseCreateShares,
+  KeyShares as ReleaseKeyShares,
+} from "ssv-sdk-hoodi/keys";
+import {
+  decodeFunctionData,
+  encodeFunctionData,
+  encodePacked,
+  getAddress,
+  keccak256,
+  type Address,
+  type Hex,
+} from "viem";
+import { SetterABI } from "@/lib/abi/setter";
+
+import type * as ContextExports from "./context";
+import type * as ImportExports from "./import";
+import type * as SelectionExports from "./selection";
+import type * as SubmitExports from "./submit";
+import type * as SessionExports from "./submit-session";
+
+type ContextModule = typeof ContextExports;
+type ImportModule = typeof ImportExports;
+type SelectionModule = typeof SelectionExports;
+type SubmitModule = typeof SubmitExports;
+type SessionModule = typeof SessionExports;
+type RegistrationContext = ContextExports.RegistrationContext;
+type SubmissionIntent = SubmitExports.SubmissionIntent;
+type FreshReads = SubmitExports.FreshReads;
+type FinalCheckIo = SubmitExports.FinalCheckIo;
+type Attempt = SessionExports.Attempt;
+type SentReceipt = SessionExports.SentReceipt;
+
+vi.mock("@/lib/utils/os", () => ({
+  OSName: "macOS",
+  isWindows: false,
+  isMac: true,
+  isLinux: false,
+  getOSName: () => "mac",
+}));
+vi.mock("@/wagmi/config", () => ({
+  config: {
+    chains: [
+      { id: 1, name: "Ethereum" },
+      { id: 560048, name: "Hoodi" },
+    ],
+  },
+}));
+vi.mock("@/lib/contract-interactions/hooks/query-options", () => ({
+  fetchIsAddressWhitelistedInWhitelistingContract: () => undefined,
+}));
+
+const repoFile = (relative: string) =>
+  fileURLToPath(new URL(`../../../${relative}`, import.meta.url));
+
+// ---------------------------------------------------------------------------
+// Independent expectations
+// ---------------------------------------------------------------------------
+
+const SEED = 560048;
+const HOODI_CHAIN_ID = 560048;
+const PROD_REGISTRY = "0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2";
+const STAGE_REGISTRY = "0xA1563c18f5d95E82c5BA0512416722EA8243Ae27";
+
+const HOODI_GENESIS = 1742213400;
+const SECONDS_PER_EPOCH = 32 * 12;
+const ACTIVATION = HOODI_GENESIS + 143616 * SECONDS_PER_EPOCH;
+const HOLD_START = ACTIVATION - 2 * SECONDS_PER_EPOCH;
+
+const SIGNATURE_BYTES = 96;
+const LEGACY_SHARE_BYTES = 48 + 256;
+const PROOF_SHARE_BYTES = 48 + 256 + 96;
+const legacyLength = (n: number) => SIGNATURE_BYTES + LEGACY_SHARE_BYTES * n;
+const proofLength = (n: number) => SIGNATURE_BYTES + PROOF_SHARE_BYTES * n;
+
+const OPERATOR_COUNTS = [4, 7, 10, 13] as const;
+const PROOF_CAPS: Record<number, number> = { 4: 65, 7: 40, 10: 28, 13: 20 };
+
+const OWNER_A = getAddress("0x1111111111111111111111111111111111111111");
+const OWNER_B = getAddress("0x2222222222222222222222222222222222222222");
+
+/** Words that would tell the owner the validator was accepted or is running. */
+const ACCEPTANCE_CLAIM =
+  /notified|instantly|accepted|is active|are active|is running|started your validator|validator operation|now operat|successfully registered|registration (is )?complete/i;
+/** What raw diagnostic data looks like: long hex, call data, stack frames. */
+const RAW_DIAGNOSTIC =
+  /0x[0-9a-fA-F]{67,}|Request Arguments|Contract Call|data: 0x|at [\w$.]+ \(|Details:|Version: viem/;
+
+type Entry = {
+  networkId: number;
+  api: string;
+  apiVersion: string;
+  apiNetwork: string;
+  setterContractAddress?: string;
+  getterContractAddress?: string;
+  [key: string]: unknown;
+};
+
+/** The network arrays the deployment workflow builds for production and stage. */
+const readWorkflowNetworks = () => {
+  const text = readFileSync(repoFile(".github/workflows/build_deploy.yml"), {
+    encoding: "utf8",
+  });
+  const variable = (name: string) => {
+    const match = text.match(new RegExp(`${name}:\\s*"(0x[0-9a-fA-F]{40})"`));
+    if (!match) throw new Error(`workflow variable ${name} not found`);
+    return match[1];
+  };
+  const substitute = (json: string) =>
+    json
+      .replace(/\$\{\{\s*env\.(\w+)\s*\}\}/g, (_, name: string) =>
+        variable(name),
+      )
+      .replace(/\$\{\{[^}]*\}\}/g, "placeholder");
+  const prodBlock = text.match(/PROD_SSV_NETWORKS: >\n([\s\S]*?\])\n/);
+  if (!prodBlock) throw new Error("production network array not found");
+  const prod = JSON.parse(
+    substitute(prodBlock[1].replace(/\\"/g, '"').replace(/\s+/g, " ")),
+  ) as Entry[];
+  const stageLine = text.match(/STAGE_SSV_NETWORKS=(\[.*\])' >> \$GITHUB_ENV/);
+  if (!stageLine) throw new Error("stage network array not found");
+  const stage = JSON.parse(substitute(stageLine[1])) as Entry[];
+  return { prod, stage };
+};
+
+const workflow = readWorkflowNetworks();
+const PROD_HOODI = workflow.prod.find((n) => n.networkId === HOODI_CHAIN_ID)!;
+const STAGE_HOODI = workflow.stage.find((n) => n.networkId === HOODI_CHAIN_ID)!;
+
+const DEPLOYMENTS = {
+  hoodi: { entry: PROD_HOODI, registry: PROD_REGISTRY },
+  "hoodi-stage": { entry: STAGE_HOODI, registry: STAGE_REGISTRY },
+} as const;
+type DeploymentName = keyof typeof DEPLOYMENTS;
+
+const CLOCKS = {
+  legacy: { head: HOLD_START - 400, finalized: HOLD_START - 1200 },
+  hold: { head: HOLD_START + 10, finalized: HOLD_START - 800 },
+  pop: { head: ACTIVATION + 900, finalized: ACTIVATION },
+} as const;
+type Clock = keyof typeof CLOCKS;
+
+const observation = (headTimestamp: number, finalizedTimestamp: number) => ({
+  chainId: HOODI_CHAIN_ID,
+  headNumber: BigInt(headTimestamp - HOODI_GENESIS) / 12n,
+  headTimestamp,
+  finalizedNumber: BigInt(finalizedTimestamp - HOODI_GENESIS) / 12n,
+  finalizedTimestamp,
+});
+
+/** Deterministic pseudo-random numbers from the sweep seed (mulberry32). */
+const rng = (seed: number) => {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+};
+
+const utf8 = (text: string) => new TextEncoder().encode(text);
+const sha = (text: string) => createHash("sha256").update(text).digest("hex");
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+/** The cluster identity the registry derives: owner and ascending operators. */
+const clusterHashOf = (owner: Address, operatorIds: readonly number[]) =>
+  keccak256(
+    encodePacked(
+      ["address", "uint256[]"],
+      [owner, [...operatorIds].sort((a, b) => a - b).map(BigInt)],
+    ),
+  );
+
+/** A new cluster as the registry expects it in a first registration. */
+const NEW_CLUSTER = {
+  validatorCount: 0,
+  networkFeeIndex: 0n,
+  index: 0n,
+  active: true,
+  balance: 0n,
+};
+
+// ---------------------------------------------------------------------------
+// Disposable keys and files written by the released writer
+// ---------------------------------------------------------------------------
+
+const OPERATOR_IDS = [11, 25, 37, 42, 58, 63, 71, 86, 94, 103, 117, 129, 136];
+const rsaPool = OPERATOR_IDS.map(() =>
+  generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: "pkcs1", format: "pem" },
+    privateKeyEncoding: { type: "pkcs1", format: "pem" },
+  }),
+);
+const OPERATOR_KEYS = rsaPool.map((k) =>
+  Buffer.from(k.publicKey).toString("base64"),
+);
+const operatorsFor = (count: number) =>
+  OPERATOR_IDS.slice(0, count).map((id, i) => ({
+    id,
+    operatorKey: OPERATOR_KEYS[i],
+  }));
+const idsFor = (count: number) => OPERATOR_IDS.slice(0, count);
+const apiOperatorsFor = (count: number) =>
+  operatorsFor(count).map((o) => ({
+    id: o.id,
+    public_key: o.operatorKey,
+    is_deleted: false,
+    validators_count: 0,
+    is_private: false,
+  }));
+
+const validatorSecret = (label: string) => {
+  const secret = createHash("sha256")
+    .update(`${SEED}:validator:${label}`)
+    .digest();
+  secret[0] &= 0x3f;
+  return `0x${secret.toString("hex")}`;
+};
+
+type FileItem = {
+  data: Record<string, unknown>;
+  payload: { publicKey: string; operatorIds: number[]; sharesData: string };
+};
+type KeysharesFile = { version: string; createdAt: string; shares: FileItem[] };
+
+const created = new Map<string, FileItem>();
+const releaseItem = async (
+  label: string,
+  network: DeploymentName,
+  count: number,
+  nonce: number,
+  owner: Address = OWNER_A,
+): Promise<FileItem> => {
+  const key = `${label}|${network}|${count}|${nonce}|${owner}`;
+  const known = created.get(key);
+  if (known) return structuredClone(known);
+  const item = await releaseCreateShares({
+    validatorSecretKey: validatorSecret(label),
+    operators: operatorsFor(count),
+    ownerAddress: owner,
+    nonce,
+    network,
+  });
+  const file = JSON.parse(
+    new ReleaseKeyShares([item]).toJson(),
+  ) as KeysharesFile;
+  created.set(key, file.shares[0]);
+  return structuredClone(file.shares[0]);
+};
+
+const releaseFile = async (
+  prefix: string,
+  network: DeploymentName,
+  count: number,
+  first: number,
+  validators: number,
+  owner: Address = OWNER_A,
+): Promise<KeysharesFile> => {
+  const items = await Promise.all(
+    Array.from({ length: validators }, (_, i) =>
+      releaseCreateShares({
+        validatorSecretKey: validatorSecret(`${prefix}-${i}`),
+        operators: operatorsFor(count),
+        ownerAddress: owner,
+        nonce: first + i,
+        network,
+      }),
+    ),
+  );
+  return JSON.parse(new ReleaseKeyShares(items).toJson()) as KeysharesFile;
+};
+
+const bytesOf = (content: unknown) => utf8(JSON.stringify(content, null, 2));
+
+/** Shares data of the right length and layout, for cases that need no proof. */
+const syntheticShares = (label: string, count: number, proofs = true) => {
+  const length = proofs ? proofLength(count) : legacyLength(count);
+  let hex = "";
+  let i = 0;
+  while (hex.length < length * 2) hex += sha(`${label}:${i++}`);
+  return `0x${hex.slice(0, length * 2)}`;
+};
+const syntheticKey = (label: string) =>
+  `0x${(sha(`pk:${label}`) + sha(`pk2:${label}`)).slice(0, 96)}`;
+
+// ---------------------------------------------------------------------------
+// Modules
+// ---------------------------------------------------------------------------
+
+let ctx: ContextModule;
+let imp: ImportModule;
+let sel: SelectionModule;
+let sub: SubmitModule;
+let ses: SessionModule;
+const loadAll = async () => {
+  ctx = await import("@/lib/registration/context");
+  imp = await import("@/lib/registration/import");
+  sel = await import("@/lib/registration/selection");
+  sub = await import("@/lib/registration/submit");
+  ses = await import("@/lib/registration/submit-session");
+};
+
+const contextResult = (
+  network: DeploymentName,
+  clock: Clock = "pop",
+  owner: Address = OWNER_A,
+) => {
+  const o = observation(CLOCKS[clock].head, CLOCKS[clock].finalized);
+  return ctx.createRegistrationContext({
+    entry: DEPLOYMENTS[network].entry,
+    walletChainId: HOODI_CHAIN_ID,
+    owner,
+    isConnected: true,
+    observation: o,
+    chainReadFailed: false,
+    hostNow: o.headTimestamp + 5,
+  });
+};
+const contextFor = (
+  network: DeploymentName,
+  clock: Clock = "pop",
+  owner: Address = OWNER_A,
+): RegistrationContext => {
+  const result = contextResult(network, clock, owner);
+  if (!result.ok) throw new Error(`context blocked: ${result.reason}`);
+  return result.context;
+};
+
+/**
+ * What Next hands on for a file with proofs: the existing import, its page
+ * model and its Next, with the operators' records and lookups answered.
+ */
+const importSelection = async (
+  context: RegistrationContext,
+  content: KeysharesFile,
+  accountNonce: number,
+  options: {
+    registered?: readonly string[];
+    pageOperators?: readonly number[];
+    count?: number;
+  } = {},
+) => {
+  const bytes = bytesOf(content);
+  const count = content.shares[0].payload.operatorIds.length;
+  const registered = new Set(
+    (options.registered ?? []).map((k) => k.toLowerCase()),
+  );
+  const pageOperators = [...(options.pageOperators ?? [])];
+  const outcome = await imp.runProofImport(
+    bytes,
+    { context, operatorIds: pageOperators },
+    {
+      readOperators: async () => ({
+        ok: true,
+        operators: apiOperatorsFor(count),
+      }),
+      readRegistration: async (publicKey) => ({
+        ok: true,
+        registered: registered.has(publicKey.toLowerCase()),
+      }),
+      isCurrent: () => true,
+    },
+  );
+  if (!outcome.ok) throw new Error(`import refused: ${outcome.reason}`);
+  const digest = imp.keysharesDigest(bytes);
+  const runKey = imp.importRunKey(digest, context.key, pageOperators);
+  let state = imp.importReducer(imp.initialImportState, {
+    type: "file-selected",
+    token: 1,
+  });
+  state = imp.importReducer(state, { type: "file-read", token: 1, bytes });
+  state = imp.importReducer(state, {
+    type: "run-started",
+    runId: 1,
+    key: runKey,
+  });
+  state = imp.importReducer(state, {
+    type: "run-finished",
+    runId: 1,
+    key: runKey,
+    outcome,
+  });
+  if (options.count !== undefined)
+    state = imp.importReducer(state, {
+      type: "choose",
+      key: sel.selectionKey(runKey, accountNonce),
+      count: options.count,
+    });
+  const model = sel.proofImportModel({
+    registration: {
+      result: { ok: true, context },
+      account: {
+        status: "ready",
+        contextKey: context.key,
+        nonce: accountNonce,
+        exists: true,
+      },
+      ready: { context, nonce: accountNonce, exists: true },
+    },
+    operatorIds: pageOperators,
+    state,
+    capacity: {
+      status: "ok",
+      maxAddable: 3000,
+      permissioned: false,
+      deleted: false,
+      exceeded: false,
+    },
+  });
+  const decision = sel.decideImportNext(model, model, digest);
+  if (!decision.ok) throw new Error(`next refused: ${decision.reason}`);
+  return { bytes, digest, wizard: sel.importNextState(decision) };
+};
+
+type Wizard = {
+  shares: { publicKey: string; operatorIds: number[]; sharesData: string }[];
+  sharesBinding: unknown;
+  sharesImport: unknown;
+  selectedValidatorsCount: number;
+};
+
+const intentInputOf = (
+  wizard: Wizard,
+  operatorIds: readonly number[],
+  extra: Partial<{ depositAmount: bigint; inCluster: boolean }> = {},
+) =>
+  ({
+    shares: wizard.shares,
+    sharesBinding: wizard.sharesBinding,
+    sharesImport: wizard.sharesImport,
+    selectedValidatorsCount: wizard.selectedValidatorsCount,
+    operatorIds: [...operatorIds],
+    depositAmount: extra.depositAmount ?? 10n ** 18n,
+    inCluster: extra.inCluster ?? false,
+  }) as SubmitExports.IntentInput;
+
+const intentOf = (
+  wizard: Wizard,
+  operatorIds: readonly number[],
+  extra: Partial<{ depositAmount: bigint; inCluster: boolean }> = {},
+): SubmissionIntent => {
+  const result = sub.submissionIntent(
+    intentInputOf(wizard, operatorIds, extra),
+  );
+  if (!result.ok) throw new Error(`intent refused: ${result.reason}`);
+  return result.intent;
+};
+
+/** Shares made in the browser and bound to their context and nonce. */
+const generatedWizard = (
+  context: RegistrationContext,
+  nonce: number,
+  payload: { publicKey: string; operatorIds: number[]; sharesData: string },
+  mode: "legacy" | "pop" = "pop",
+): Wizard => ({
+  shares: [payload],
+  sharesBinding: Object.freeze({
+    context,
+    mode,
+    nonce,
+    publicKey: payload.publicKey,
+    operatorIds: Object.freeze([...payload.operatorIds]),
+    sharesData: payload.sharesData,
+  }),
+  sharesImport: null,
+  selectedValidatorsCount: 0,
+});
+
+/** The request the registry expects, written from its interface. */
+const expectedCall = (
+  validators: readonly { publicKey: string; sharesData: string }[],
+  operatorIds: readonly number[],
+  cluster: typeof NEW_CLUSTER,
+) => {
+  const ids = [...operatorIds].sort((a, b) => a - b).map(BigInt);
+  return validators.length === 1
+    ? encodeFunctionData({
+        abi: SetterABI,
+        functionName: "registerValidator",
+        args: [
+          validators[0].publicKey as Hex,
+          ids,
+          validators[0].sharesData as Hex,
+          cluster,
+        ],
+      })
+    : encodeFunctionData({
+        abi: SetterABI,
+        functionName: "bulkRegisterValidator",
+        args: [
+          validators.map((v) => v.publicKey as Hex),
+          ids,
+          validators.map((v) => v.sharesData as Hex),
+          cluster,
+        ],
+      });
+};
+
+/** The request a decision hands to the wallet, encoded by the interface. */
+const encodedRequest = (request: SubmitExports.WalletRequest) =>
+  request.functionName === "registerValidator"
+    ? encodeFunctionData({
+        abi: SetterABI,
+        functionName: "registerValidator",
+        args: [
+          request.args.publicKey,
+          request.args.operatorIds,
+          request.args.sharesData,
+          request.args.cluster,
+        ],
+      })
+    : encodeFunctionData({
+        abi: SetterABI,
+        functionName: "bulkRegisterValidator",
+        args: [
+          request.args.publicKeys,
+          request.args.operatorIds,
+          request.args.sharesData,
+          request.args.cluster,
+        ],
+      });
+
+// ---------------------------------------------------------------------------
+// A controllable world for the final check
+// ---------------------------------------------------------------------------
+
+type ClusterAnswer =
+  | "unavailable"
+  | "malformed"
+  | null
+  | {
+      ownerAddress: string;
+      operators: { id: number }[];
+      validatorCount: number;
+      networkFeeIndex: string;
+      index: string;
+      balance: string;
+      ethBalance?: string;
+      migrated?: boolean;
+      active: boolean;
+    };
+
+interface World {
+  deployment: DeploymentName;
+  clock: Clock;
+  wallet: { address: Address; chainId: number; isConnected: boolean };
+  target: string;
+  chain: "ok" | "unavailable" | "lagging" | "other-chain" | "stalled";
+  nonce: number;
+  account: "ok" | "unavailable" | "malformed" | "other-owner" | "throws";
+  registered: Set<string>;
+  lookupFail: Map<string, "unavailable" | "malformed" | "mismatch" | "throws">;
+  cluster: ClusterAnswer;
+  capacity: SelectionExports.Capacity | "throws";
+  fileBytes: Uint8Array | null;
+  intentNow: () => SubmitExports.IntentResult;
+  pageCluster: typeof NEW_CLUSTER;
+  /** Runs once, while the reads of a click are outstanding. */
+  duringReads: (() => void) | null;
+  calls: { read: string; contextKey: string | null }[];
+}
+
+const worldFor = (
+  deployment: DeploymentName,
+  intent: SubmissionIntent,
+  fileBytes: Uint8Array | null,
+  nonce: number,
+): World => ({
+  deployment,
+  clock: "pop",
+  wallet: { address: OWNER_A, chainId: HOODI_CHAIN_ID, isConnected: true },
+  target: DEPLOYMENTS[deployment].registry,
+  chain: "ok",
+  nonce,
+  account: "ok",
+  registered: new Set(),
+  lookupFail: new Map(),
+  cluster: null,
+  capacity: {
+    status: "ok",
+    maxAddable: 3000,
+    permissioned: false,
+    deleted: false,
+    exceeded: false,
+  },
+  fileBytes,
+  intentNow: () => ({ ok: true, intent }),
+  pageCluster: NEW_CLUSTER,
+  duringReads: null,
+  calls: [],
+});
+
+const ioFor = (world: World): FinalCheckIo => {
+  const during = async () => {
+    await tick();
+    const hook = world.duringReads;
+    world.duringReads = null;
+    hook?.();
+    await tick();
+  };
+  return {
+    intent: () => world.intentNow(),
+    wallet: () => ({ ...world.wallet }),
+    entry: () => DEPLOYMENTS[world.deployment].entry,
+    target: () => world.target,
+    hostNow: () =>
+      CLOCKS[world.clock].head + (world.chain === "stalled" ? 600 : 5),
+    readChain: async () => {
+      world.calls.push({ read: "chain", contextKey: null });
+      await during();
+      if (world.chain === "unavailable")
+        return { ok: false, reason: "unavailable" };
+      const c = CLOCKS[world.chain === "lagging" ? "hold" : world.clock];
+      const o = observation(c.head, c.finalized);
+      return {
+        ok: true,
+        observation: world.chain === "other-chain" ? { ...o, chainId: 1 } : o,
+      };
+    },
+    readAccount: async (context) => {
+      world.calls.push({ read: "account", contextKey: context.key });
+      await during();
+      if (world.account === "throws") throw new Error("network down");
+      if (world.account === "unavailable")
+        return { ok: false, reason: "unavailable" };
+      if (world.account === "malformed")
+        return { ok: false, reason: "malformed" };
+      if (world.account === "other-owner")
+        return { ok: false, reason: "owner-mismatch" };
+      return {
+        ok: true,
+        contextKey: context.key,
+        owner: context.owner,
+        nonce: world.nonce,
+        exists: true,
+      };
+    },
+    readRegistration: async (context, publicKey) => {
+      world.calls.push({
+        read: `lookup ${publicKey}`,
+        contextKey: context.key,
+      });
+      await during();
+      const fail = world.lookupFail.get(publicKey.toLowerCase());
+      if (fail === "throws") throw new Error("lookup down");
+      if (fail) return { ok: false, reason: fail };
+      return {
+        ok: true,
+        registered: world.registered.has(publicKey.toLowerCase()),
+      };
+    },
+    readCluster: async (context, clusterHash) => {
+      world.calls.push({
+        read: `cluster ${clusterHash}`,
+        contextKey: context.key,
+      });
+      await during();
+      if (world.cluster === "unavailable")
+        return { ok: false, reason: "unavailable" };
+      if (world.cluster === "malformed")
+        return { ok: false, reason: "malformed" };
+      return { ok: true, cluster: world.cluster };
+    },
+    readCapacity: async (context, operatorIds) => {
+      world.calls.push({
+        read: `capacity ${operatorIds.join(",")}`,
+        contextKey: context.key,
+      });
+      await during();
+      if (world.capacity === "throws") throw new Error("capacity down");
+      return world.capacity;
+    },
+    readKeyshares: async () => {
+      world.calls.push({ read: "file", contextKey: null });
+      await during();
+      const bytes = world.fileBytes;
+      return sub.readSubmissionFile(
+        bytes
+          ? {
+              arrayBuffer: async () =>
+                bytes.buffer.slice(
+                  bytes.byteOffset,
+                  bytes.byteOffset + bytes.byteLength,
+                ) as ArrayBuffer,
+            }
+          : null,
+      );
+    },
+    pageCluster: () => world.pageCluster,
+  };
+};
+
+const freshFor = (
+  world: World,
+  intent: SubmissionIntent,
+): Promise<FreshReads> => {
+  // the reads of one click, gathered the way the final check gathers them
+  const io = ioFor(world);
+  return (async () => {
+    const chain = await io.readChain();
+    const context = ctx.createRegistrationContext({
+      entry: io.entry(),
+      walletChainId: world.wallet.chainId,
+      owner: world.wallet.address,
+      isConnected: world.wallet.isConnected,
+      observation: chain.ok ? chain.observation : undefined,
+      chainReadFailed: !chain.ok,
+      hostNow: io.hostNow(),
+    });
+    if (!context.ok) return { context, target: io.target() };
+    const c = context.context;
+    const registered: Record<string, ImportExports.RegistrationLookup> = {};
+    for (const v of intent.validators)
+      registered[v.publicKey] = await io
+        .readRegistration(c, v.publicKey, () => true)
+        .catch(() => ({ ok: false, reason: "unavailable" }) as const);
+    return {
+      context,
+      target: io.target(),
+      account: await io
+        .readAccount(c, () => true)
+        .catch(() => ({ ok: false, reason: "unavailable" }) as const),
+      registered,
+      cluster: await io.readCluster(
+        c,
+        clusterHashOf(c.owner, intent.operatorIds),
+      ),
+      capacity: (await io
+        .readCapacity(c, intent.operatorIds)
+        .catch(
+          () => ({ status: "failed" }) as const,
+        )) as SelectionExports.Capacity,
+      fileRead:
+        intent.source === "import" ? await io.readKeyshares() : undefined,
+    };
+  })();
+};
+
+// ---------------------------------------------------------------------------
+// Fixtures shared by the groups below
+// ---------------------------------------------------------------------------
+
+type ImportCase = {
+  deployment: DeploymentName;
+  context: RegistrationContext;
+  content: KeysharesFile;
+  bytes: Uint8Array;
+  digest: string;
+  wizard: Wizard;
+  intent: SubmissionIntent;
+  nonce: number;
+  operators: number[];
+};
+
+const importCase = async (
+  deployment: DeploymentName,
+  count: number,
+  validators: number,
+  first: number,
+  options: { registered?: number[]; nonce?: number; select?: number } = {},
+): Promise<ImportCase> => {
+  const context = contextFor(deployment);
+  const content = await releaseFile(
+    `case-${count}-${validators}-${first}`,
+    deployment,
+    count,
+    first,
+    validators,
+  );
+  const nonce = options.nonce ?? first;
+  const { bytes, digest, wizard } = await importSelection(
+    context,
+    content,
+    nonce,
+    {
+      registered: (options.registered ?? []).map(
+        (i) => content.shares[i].payload.publicKey,
+      ),
+      count: options.select,
+    },
+  );
+  const w = wizard as unknown as Wizard;
+  return {
+    deployment,
+    context,
+    content,
+    bytes,
+    digest,
+    wizard: w,
+    intent: intentOf(w, idsFor(count)),
+    nonce,
+    operators: idsFor(count),
+  };
+};
+
+const decide = async (c: ImportCase, change?: (w: World) => void) => {
+  const world = worldFor(c.deployment, c.intent, c.bytes, c.nonce);
+  change?.(world);
+  return sub.decideSubmission(c.intent, await freshFor(world, c.intent));
+};
+
+const refusal = (d: SubmitExports.SubmissionDecision) =>
+  d.ok ? "sent" : d.reason;
+
+// ===========================================================================
+
+describe("what the confirmation page submits: the intent from the wizard", () => {
+  beforeAll(loadAll, 120_000);
+
+  it("takes mainnet's unchanged page and the bound page everywhere else", () => {
+    expect(sub.submissionPathFor(1)).toBe("unbound");
+    expect(sub.submissionPathFor(HOODI_CHAIN_ID)).toBe("bound");
+    expect(sub.submissionPathFor(undefined)).toBe("bound");
+  });
+
+  it("carries an imported selection with its binding: keys, bytes, nonces and operators in order", async () => {
+    const c = await importCase("hoodi", 4, 3, 65534);
+    expect(c.intent.mode).toBe("pop");
+    expect(c.intent.source).toBe("import");
+    expect(c.intent.contextKey).toBe(c.context.key);
+    expect(c.intent.owner).toBe(OWNER_A);
+    expect(c.intent.accountNonce).toBe(65534);
+    expect(c.intent.fileDigest).toBe(c.digest);
+    expect(c.intent.operatorIds).toEqual([11, 25, 37, 42]);
+    expect(c.intent.validators.map((v) => v.ownerNonce)).toEqual([
+      65534, 65535, 65536,
+    ]);
+    expect(c.intent.validators.map((v) => v.index)).toEqual([0, 1, 2]);
+    c.content.shares.forEach((item, i) => {
+      expect(c.intent.validators[i].publicKey).toBe(
+        item.payload.publicKey.toLowerCase(),
+      );
+      // the verified bytes, unchanged
+      expect(c.intent.validators[i].sharesData).toBe(item.payload.sharesData);
+      expect((item.payload.sharesData.length - 2) / 2).toBe(proofLength(4));
+    });
+  });
+
+  it("refuses shares that arrive without their binding in proof mode (Back, then Forward)", async () => {
+    const c = await importCase("hoodi", 4, 2, 70);
+    // what Back then Forward leaves: the shares and the count, no binding
+    const r = sub.submissionIntent(
+      intentInputOf({ ...c.wizard, sharesImport: null }, c.operators),
+    );
+    expect(r).toEqual({ ok: false, reason: "unbound-shares" });
+    // without a binding, the page offers no wallet request
+    const view = sub.confirmationView({
+      intent: r,
+      attempt: null,
+      context: { ok: true, context: c.context },
+    });
+    expect(view.canRegister).toBe(false);
+    expect(view.notice?.text).toMatch(/upload|select|again/i);
+  });
+
+  it("refuses a binding made for other bytes, another order, another count or other operators", async () => {
+    const c = await importCase("hoodi", 4, 3, 100);
+    const swapped = {
+      ...c.wizard,
+      shares: [c.wizard.shares[1], c.wizard.shares[0], c.wizard.shares[2]],
+    };
+    expect(sub.submissionIntent(intentInputOf(swapped, c.operators))).toEqual({
+      ok: false,
+      reason: "binding-mismatch",
+    });
+    const fewer = { ...c.wizard, shares: c.wizard.shares.slice(0, 2) };
+    expect(sub.submissionIntent(intentInputOf(fewer, c.operators))).toEqual({
+      ok: false,
+      reason: "count-mismatch",
+    });
+    const countOff = { ...c.wizard, selectedValidatorsCount: 2 };
+    expect(sub.submissionIntent(intentInputOf(countOff, c.operators))).toEqual({
+      ok: false,
+      reason: "count-mismatch",
+    });
+    // the operators the page derives must be the binding's
+    expect(
+      sub.submissionIntent(intentInputOf(c.wizard, [11, 25, 37, 58])),
+    ).toEqual({ ok: false, reason: "operators-mismatch" });
+    expect(sub.submissionIntent(intentInputOf(c.wizard, []))).toEqual({
+      ok: false,
+      reason: "operators-mismatch",
+    });
+    // both kinds of binding at once
+    const both = {
+      ...c.wizard,
+      sharesBinding: {
+        context: c.context,
+        mode: "pop",
+        nonce: 100,
+        publicKey: c.wizard.shares[0].publicKey,
+        operatorIds: c.operators,
+        sharesData: c.wizard.shares[0].sharesData,
+      },
+    };
+    expect(sub.submissionIntent(intentInputOf(both, c.operators))).toEqual({
+      ok: false,
+      reason: "binding-mismatch",
+    });
+    // a share's own operators differ from the binding's
+    const otherOps = {
+      ...c.wizard,
+      shares: c.wizard.shares.map((s, i) =>
+        i === 1 ? { ...s, operatorIds: [11, 25, 37, 58] } : s,
+      ),
+    };
+    expect(sub.submissionIntent(intentInputOf(otherOps, c.operators))).toEqual({
+      ok: false,
+      reason: "binding-mismatch",
+    });
+  });
+
+  it("refuses a binding whose validator nonces do not continue the account nonce", async () => {
+    const c = await importCase("hoodi", 4, 2, 65535);
+    const binding = c.wizard.sharesImport as SelectionExports.ImportBinding;
+    const gap = {
+      ...c.wizard,
+      sharesImport: {
+        ...binding,
+        validators: [
+          binding.validators[0],
+          { ...binding.validators[1], ownerNonce: 65537 },
+        ],
+      },
+    };
+    expect(sub.submissionIntent(intentInputOf(gap, c.operators))).toEqual({
+      ok: false,
+      reason: "nonce-order",
+    });
+    // a nonce wrapped at 65536 is not the next one
+    const wrapped = {
+      ...c.wizard,
+      sharesImport: {
+        ...binding,
+        validators: [
+          binding.validators[0],
+          { ...binding.validators[1], ownerNonce: 0 },
+        ],
+      },
+    };
+    expect(sub.submissionIntent(intentInputOf(wrapped, c.operators))).toEqual({
+      ok: false,
+      reason: "nonce-order",
+    });
+  });
+
+  it("refuses shares of the wrong layout or size for their operators", async () => {
+    const c = await importCase("hoodi", 4, 1, 5);
+    for (const sharesData of [
+      syntheticShares("x", 4, false),
+      `${c.wizard.shares[0].sharesData}00`,
+      c.wizard.shares[0].sharesData.slice(0, -2),
+      "0xzz",
+    ]) {
+      const s = { ...c.wizard.shares[0], sharesData };
+      const w = { ...c.wizard, shares: [s] };
+      const r = sub.submissionIntent(intentInputOf(w, c.operators));
+      expect(r.ok).toBe(false);
+    }
+  });
+
+  it("refuses more validators than one registration may carry, for every operator count", async () => {
+    const context = contextFor("hoodi");
+    for (const n of OPERATOR_COUNTS) {
+      for (const count of [PROOF_CAPS[n], PROOF_CAPS[n] + 1]) {
+        const ids = idsFor(n);
+        const shares = Array.from({ length: count }, (_, i) => ({
+          publicKey: syntheticKey(`cap-${n}-${i}`),
+          operatorIds: ids,
+          sharesData: syntheticShares(`cap-${n}-${i}`, n),
+        }));
+        const binding = Object.freeze({
+          fileDigest: `0x${sha(`cap-${n}-${count}`)}`,
+          contextKey: context.key,
+          deployment: "hoodi" as const,
+          owner: OWNER_A,
+          operatorIds: ids,
+          accountNonce: 65500,
+          validators: shares.map((s, i) => ({
+            index: i,
+            publicKey: s.publicKey,
+            ownerNonce: 65500 + i,
+          })),
+        });
+        const r = sub.submissionIntent(
+          intentInputOf(
+            {
+              shares,
+              sharesBinding: null,
+              sharesImport: binding,
+              selectedValidatorsCount: count,
+            },
+            ids,
+          ),
+        );
+        if (count <= PROOF_CAPS[n]) expect(r.ok).toBe(true);
+        else expect(r).toEqual({ ok: false, reason: "over-cap" });
+      }
+    }
+  });
+
+  it("carries shares made in the browser with their binding, and refuses them when the binding is for other bytes", async () => {
+    const context = contextFor("hoodi");
+    const item = await releaseItem("gen", "hoodi", 7, 65536);
+    const payload = { ...item.payload, publicKey: item.payload.publicKey };
+    const wizard = generatedWizard(context, 65536, payload);
+    const intent = intentOf(wizard, idsFor(7));
+    expect(intent.source).toBe("generated");
+    expect(intent.mode).toBe("pop");
+    expect(intent.accountNonce).toBe(65536);
+    expect(intent.validators).toEqual([
+      expect.objectContaining({
+        publicKey: payload.publicKey.toLowerCase(),
+        sharesData: payload.sharesData,
+        ownerNonce: 65536,
+      }),
+    ]);
+    const other = {
+      ...wizard,
+      shares: [{ ...payload, sharesData: syntheticShares("other", 7) }],
+    };
+    expect(sub.submissionIntent(intentInputOf(other, idsFor(7)))).toEqual({
+      ok: false,
+      reason: "binding-mismatch",
+    });
+    expect(
+      sub.submissionIntent(
+        intentInputOf({ ...wizard, shares: [payload, payload] }, idsFor(7)),
+      ),
+    ).toEqual({ ok: false, reason: "count-mismatch" });
+  });
+
+  it("keeps the pre-hold paths: legacy shares made in the browser, and a file read by today's reader", () => {
+    const context = contextFor("hoodi", "legacy");
+    const payload = {
+      publicKey: syntheticKey("pre"),
+      operatorIds: idsFor(4),
+      sharesData: syntheticShares("pre", 4, false),
+    };
+    const bound = intentOf(
+      generatedWizard(context, 9, payload, "legacy"),
+      idsFor(4),
+    );
+    expect(bound.mode).toBe("legacy");
+    expect(bound.source).toBe("generated");
+    const file = intentOf(
+      {
+        shares: [payload, { ...payload, publicKey: syntheticKey("pre2") }],
+        sharesBinding: null,
+        sharesImport: null,
+        selectedValidatorsCount: 2,
+      },
+      idsFor(4),
+    );
+    expect(file.mode).toBe("legacy");
+    expect(file.source).toBe("file");
+    expect(file.contextKey).toBeNull();
+    expect(file.validators.map((v) => v.publicKey)).toEqual([
+      payload.publicKey,
+      syntheticKey("pre2"),
+    ]);
+    expect(
+      sub.submissionIntent(
+        intentInputOf(
+          {
+            shares: [],
+            sharesBinding: null,
+            sharesImport: null,
+            selectedValidatorsCount: 0,
+          },
+          idsFor(4),
+        ),
+      ),
+    ).toEqual({ ok: false, reason: "no-shares" });
+  });
+
+  it("gives every changed field another intent identity", async () => {
+    const c = await importCase("hoodi", 4, 2, 9);
+    const base = c.intent.key;
+    const variants = [
+      intentOf(c.wizard, c.operators, { depositAmount: 2n }),
+      intentOf(c.wizard, c.operators, { inCluster: true }),
+    ];
+    for (const v of variants) expect(v.key).not.toBe(base);
+    expect(intentOf(c.wizard, c.operators).key).toBe(base);
+  });
+});
+
+// ===========================================================================
+
+describe("the last check before the wallet: each input changed on its own", () => {
+  beforeAll(loadAll, 120_000);
+
+  it("hands one matching request for new and existing clusters, single and bulk, on both deployments", async () => {
+    for (const deployment of ["hoodi", "hoodi-stage"] as const) {
+      for (const validators of [1, 3]) {
+        const c = await importCase(deployment, 4, validators, 65535);
+        // a new cluster
+        const fresh = await decide(c);
+        expect(fresh.ok).toBe(true);
+        if (!fresh.ok) continue;
+        expect(fresh.request.functionName).toBe(
+          validators === 1 ? "registerValidator" : "bulkRegisterValidator",
+        );
+        expect(fresh.request.value).toBe(10n ** 18n);
+        expect(encodedRequest(fresh.request)).toBe(
+          expectedCall(
+            c.content.shares.map((s) => s.payload),
+            c.operators,
+            NEW_CLUSTER,
+          ),
+        );
+        // an existing cluster: the tuple read at the click
+        const existing = await decide(c, (w) => {
+          w.cluster = {
+            ownerAddress: OWNER_A,
+            operators: c.operators.map((id) => ({ id })),
+            validatorCount: 7,
+            networkFeeIndex: "123",
+            index: "456",
+            balance: "789",
+            ethBalance: "1000",
+            migrated: true,
+            active: true,
+          };
+        });
+        expect(existing.ok).toBe(true);
+        if (!existing.ok) continue;
+        expect(encodedRequest(existing.request)).toBe(
+          expectedCall(
+            c.content.shares.map((s) => s.payload),
+            c.operators,
+            {
+              validatorCount: 7,
+              networkFeeIndex: 123n,
+              index: 456n,
+              active: true,
+              balance: 1000n,
+            },
+          ),
+        );
+      }
+    }
+  });
+
+  it("adds exactly 96 bytes per operator per validator to the bytes without proofs, for 4, 7, 10 and 13 operators", async () => {
+    for (const n of OPERATOR_COUNTS) {
+      const c = await importCase("hoodi", n, n === 4 ? 2 : 1, 65535);
+      const d = await decide(c);
+      expect(d.ok).toBe(true);
+      if (!d.ok) continue;
+      const data = decodeFunctionData({
+        abi: SetterABI,
+        data: encodedRequest(d.request),
+      });
+      const shares = (
+        data.functionName === "registerValidator"
+          ? [data.args[2]]
+          : data.args[2]
+      ) as Hex[];
+      for (const [i, s] of shares.entries()) {
+        expect(s).toBe(c.content.shares[i].payload.sharesData);
+        expect((s.length - 2) / 2 - legacyLength(n)).toBe(96 * n);
+      }
+    }
+  });
+
+  it("refuses a stale nonce, also one ahead by exactly 65536, and a nonce read behind the selection", async () => {
+    const c = await importCase("hoodi", 4, 2, 65535);
+    for (const [nonce, reason] of [
+      [65536, "nonce-advanced"],
+      [65535 + 65536, "nonce-advanced"],
+      [65537, "nonce-advanced"],
+      [65534, "nonce-behind"],
+      [0, "nonce-behind"],
+    ] as const) {
+      expect(refusal(await decide(c, (w) => (w.nonce = nonce)))).toBe(reason);
+    }
+    expect(refusal(await decide(c))).toBe("sent");
+  });
+
+  it("names the corrective action: fresh shares when the nonce moved, a later retry when the data is behind", () => {
+    const advanced = sub.submissionRefusalText("nonce-advanced", {
+      shares: 65535,
+      account: 65537,
+    });
+    expect(advanced).toMatch(/65537/);
+    expect(advanced).toMatch(/split|generate|resign/i);
+    expect(sub.submissionRefusalText("nonce-behind")).toMatch(/retry|again/i);
+    for (const reason of [
+      "context-blocked",
+      "hold",
+      "mode-changed",
+      "context-changed",
+      "wrong-target",
+      "account-failed",
+      "registered",
+      "lookup-failed",
+      "cluster-failed",
+      "operators-failed",
+      "operator-removed",
+      "permissioned",
+      "capacity",
+      "file-changed",
+      "shares-changed",
+      "changed",
+      "busy",
+      "submitted",
+      "unbound-shares",
+      "binding-mismatch",
+      "count-mismatch",
+      "operators-mismatch",
+      "nonce-order",
+      "layout",
+      "over-cap",
+      "no-shares",
+    ] as const) {
+      const text = sub.submissionRefusalText(reason);
+      expect(text.length).toBeGreaterThan(20);
+      expect(text).not.toMatch(RAW_DIAGNOSTIC);
+      expect(text).not.toMatch(ACCEPTANCE_CLAIM);
+    }
+  });
+
+  it("refuses when the wallet, the chain or the deployment changed", async () => {
+    const c = await importCase("hoodi", 4, 1, 12);
+    const cases: [(w: World) => void, string][] = [
+      [
+        (w) => (w.wallet = { ...w.wallet, address: OWNER_B }),
+        "context-changed",
+      ],
+      [(w) => (w.wallet = { ...w.wallet, chainId: 1 }), "context-blocked"],
+      [
+        (w) => (w.wallet = { ...w.wallet, isConnected: false }),
+        "context-blocked",
+      ],
+      [(w) => (w.deployment = "hoodi-stage"), "context-changed"],
+      [(w) => (w.chain = "unavailable"), "context-blocked"],
+      [(w) => (w.chain = "other-chain"), "context-blocked"],
+      [(w) => (w.chain = "stalled"), "context-blocked"],
+      // a lagging reply carries an old head, which the page's clock calls stalled
+      [(w) => (w.chain = "lagging"), "context-blocked"],
+      [(w) => (w.clock = "hold"), "hold"],
+      [(w) => (w.target = STAGE_REGISTRY), "wrong-target"],
+      [
+        (w) => (w.target = "0x0000000000000000000000000000000000000000"),
+        "wrong-target",
+      ],
+    ];
+    for (const [change, reason] of cases)
+      expect(refusal(await decide(c, change))).toBe(reason);
+  });
+
+  it("refuses a failed, malformed or foreign account read", async () => {
+    const c = await importCase("hoodi", 4, 1, 3);
+    for (const account of [
+      "unavailable",
+      "malformed",
+      "other-owner",
+      "throws",
+    ] as const)
+      expect(refusal(await decide(c, (w) => (w.account = account)))).toBe(
+        "account-failed",
+      );
+  });
+
+  it("refuses a validator that is registered now, and holds on a lookup that failed", async () => {
+    const c = await importCase("hoodi", 4, 3, 40);
+    const second = c.intent.validators[1].publicKey;
+    expect(refusal(await decide(c, (w) => w.registered.add(second)))).toBe(
+      "registered",
+    );
+    for (const mode of [
+      "unavailable",
+      "malformed",
+      "mismatch",
+      "throws",
+    ] as const)
+      expect(
+        refusal(await decide(c, (w) => w.lookupFail.set(second, mode))),
+      ).toBe("lookup-failed");
+  });
+
+  it("refuses a cluster read that failed, is malformed or belongs to another owner or operators", async () => {
+    const c = await importCase("hoodi", 4, 1, 3);
+    const cluster = {
+      ownerAddress: OWNER_A,
+      operators: c.operators.map((id) => ({ id })),
+      validatorCount: 1,
+      networkFeeIndex: "0",
+      index: "0",
+      balance: "0",
+      active: true,
+    };
+    for (const change of [
+      (w: World) => (w.cluster = "unavailable"),
+      (w: World) => (w.cluster = "malformed"),
+      (w: World) => (w.cluster = { ...cluster, ownerAddress: OWNER_B }),
+      (w: World) =>
+        (w.cluster = {
+          ...cluster,
+          operators: [11, 25, 37, 58].map((id) => ({ id })),
+        }),
+    ])
+      expect(refusal(await decide(c, change))).toBe("cluster-failed");
+    // the cluster page registers into an existing cluster only
+    const inCluster = {
+      ...c,
+      intent: intentOf(c.wizard, c.operators, { inCluster: true }),
+    };
+    expect(refusal(await decide(inCluster))).toBe("cluster-failed");
+    expect(refusal(await decide(inCluster, (w) => (w.cluster = cluster)))).toBe(
+      "sent",
+    );
+  });
+
+  it("refuses when the operators' capacity, permission or records changed", async () => {
+    const c = await importCase("hoodi", 4, 3, 3);
+    const ok = {
+      status: "ok",
+      maxAddable: 3,
+      permissioned: false,
+      deleted: false,
+      exceeded: false,
+    } as const;
+    expect(refusal(await decide(c, (w) => (w.capacity = ok)))).toBe("sent");
+    const cases: [SelectionExports.Capacity | "throws", string][] = [
+      [{ ...ok, maxAddable: 2 }, "capacity"],
+      [{ ...ok, exceeded: true }, "capacity"],
+      [{ ...ok, permissioned: true }, "permissioned"],
+      [{ ...ok, deleted: true }, "operator-removed"],
+      [{ status: "failed" }, "operators-failed"],
+      [{ status: "loading" }, "operators-failed"],
+      ["throws", "operators-failed"],
+    ];
+    for (const [capacity, reason] of cases)
+      expect(refusal(await decide(c, (w) => (w.capacity = capacity)))).toBe(
+        reason,
+      );
+  });
+
+  it("re-reads the file, so other bytes, swapped bulk bytes or a removed file never reach the wallet", async () => {
+    const c = await importCase("hoodi", 4, 3, 77);
+    // the same file, written again: same bytes, same digest
+    expect(
+      refusal(await decide(c, (w) => (w.fileBytes = bytesOf(c.content)))),
+    ).toBe("sent");
+    expect(refusal(await decide(c, (w) => (w.fileBytes = null)))).toBe(
+      "file-changed",
+    );
+    const swappedFile = structuredClone(c.content);
+    const a = swappedFile.shares[0].payload.sharesData;
+    swappedFile.shares[0].payload.sharesData =
+      swappedFile.shares[1].payload.sharesData;
+    swappedFile.shares[1].payload.sharesData = a;
+    expect(
+      refusal(await decide(c, (w) => (w.fileBytes = bytesOf(swappedFile)))),
+    ).toBe("file-changed");
+    // shares in the wizard swapped against the file the binding names
+    const swappedWizard = {
+      ...c,
+      intent: {
+        ...c.intent,
+        validators: [
+          {
+            ...c.intent.validators[0],
+            sharesData: c.intent.validators[1].sharesData,
+          },
+          {
+            ...c.intent.validators[1],
+            sharesData: c.intent.validators[0].sharesData,
+          },
+          c.intent.validators[2],
+        ],
+      },
+    };
+    expect(refusal(await decide(swappedWizard))).toBe("shares-changed");
+    expect(
+      refusal(await decide(c, (w) => (w.fileBytes = utf8("not json")))),
+    ).toBe("file-changed");
+  });
+
+  it("keeps the pre-hold request exactly as today's page builds it, and holds it once the hold starts", async () => {
+    const context = contextFor("hoodi", "legacy");
+    const payload = {
+      publicKey: syntheticKey("today"),
+      operatorIds: idsFor(4),
+      sharesData: syntheticShares("today", 4, false),
+    };
+    const intent = intentOf(
+      {
+        shares: [payload],
+        sharesBinding: null,
+        sharesImport: null,
+        selectedValidatorsCount: 1,
+      },
+      idsFor(4),
+      { depositAmount: 5n },
+    );
+    const world = worldFor("hoodi", intent, null, 0);
+    world.clock = "legacy";
+    world.pageCluster = { ...NEW_CLUSTER, validatorCount: 3, balance: 9n };
+    const d = await sub.runFinalCheck(intent, ioFor(world));
+    expect(d.ok).toBe(true);
+    if (d.ok) {
+      expect(encodedRequest(d.request)).toBe(
+        expectedCall([payload], idsFor(4), {
+          ...NEW_CLUSTER,
+          validatorCount: 3,
+          balance: 9n,
+        }),
+      );
+      expect(d.request.value).toBe(5n);
+    }
+    // only the chain is read before the wallet on this path
+    expect(world.calls.map((x) => x.read)).toEqual(["chain"]);
+    for (const clock of ["hold", "pop"] as const) {
+      const w = worldFor("hoodi", intent, null, 0);
+      w.clock = clock;
+      const r = await sub.runFinalCheck(intent, ioFor(w));
+      expect(refusal(r)).toBe(clock === "hold" ? "hold" : "mode-changed");
+    }
+    const bound = intentOf(
+      generatedWizard(context, 4, payload, "legacy"),
+      idsFor(4),
+    );
+    const w2 = worldFor("hoodi", bound, null, 4);
+    w2.clock = "legacy";
+    expect(refusal(await sub.runFinalCheck(bound, ioFor(w2)))).toBe("sent");
+  });
+});
+
+// ===========================================================================
+
+describe("the final check's wiring: every read is made at the click, for the click's context", () => {
+  beforeAll(loadAll, 120_000);
+
+  it("reads chain, account, each validator, cluster, capacity and file, all for the same context", async () => {
+    const c = await importCase("hoodi", 4, 2, 50);
+    const world = worldFor("hoodi", c.intent, c.bytes, 50);
+    const d = await sub.runFinalCheck(c.intent, ioFor(world));
+    expect(d.ok).toBe(true);
+    const reads = world.calls.map((x) => x.read.split(" ")[0]).sort();
+    expect(reads).toEqual(
+      [
+        "account",
+        "capacity",
+        "chain",
+        "cluster",
+        "file",
+        "lookup",
+        "lookup",
+      ].sort(),
+    );
+    const keys = new Set(
+      world.calls.filter((x) => x.contextKey).map((x) => x.contextKey),
+    );
+    expect([...keys]).toEqual([c.context.key]);
+    expect(world.calls.find((x) => x.read.startsWith("cluster"))?.read).toBe(
+      `cluster ${clusterHashOf(OWNER_A, c.operators)}`,
+    );
+    expect(world.calls.find((x) => x.read.startsWith("capacity"))?.read).toBe(
+      "capacity 11,25,37,42",
+    );
+  });
+
+  it("refuses when an input changes while the reads are outstanding", async () => {
+    const c = await importCase("hoodi", 4, 2, 60);
+    const changes: [(w: World) => void, string][] = [
+      [
+        (w) => (w.wallet = { ...w.wallet, address: OWNER_B }),
+        "context-changed",
+      ],
+      [(w) => (w.wallet = { ...w.wallet, chainId: 1 }), "context-changed"],
+      [
+        (w) => {
+          const other = intentOf(c.wizard, c.operators, { depositAmount: 3n });
+          w.intentNow = () => ({ ok: true, intent: other });
+        },
+        "changed",
+      ],
+      [
+        (w) => (w.intentNow = () => ({ ok: false, reason: "unbound-shares" })),
+        "changed",
+      ],
+      [(w) => (w.nonce = 62), "nonce-advanced"],
+      [(w) => w.registered.add(c.intent.validators[0].publicKey), "registered"],
+      [(w) => (w.fileBytes = null), "file-changed"],
+    ];
+    for (const [change, reason] of changes) {
+      const world = worldFor("hoodi", c.intent, c.bytes, 60);
+      world.duringReads = () => change(world);
+      expect(refusal(await sub.runFinalCheck(c.intent, ioFor(world)))).toBe(
+        reason,
+      );
+    }
+  });
+
+  it("treats a read that throws as failed, never as an answer", async () => {
+    const c = await importCase("hoodi", 4, 2, 61);
+    const world = worldFor("hoodi", c.intent, c.bytes, 61);
+    world.account = "throws";
+    expect(refusal(await sub.runFinalCheck(c.intent, ioFor(world)))).toBe(
+      "account-failed",
+    );
+    const w2 = worldFor("hoodi", c.intent, c.bytes, 61);
+    w2.lookupFail.set(c.intent.validators[1].publicKey, "throws");
+    expect(refusal(await sub.runFinalCheck(c.intent, ioFor(w2)))).toBe(
+      "lookup-failed",
+    );
+    const w3 = worldFor("hoodi", c.intent, c.bytes, 61);
+    w3.capacity = "throws";
+    expect(refusal(await sub.runFinalCheck(c.intent, ioFor(w3)))).toBe(
+      "operators-failed",
+    );
+    const w4 = worldFor("hoodi", c.intent, c.bytes, 61);
+    const io = ioFor(w4);
+    expect(
+      refusal(
+        await sub.runFinalCheck(c.intent, {
+          ...io,
+          readChain: async () => {
+            throw new Error("rpc down");
+          },
+        }),
+      ),
+    ).toBe("context-blocked");
+  });
+
+  it("reads the cluster at the click from the deployment's own data, uncached", async () => {
+    const context = contextFor("hoodi");
+    const hash = clusterHashOf(OWNER_A, [11, 25, 37, 42]);
+    const seen: { url: string; init?: RequestInit }[] = [];
+    const answer = (status: number, body: string) =>
+      (async (url: string, init?: RequestInit) => {
+        seen.push({ url, init });
+        return new Response(body, { status });
+      }) as unknown as typeof fetch;
+    const cluster = {
+      ownerAddress: OWNER_A,
+      operators: [{ id: 11 }, { id: 25 }, { id: 37 }, { id: 42 }],
+      validatorCount: 2,
+      networkFeeIndex: "1",
+      index: "2",
+      balance: "3",
+      active: true,
+    };
+    expect(
+      await sub.readSubmissionCluster(context, hash, {
+        fetch: answer(200, JSON.stringify({ type: "cluster", cluster })),
+      }),
+    ).toEqual({
+      ok: true,
+      cluster: expect.objectContaining({ validatorCount: 2 }),
+    });
+    expect(seen[0].url).toBe(
+      `${context.apiBase}/clusters/${hash}?operatorDetails=true`,
+    );
+    expect(seen[0].init?.cache).toBe("no-store");
+    expect(
+      await sub.readSubmissionCluster(context, hash, {
+        fetch: answer(200, JSON.stringify({ type: "cluster", cluster: null })),
+      }),
+    ).toEqual({ ok: true, cluster: null });
+    expect(
+      (
+        await sub.readSubmissionCluster(context, hash, {
+          fetch: answer(500, "{}"),
+        })
+      ).ok,
+    ).toBe(false);
+    expect(
+      (
+        await sub.readSubmissionCluster(context, hash, {
+          fetch: answer(200, "<html>"),
+        })
+      ).ok,
+    ).toBe(false);
+    for (const bad of [
+      { ...cluster, validatorCount: -1 },
+      { ...cluster, validatorCount: "x" },
+      { ...cluster, balance: "not a number" },
+      { ...cluster, index: undefined },
+      "cluster",
+    ])
+      expect(
+        (
+          await sub.readSubmissionCluster(context, hash, {
+            fetch: answer(200, JSON.stringify({ cluster: bad })),
+          })
+        ).ok,
+      ).toBe(false);
+    const slow = (async (_url: string, init?: RequestInit) =>
+      new Promise((_, reject) =>
+        init?.signal?.addEventListener("abort", () =>
+          reject(new Error("aborted")),
+        ),
+      )) as unknown as typeof fetch;
+    expect(
+      (
+        await sub.readSubmissionCluster(context, hash, {
+          fetch: slow,
+          timeoutMs: 20,
+        })
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("builds the capacity at the click from the operators' records, the limit and the owner's permission", async () => {
+    const context = contextFor("hoodi");
+    const ids = [11, 25, 37, 42];
+    const records = ids.map((id) => ({
+      id,
+      validators_count: 10,
+      is_deleted: false,
+      is_private: false,
+    }));
+    const io = (
+      over: Partial<SubmitExports.CapacityIo> = {},
+    ): SubmitExports.CapacityIo => ({
+      readOperators: async () => ({ ok: true, operators: records }),
+      readLimit: async () => 12n,
+      canUse: async () => true,
+      ...over,
+    });
+    expect(await sub.readSubmissionCapacity(context, ids, io())).toEqual({
+      status: "ok",
+      maxAddable: 2,
+      permissioned: false,
+      deleted: false,
+      exceeded: false,
+    });
+    expect(
+      await sub.readSubmissionCapacity(
+        context,
+        ids,
+        io({ canUse: async (_o, op) => op.id !== 37 }),
+      ),
+    ).toEqual(expect.objectContaining({ permissioned: true }));
+    expect(
+      (
+        await sub.readSubmissionCapacity(
+          context,
+          ids,
+          io({
+            readLimit: async () => {
+              throw new Error("x");
+            },
+          }),
+        )
+      ).status,
+    ).toBe("failed");
+    expect(
+      (
+        await sub.readSubmissionCapacity(
+          context,
+          ids,
+          io({
+            readOperators: async () => ({ ok: false, reason: "unavailable" }),
+          }),
+        )
+      ).status,
+    ).toBe("failed");
+    expect(
+      (
+        await sub.readSubmissionCapacity(
+          context,
+          ids,
+          io({
+            readOperators: async () => ({
+              ok: true,
+              operators: records.slice(1),
+            }),
+          }),
+        )
+      ).status,
+    ).toBe("failed");
+    expect(
+      (
+        await sub.readSubmissionCapacity(
+          context,
+          ids,
+          io({ readOperators: async () => ({ ok: true, operators: "nope" }) }),
+        )
+      ).status,
+    ).toBe("failed");
+    const counts = [11, 25, 37, 42].map((id, i) => ({
+      ...records[i],
+      id,
+      validators_count: [1, 2, 11, 3][i],
+    }));
+    expect(
+      await sub.readSubmissionCapacity(
+        context,
+        ids,
+        io({ readOperators: async () => ({ ok: true, operators: counts }) }),
+      ),
+    ).toEqual(expect.objectContaining({ status: "ok", maxAddable: 1 }));
+  });
+
+  it("reads the chosen file again by its bytes", async () => {
+    const c = await importCase("hoodi", 4, 2, 90);
+    const read = await sub.readSubmissionFile({
+      arrayBuffer: async () => c.bytes.slice().buffer as ArrayBuffer,
+    });
+    expect(read.ok).toBe(true);
+    if (read.ok) {
+      expect(read.digest).toBe(c.digest);
+      expect(read.items.map((i) => i.sharesData)).toEqual(
+        c.content.shares.map((s) => s.payload.sharesData),
+      );
+    }
+    expect((await sub.readSubmissionFile(null)).ok).toBe(false);
+    expect(
+      (
+        await sub.readSubmissionFile({
+          arrayBuffer: async () => {
+            throw new Error("gone");
+          },
+        })
+      ).ok,
+    ).toBe(false);
+  });
+});
+
+// ===========================================================================
+
+describe("one wallet request per explicit click, and only what was observed after it", () => {
+  beforeAll(loadAll, 120_000);
+
+  type Deferred<T> = {
+    promise: Promise<T>;
+    resolve: (v: T) => void;
+    reject: (e: unknown) => void;
+  };
+  const deferred = <T>(): Deferred<T> => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((a, b) => {
+      resolve = a;
+      reject = b;
+    });
+    return { promise, resolve, reject };
+  };
+  const REQUEST = {
+    functionName: "registerValidator",
+    args: {
+      publicKey: syntheticKey("s") as Hex,
+      operatorIds: [11n, 25n, 37n, 42n],
+      sharesData: "0x00" as Hex,
+      cluster: NEW_CLUSTER,
+    },
+    value: 1n,
+  } as SubmitExports.WalletRequest;
+  const HASH = `0x${sha("tx")}`;
+  const receipt = (
+    status: "success" | "reverted",
+    hash = HASH,
+  ): SentReceipt => ({
+    transactionHash: hash,
+    status,
+    blockNumber: 1234n,
+    blockHash: `0x${sha("block")}`,
+  });
+  const rejection = () =>
+    Object.assign(new Error("User rejected the request."), {
+      name: "UserRejectedRequestError",
+      code: 4001,
+    });
+
+  const harness = (
+    intent: SubmissionIntent,
+    options: { check?: () => Promise<SubmitExports.SubmissionDecision> } = {},
+  ) => {
+    const session = ses.createSubmissionSession();
+    const sends: {
+      request: SubmitExports.WalletRequest;
+      d: Deferred<SentReceipt>;
+      onHash: (h: string) => void;
+    }[] = [];
+    const outcomes: Attempt[] = [];
+    let checks = 0;
+    let mined: { indexed: boolean; reorg: boolean } = {
+      indexed: true,
+      reorg: false,
+    };
+    let receiptRead: SentReceipt | null = null;
+    const submitter = ses.createSubmitter({
+      session,
+      check: async () => {
+        checks += 1;
+        await tick();
+        return options.check ? options.check() : { ok: true, request: REQUEST };
+      },
+      send: (request, onHash) => {
+        const d = deferred<SentReceipt>();
+        sends.push({ request, d, onHash });
+        return d.promise;
+      },
+      afterMined: async () => mined,
+      readReceipt: async () => receiptRead,
+      onOutcome: (a) => outcomes.push(a),
+    });
+    return {
+      session,
+      submitter,
+      sends,
+      outcomes,
+      checks: () => checks,
+      setMined: (m: typeof mined) => (mined = m),
+      setReceipt: (r: SentReceipt | null) => (receiptRead = r),
+      latest: () => ses.latestAttempt(session.get(), "scope"),
+      click: () => submitter.click(intent, "scope"),
+    };
+  };
+  const intentStub = {
+    key: "k",
+    mode: "pop",
+    validators: [{ publicKey: "p" }],
+    operatorIds: [11, 25, 37, 42],
+  } as unknown as SubmissionIntent;
+
+  it("sends once for a double click, and nothing while a request waits for the wallet", async () => {
+    const h = harness(intentStub);
+    const first = h.click();
+    const second = h.click();
+    expect(await second).toEqual({ sent: false, reason: "busy" });
+    await first;
+    expect(h.sends).toHaveLength(1);
+    expect(h.latest()?.phase).toBe("awaiting-wallet");
+    expect(await h.click()).toEqual({ sent: false, reason: "busy" });
+    expect(h.sends).toHaveLength(1);
+    expect(h.checks()).toBe(1);
+  });
+
+  it("sends nothing when the check refuses, and checks again on the next click", async () => {
+    let answer: SubmitExports.SubmissionDecision = {
+      ok: false,
+      reason: "nonce-advanced",
+    };
+    const h = harness(intentStub, { check: async () => answer });
+    expect(await h.click()).toEqual({ sent: false, reason: "nonce-advanced" });
+    expect(h.latest()?.phase).toBe("refused");
+    expect(h.sends).toHaveLength(0);
+    answer = { ok: true, request: REQUEST };
+    await h.click();
+    expect(h.checks()).toBe(2);
+    expect(h.sends).toHaveLength(1);
+  });
+
+  it("a rejected request is not sent again on its own; an explicit retry checks everything again", async () => {
+    const h = harness(intentStub);
+    await h.click();
+    h.sends[0].d.reject(rejection());
+    await tick();
+    await tick();
+    expect(h.latest()?.phase).toBe("rejected");
+    await new Promise((r) => setTimeout(r, 20));
+    expect(h.sends).toHaveLength(1);
+    await h.click();
+    expect(h.checks()).toBe(2);
+    expect(h.sends).toHaveLength(2);
+  });
+
+  it("a delayed approval belongs to the request it was made for, and authorizes nothing else", async () => {
+    const h = harness(intentStub);
+    await h.click();
+    const firstId = h.latest()!.id;
+    // a remount: a new page, the same session
+    const again = ses.createSubmitter({
+      session: h.session,
+      check: async () => ({ ok: true, request: REQUEST }),
+      send: () => {
+        throw new Error("must not send");
+      },
+      afterMined: async () => ({ indexed: false, reorg: false }),
+      readReceipt: async () => null,
+    });
+    expect(await again.click(intentStub, "scope")).toEqual({
+      sent: false,
+      reason: "busy",
+    });
+    h.sends[0].onHash(HASH);
+    expect(h.latest()).toEqual(
+      expect.objectContaining({ id: firstId, phase: "pending", hash: HASH }),
+    );
+    h.sends[0].d.resolve(receipt("success"));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(h.latest()).toEqual(
+      expect.objectContaining({
+        id: firstId,
+        phase: "mined",
+        indexed: "changed",
+        reorg: false,
+      }),
+    );
+    expect(h.outcomes.map((a) => a.id)).toEqual([firstId]);
+  });
+
+  it("a reverted receipt is reported as reverted, with an explicit retry only", async () => {
+    const h = harness(intentStub);
+    await h.click();
+    h.sends[0].onHash(HASH);
+    h.sends[0].d.resolve(receipt("reverted"));
+    await new Promise((r) => setTimeout(r, 10));
+    const a = h.latest()!;
+    expect(a.phase).toBe("reverted");
+    expect(a.indexed).toBeNull();
+    const view = sub.statusView(a);
+    expect(view?.text).toMatch(/revert/i);
+    expect(view?.text).toMatch(/no validator was registered|not registered/i);
+    expect(ses.busyAttempt(h.session.get(), "scope")).toBeNull();
+    expect(h.sends).toHaveLength(1);
+  });
+
+  it("a receipt that cannot be observed stays uncertain and blocks a new request until it is checked again", async () => {
+    const h = harness(intentStub);
+    await h.click();
+    h.sends[0].onHash(HASH);
+    h.sends[0].d.reject(new Error("Timed out while waiting for transaction"));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(h.latest()?.phase).toBe("uncertain");
+    expect(sub.statusView(h.latest()!)?.action).toBe("check-again");
+    expect(await h.click()).toEqual({ sent: false, reason: "busy" });
+    h.setReceipt(null);
+    await h.submitter.checkAgain("scope");
+    expect(h.latest()?.phase).toBe("uncertain");
+    h.setReceipt(receipt("success"));
+    h.setMined({ indexed: false, reorg: false });
+    await h.submitter.checkAgain("scope");
+    expect(h.latest()).toEqual(
+      expect.objectContaining({ phase: "mined", indexed: "not-seen" }),
+    );
+    expect(h.sends).toHaveLength(1);
+  });
+
+  it("a wallet error before any hash leaves the outcome uncertain unless the owner rejected it", async () => {
+    const h = harness(intentStub);
+    await h.click();
+    h.sends[0].d.reject(new Error("the wallet broke"));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(h.latest()?.phase).toBe("uncertain");
+    await h.submitter.checkAgain("scope");
+    // with no transaction to look for, checking again releases it for an explicit retry
+    expect(h.latest()?.phase).toBe("rejected");
+    await h.click();
+    expect(h.sends).toHaveLength(2);
+  });
+
+  it("an observed reorg after mining shows uncertainty and blocks until checked again", async () => {
+    const h = harness(intentStub);
+    h.setMined({ indexed: true, reorg: true });
+    await h.click();
+    h.sends[0].onHash(HASH);
+    h.sends[0].d.resolve(receipt("success"));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(h.latest()).toEqual(
+      expect.objectContaining({ phase: "uncertain", reorg: true }),
+    );
+    expect(sub.statusView(h.latest()!)?.text).toMatch(/replaced|reorgani/i);
+    expect(await h.click()).toEqual({ sent: false, reason: "busy" });
+  });
+
+  it("an approval reported twice, or for another hash, changes nothing", () => {
+    let s = ses.initialSubmissionState;
+    s = ses.submissionReducer(s, {
+      type: "begin",
+      intentKey: "k",
+      scope: "scope",
+      mode: "pop",
+      validators: 1,
+      operatorIds: [1, 2, 3, 4],
+    });
+    const id = s.attempts[0].id;
+    s = ses.submissionReducer(s, { type: "wallet", id });
+    s = ses.submissionReducer(s, { type: "hash", id, hash: HASH });
+    const before = s;
+    s = ses.submissionReducer(s, {
+      type: "hash",
+      id,
+      hash: `0x${sha("other")}`,
+    });
+    expect(s).toEqual(before);
+    s = ses.submissionReducer(s, {
+      type: "receipt",
+      id,
+      ...receipt("success", `0x${sha("other")}`),
+    });
+    expect(s).toEqual(before);
+    // an event for an attempt that does not exist changes nothing
+    expect(
+      ses.submissionReducer(s, { type: "hash", id: 99, hash: HASH }),
+    ).toEqual(s);
+    // a second begin in the same scope is refused while one is busy
+    expect(
+      ses.submissionReducer(s, {
+        type: "begin",
+        intentKey: "k2",
+        scope: "scope",
+        mode: "pop",
+        validators: 1,
+        operatorIds: [1],
+      }),
+    ).toEqual(s);
+    // another scope (another owner or network) is independent
+    expect(
+      ses.submissionReducer(s, {
+        type: "begin",
+        intentKey: "k2",
+        scope: "other",
+        mode: "pop",
+        validators: 1,
+        operatorIds: [1],
+      }).attempts,
+    ).toHaveLength(2);
+  });
+
+  it("the same selection, once mined, is not sent again; a new selection is its own intent", async () => {
+    const h = harness(intentStub);
+    await h.click();
+    h.sends[0].onHash(HASH);
+    h.sends[0].d.resolve(receipt("success"));
+    await new Promise((r) => setTimeout(r, 10));
+    expect(h.latest()?.phase).toBe("mined");
+    expect(await h.click()).toEqual({ sent: false, reason: "submitted" });
+    expect(h.checks()).toBe(1);
+    const other = { ...intentStub, key: "k-new" } as SubmissionIntent;
+    await h.submitter.click(other, "scope");
+    expect(h.checks()).toBe(2);
+    expect(h.sends).toHaveLength(2);
+  });
+
+  it("scopes requests by network and owner", () => {
+    const a = sub.submissionScope(HOODI_CHAIN_ID, OWNER_A);
+    expect(sub.submissionScope(HOODI_CHAIN_ID, OWNER_A.toLowerCase())).toBe(a);
+    expect(sub.submissionScope(HOODI_CHAIN_ID, OWNER_B)).not.toBe(a);
+    expect(sub.submissionScope(1, OWNER_A)).not.toBe(a);
+  });
+
+  it("a new session after a reload holds nothing from before", () => {
+    const a = ses.createSubmissionSession();
+    expect(
+      a.begin({
+        intentKey: "k",
+        scope: "scope",
+        mode: "pop",
+        validators: 1,
+        operatorIds: [1],
+      }),
+    ).not.toBeNull();
+    expect(
+      a.begin({
+        intentKey: "k",
+        scope: "scope",
+        mode: "pop",
+        validators: 1,
+        operatorIds: [1],
+      }),
+    ).toBeNull();
+    const b = ses.createSubmissionSession();
+    expect(ses.latestAttempt(b.get(), "scope")).toBeNull();
+    expect(
+      b.begin({
+        intentKey: "k",
+        scope: "scope",
+        mode: "pop",
+        validators: 1,
+        operatorIds: [1],
+      }),
+    ).not.toBeNull();
+  });
+});
+
+// ===========================================================================
+
+describe("what the pages say: observed facts only", () => {
+  beforeAll(loadAll, 120_000);
+
+  const attempt = (over: Partial<Attempt>): Attempt =>
+    ({
+      id: 1,
+      intentKey: "k",
+      scope: "scope",
+      mode: "pop",
+      validators: 2,
+      operatorIds: [11, 25, 37, 42],
+      phase: "mined",
+      refusal: null,
+      hash: `0x${sha("tx")}`,
+      block: { number: "1234", hash: `0x${sha("b")}` },
+      indexed: "changed",
+      reorg: false,
+      ...over,
+    }) as Attempt;
+
+  it("a mined transaction is reported as included, never as accepted by the operators", () => {
+    for (const indexed of ["changed", "not-seen", null] as const) {
+      const view = sub.outcomeView(attempt({ indexed }));
+      const text = [...view.lines, view.warning ?? ""].join(" ");
+      expect(text).toMatch(/included in block 1234/i);
+      expect(text).toMatch(/does not confirm/i);
+      expect(text).not.toMatch(ACCEPTANCE_CLAIM);
+      if (indexed === "not-seen") expect(text).toMatch(/not yet/i);
+      if (indexed === "changed") expect(text).toMatch(/validator count/i);
+    }
+  });
+
+  it("with nothing observed (a page reached without its submission), says nothing about the outcome", () => {
+    const view = sub.outcomeView(null);
+    const text = [...view.lines, view.warning ?? ""].join(" ");
+    expect(text).not.toMatch(ACCEPTANCE_CLAIM);
+    expect(text).not.toMatch(/included in block/i);
+    expect(text).toMatch(/cluster/i);
+  });
+
+  it("every status names what was observed and what to do, without raw diagnostic data", () => {
+    for (const phase of [
+      "checking",
+      "refused",
+      "awaiting-wallet",
+      "rejected",
+      "pending",
+      "mined",
+      "reverted",
+      "uncertain",
+    ] as const) {
+      for (const reorg of [false, true]) {
+        const view = sub.statusView(
+          attempt({
+            phase,
+            reorg,
+            refusal: phase === "refused" ? "nonce-advanced" : null,
+            indexed: null,
+          }),
+        );
+        const text = view?.text ?? "";
+        expect(text).not.toMatch(ACCEPTANCE_CLAIM);
+        expect(text).not.toMatch(RAW_DIAGNOSTIC);
+        if (phase === "awaiting-wallet") expect(text).toMatch(/wallet/i);
+        if (phase === "pending") expect(text).toMatch(/waiting|not yet/i);
+        if (phase === "uncertain") expect(view?.action).toBe("check-again");
+      }
+    }
+  });
+
+  it("telemetry says mined, reverted or failed, with a reason code and no message", () => {
+    const err = Object.assign(
+      new Error("Request Arguments: data: 0x" + "ab".repeat(80)),
+      { code: -32000 },
+    );
+    for (const [a, status] of [
+      [attempt({ phase: "mined" }), "mined"],
+      [attempt({ phase: "reverted" }), "reverted"],
+      [attempt({ phase: "rejected" }), "error"],
+      [attempt({ phase: "uncertain" }), "error"],
+    ] as const) {
+      const props = sub.submissionTelemetry(a, err);
+      expect(props).not.toBeNull();
+      expect(props!.status).toBe(status);
+      expect(JSON.stringify(props)).not.toMatch(RAW_DIAGNOSTIC);
+      expect(JSON.stringify(props)).not.toMatch(/success|accepted/i);
+      expect(props!.validators_amount).toBe(2);
+    }
+    expect(
+      sub.submissionTelemetry(attempt({ phase: "pending" }), null),
+    ).toBeNull();
+  });
+
+  it("an error the wallet reports is named by its kind, never by its message", () => {
+    const viemLike = Object.assign(new Error("x"), {
+      shortMessage: "User rejected the request.",
+      metaMessages: ["Request Arguments:\n  data: 0x" + "cd".repeat(200)],
+      cause: { code: 4001 },
+    });
+    expect(sub.walletErrorKind(viemLike)).toBe("rejected");
+    expect(sub.walletErrorKind(new Error("boom"))).toBe("failed");
+    expect(sub.walletErrorKind({ code: 4001 })).toBe("rejected");
+    expect(sub.walletErrorKind({ name: "UserRejectedRequestError" })).toBe(
+      "rejected",
+    );
+    for (const kind of ["rejected", "failed", "receipt"] as const)
+      expect(sub.walletErrorText(kind)).not.toMatch(RAW_DIAGNOSTIC);
+  });
+
+  it("what the page shows is what the request carries", async () => {
+    const c = await importCase("hoodi", 4, 3, 300);
+    const view = sub.confirmationView({
+      intent: { ok: true, intent: c.intent },
+      attempt: null,
+      context: { ok: true, context: c.context },
+    });
+    expect(view.canRegister).toBe(true);
+    expect(view.count).toBe(3);
+    expect(view.operatorIds).toEqual(c.operators);
+    expect(view.publicKeys).toEqual(
+      c.content.shares.map((s) => s.payload.publicKey.toLowerCase()),
+    );
+    const d = await decide(c);
+    expect(d.ok).toBe(true);
+    if (d.ok && d.request.functionName === "bulkRegisterValidator") {
+      expect(d.request.args.publicKeys).toEqual(view.publicKeys);
+      expect(d.request.args.operatorIds).toEqual(view.operatorIds.map(BigInt));
+    }
+    // a busy attempt, or the hold, takes the button away
+    for (const phase of [
+      "checking",
+      "awaiting-wallet",
+      "pending",
+      "uncertain",
+    ] as const)
+      expect(
+        sub.confirmationView({
+          intent: { ok: true, intent: c.intent },
+          attempt: attempt({ phase }),
+          context: { ok: true, context: c.context },
+        }).canRegister,
+      ).toBe(false);
+    expect(
+      sub.confirmationView({
+        intent: { ok: true, intent: c.intent },
+        attempt: null,
+        context: { ok: true, context: contextFor("hoodi", "hold") },
+      }).canRegister,
+    ).toBe(false);
+    for (const phase of ["refused", "rejected", "reverted"] as const)
+      expect(
+        sub.confirmationView({
+          intent: { ok: true, intent: c.intent },
+          attempt: attempt({ phase }),
+          context: { ok: true, context: c.context },
+        }).canRegister,
+      ).toBe(true);
+  });
+});
+
+// ===========================================================================
+
+describe("seeded sweep: matrix pairs and traces against a separately written transition table", () => {
+  beforeAll(loadAll, 120_000);
+
+  /** The rows of the state and event matrix that reach submission. */
+  type Phase =
+    | "selected"
+    | "checking"
+    | "refused"
+    | "awaiting-wallet"
+    | "rejected"
+    | "pending"
+    | "mined"
+    | "reverted"
+    | "uncertain";
+  type Action =
+    | "click"
+    | "change-nonce+1"
+    | "change-nonce+65536"
+    | "change-nonce-1"
+    | "change-registered"
+    | "change-lookup-failed"
+    | "change-cluster"
+    | "change-capacity"
+    | "change-file"
+    | "change-wallet"
+    | "change-chain-hold"
+    | "restore"
+    | "approve"
+    | "reject"
+    | "wallet-error"
+    | "mine-success"
+    | "mine-revert"
+    | "receipt-lost"
+    | "reorg"
+    | "check-again"
+    | "remount"
+    | "reload";
+  const ACTIONS: Action[] = [
+    "click",
+    "change-nonce+1",
+    "change-nonce+65536",
+    "change-nonce-1",
+    "change-registered",
+    "change-lookup-failed",
+    "change-cluster",
+    "change-capacity",
+    "change-file",
+    "change-wallet",
+    "change-chain-hold",
+    "restore",
+    "approve",
+    "reject",
+    "wallet-error",
+    "mine-success",
+    "mine-revert",
+    "receipt-lost",
+    "reorg",
+    "check-again",
+    "remount",
+    "reload",
+  ];
+
+  /**
+   * The transition table, written from the matrix rather than from the code:
+   * what an action does in each phase, and whether it sends a wallet request.
+   * `world` says whether every fresh read matches the selection.
+   */
+  const table = (
+    phase: Phase,
+    action: Action,
+    worldMatches: boolean,
+    hasHash: boolean,
+    receiptKnown: "success" | "reverted" | null,
+  ): { phase: Phase; sends: boolean } => {
+    const busy =
+      phase === "awaiting-wallet" ||
+      phase === "pending" ||
+      phase === "uncertain";
+    switch (action) {
+      case "click":
+        if (busy) return { phase, sends: false };
+        // the same selection after it was mined is not sent again
+        if (phase === "mined") return { phase, sends: false };
+        return worldMatches
+          ? { phase: "awaiting-wallet", sends: true }
+          : { phase: "refused", sends: false };
+      case "approve":
+        return phase === "awaiting-wallet"
+          ? { phase: "pending", sends: false }
+          : { phase, sends: false };
+      case "reject":
+        return phase === "awaiting-wallet" && !hasHash
+          ? { phase: "rejected", sends: false }
+          : { phase, sends: false };
+      case "wallet-error":
+        return phase === "awaiting-wallet" && !hasHash
+          ? { phase: "uncertain", sends: false }
+          : { phase, sends: false };
+      case "mine-success":
+        return phase === "pending"
+          ? { phase: "mined", sends: false }
+          : { phase, sends: false };
+      case "mine-revert":
+        return phase === "pending"
+          ? { phase: "reverted", sends: false }
+          : { phase, sends: false };
+      case "receipt-lost":
+        return phase === "pending"
+          ? { phase: "uncertain", sends: false }
+          : { phase, sends: false };
+      case "reorg":
+        return phase === "mined" || phase === "pending"
+          ? { phase: "uncertain", sends: false }
+          : { phase, sends: false };
+      case "check-again":
+        if (phase !== "uncertain") return { phase, sends: false };
+        if (!hasHash) return { phase: "rejected", sends: false };
+        return receiptKnown === "success"
+          ? { phase: "mined", sends: false }
+          : receiptKnown === "reverted"
+            ? { phase: "reverted", sends: false }
+            : { phase, sends: false };
+      case "reload":
+        return { phase: "selected", sends: false };
+      default:
+        // input changes and a remount never send and never move a phase
+        return { phase, sends: false };
+    }
+  };
+
+  const CHANGES: Partial<Record<Action, (w: World, c: ImportCase) => void>> = {
+    "change-nonce+1": (w) => (w.nonce += 1),
+    "change-nonce+65536": (w) => (w.nonce += 65536),
+    "change-nonce-1": (w) => (w.nonce -= 1),
+    "change-registered": (w, c) =>
+      w.registered.add(c.intent.validators[0].publicKey),
+    "change-lookup-failed": (w, c) =>
+      w.lookupFail.set(c.intent.validators.at(-1)!.publicKey, "unavailable"),
+    "change-cluster": (w) => (w.cluster = "unavailable"),
+    "change-capacity": (w) =>
+      (w.capacity = {
+        status: "ok",
+        maxAddable: 0,
+        permissioned: false,
+        deleted: false,
+        exceeded: true,
+      }),
+    "change-file": (w) => (w.fileBytes = null),
+    "change-wallet": (w) => (w.wallet = { ...w.wallet, address: OWNER_B }),
+    "change-chain-hold": (w) => (w.clock = "hold"),
+  };
+
+  const runTrace = async (c: ImportCase, actions: Action[], label: string) => {
+    let session = ses.createSubmissionSession();
+    let world = worldFor(c.deployment, c.intent, c.bytes, c.nonce);
+    const pristine = () => worldFor(c.deployment, c.intent, c.bytes, c.nonce);
+    let worldMatches = true;
+    let phase: Phase = "selected";
+    let sends: {
+      request: SubmitExports.WalletRequest;
+      settle: (r: SentReceipt | Error) => void;
+      onHash: (h: string) => void;
+    }[] = [];
+    let hasHash = false;
+    let receiptKnown: "success" | "reverted" | null = null;
+    let reorgNext = false;
+    let totalSends = 0;
+    const expectedData = expectedCall(
+      c.content.shares
+        .slice(0, c.intent.validators.length)
+        .map((s) => s.payload),
+      c.operators,
+      NEW_CLUSTER,
+    );
+    const make = () =>
+      ses.createSubmitter({
+        session,
+        check: (intent) => sub.runFinalCheck(intent, ioFor(world)),
+        send: (request, onHash) =>
+          new Promise<SentReceipt>((resolve, reject) => {
+            totalSends += 1;
+            sends.push({
+              request,
+              onHash,
+              settle: (r) => (r instanceof Error ? reject(r) : resolve(r)),
+            });
+          }),
+        afterMined: async () => ({ indexed: true, reorg: reorgNext }),
+        readReceipt: async (hash) =>
+          receiptKnown
+            ? {
+                transactionHash: hash,
+                status: receiptKnown,
+                blockNumber: 9n,
+                blockHash: `0x${sha("b9")}`,
+              }
+            : null,
+      });
+    let submitter = make();
+    const settle = async () => {
+      for (let i = 0; i < 6; i += 1) await tick();
+    };
+    for (const [step, action] of actions.entries()) {
+      const where = `${label} step ${step} ${action} from ${phase}`;
+      const sendsBefore = totalSends;
+      const expected = table(
+        phase,
+        action,
+        worldMatches,
+        hasHash,
+        receiptKnown,
+      );
+      const last = sends.at(-1);
+      switch (action) {
+        case "click":
+          await submitter.click(c.intent, "scope");
+          break;
+        case "approve":
+          if (phase === "awaiting-wallet" && last) {
+            last.onHash(`0x${sha(`h${step}`)}`);
+            hasHash = true;
+          }
+          break;
+        case "reject":
+          if (phase === "awaiting-wallet" && last && !hasHash)
+            last.settle(Object.assign(new Error("rejected"), { code: 4001 }));
+          break;
+        case "wallet-error":
+          if (phase === "awaiting-wallet" && last && !hasHash)
+            last.settle(new Error("wallet broke"));
+          break;
+        case "mine-success":
+        case "mine-revert":
+          if (phase === "pending" && last) {
+            reorgNext = false;
+            last.settle({
+              transactionHash: `0x${sha("x")}`,
+              status: action === "mine-success" ? "success" : "reverted",
+              blockNumber: 7n,
+              blockHash: `0x${sha("b7")}`,
+            });
+          }
+          break;
+        case "receipt-lost":
+          if (phase === "pending" && last) last.settle(new Error("timeout"));
+          break;
+        case "reorg": {
+          const a = ses.latestAttempt(session.get(), "scope");
+          if (a && (phase === "mined" || phase === "pending"))
+            session.dispatch({ type: "reorg", id: a.id });
+          break;
+        }
+        case "check-again":
+          receiptKnown =
+            phase === "uncertain" && hasHash
+              ? rng(step + SEED)() < 0.5
+                ? "success"
+                : null
+              : receiptKnown;
+          await submitter.checkAgain("scope");
+          break;
+        case "remount":
+          submitter = make();
+          break;
+        case "reload":
+          session = ses.createSubmissionSession();
+          sends = [];
+          hasHash = false;
+          receiptKnown = null;
+          submitter = make();
+          break;
+        case "restore":
+          world = pristine();
+          worldMatches = true;
+          break;
+        default:
+          CHANGES[action]!(world, c);
+          worldMatches = false;
+      }
+      await settle();
+      const now = ses.latestAttempt(session.get(), "scope");
+      const observed: Phase = now ? (now.phase as Phase) : "selected";
+      // the check for "check-again" recomputes the expected phase with the receipt it saw
+      const expectedPhase =
+        action === "check-again"
+          ? table(phase, action, worldMatches, hasHash, receiptKnown).phase
+          : expected.phase;
+      expect(observed, where).toBe(expectedPhase);
+      expect(totalSends - sendsBefore, where).toBe(expected.sends ? 1 : 0);
+      // every request that reaches the wallet is exactly the selection
+      if (totalSends > sendsBefore) {
+        const sent = sends.at(-1)!.request;
+        expect(encodedRequest(sent), where).toBe(expectedData);
+        hasHash = false;
+      }
+      // at most one request in flight per owner and network
+      const busy = session
+        .get()
+        .attempts.filter((a) =>
+          ["checking", "awaiting-wallet", "pending", "uncertain"].includes(
+            a.phase,
+          ),
+        );
+      expect(busy.length, where).toBeLessThanOrEqual(1);
+      // no status ever claims acceptance or shows raw diagnostics
+      if (now) {
+        const text = sub.statusView(now)?.text ?? "";
+        expect(text, where).not.toMatch(ACCEPTANCE_CLAIM);
+        expect(text, where).not.toMatch(RAW_DIAGNOSTIC);
+      }
+      if (observed === "mined" || observed === "reverted") receiptKnown = null;
+      phase = observed;
+    }
+  };
+
+  const targets: {
+    label: string;
+    deployment: DeploymentName;
+    count: number;
+    validators: number;
+    first: number;
+  }[] = [
+    {
+      label: "hoodi-4-bulk",
+      deployment: "hoodi",
+      count: 4,
+      validators: 3,
+      first: 65534,
+    },
+    {
+      label: "hoodi-7-single",
+      deployment: "hoodi",
+      count: 7,
+      validators: 1,
+      first: 65536,
+    },
+    {
+      label: "stage-10-single",
+      deployment: "hoodi-stage",
+      count: 10,
+      validators: 1,
+      first: 1,
+    },
+    {
+      label: "stage-13-single",
+      deployment: "hoodi-stage",
+      count: 13,
+      validators: 1,
+      first: 0,
+    },
+    {
+      label: "hoodi-4-at-65537",
+      deployment: "hoodi",
+      count: 4,
+      validators: 2,
+      first: 65537,
+    },
+  ];
+
+  it("every matrix pair at least once, from every phase", async () => {
+    const c = await importCase("hoodi", 4, 2, 65535);
+    // a prefix that reaches each phase, then each action from it
+    const reach: Record<Phase, Action[]> = {
+      selected: [],
+      checking: [],
+      refused: ["change-nonce+1", "click", "restore"],
+      "awaiting-wallet": ["click"],
+      rejected: ["click", "reject"],
+      pending: ["click", "approve"],
+      mined: ["click", "approve", "mine-success"],
+      reverted: ["click", "approve", "mine-revert"],
+      uncertain: ["click", "approve", "receipt-lost"],
+    };
+    let pairs = 0;
+    for (const [from, prefix] of Object.entries(reach)) {
+      if (from === "checking") continue;
+      for (const action of ACTIONS) {
+        await runTrace(c, [...prefix, action], `pair ${from}/${action}`);
+        pairs += 1;
+      }
+    }
+    expect(pairs).toBe(8 * ACTIONS.length);
+  }, 120_000);
+
+  it("32 seeded traces of 1 to 12 actions per target", async () => {
+    const random = rng(SEED);
+    for (const t of targets) {
+      const c = await importCase(t.deployment, t.count, t.validators, t.first);
+      for (let trace = 0; trace < 32; trace += 1) {
+        const length = 1 + Math.floor(random() * 12);
+        const actions = Array.from(
+          { length },
+          () => ACTIONS[Math.floor(random() * ACTIONS.length)],
+        );
+        await runTrace(
+          c,
+          actions,
+          `seed ${SEED} ${t.label} trace ${trace} [${actions.join(",")}]`,
+        );
+      }
+    }
+  }, 600_000);
+
+  it("nonces across 65535 and 65536 are compared in full at the click", async () => {
+    for (const first of [0, 1, 65535, 65536, 65537]) {
+      const c = await importCase("hoodi", 4, 1, first);
+      for (const delta of [0, 1, 65536, -1]) {
+        const nonce = first + delta;
+        if (nonce < 0) continue;
+        const r = refusal(await decide(c, (w) => (w.nonce = nonce)));
+        expect(r, `${first}+${delta}`).toBe(
+          delta === 0 ? "sent" : delta > 0 ? "nonce-advanced" : "nonce-behind",
+        );
+      }
+    }
+  }, 120_000);
+});

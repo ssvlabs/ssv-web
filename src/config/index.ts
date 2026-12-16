@@ -23,6 +23,13 @@ export const globals = {
     DECA_CLUSTER: 30,
     TRISKAIDEKA_CLUSTER: 20,
   },
+  /** Per registration transaction when every share carries its proof. */
+  PROOF_VALIDATORS_COUNT_PER_CLUSTER_SIZE: {
+    QUAD_CLUSTER: 65,
+    SEPT_CLUSTER: 40,
+    DECA_CLUSTER: 28,
+    TRISKAIDEKA_CLUSTER: 20,
+  },
   SOFT_MIN_OPERATOR_YEARLY_FEE: 2789300000000000n,
   BLOCKS_PER_DAY: 7160n,
   OPERATORS_PER_PAGE: 50,

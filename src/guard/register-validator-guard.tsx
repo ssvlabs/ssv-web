@@ -11,6 +11,7 @@ import { createFileSetter } from "@/lib/utils/valtio";
 import { isFrom } from "@/lib/utils/router.ts";
 import type { KeySharesItem } from "@ssv-labs/ssv-sdk/keys";
 import type { ShareBinding, SharePayload } from "@/lib/registration/generate";
+import type { ImportBinding } from "@/lib/registration/selection";
 
 const startingRoutes = ["online", "offline", "keyshares", "select-operators"];
 
@@ -27,6 +28,12 @@ export const [RegisterValidatorGuard, useRegisterValidatorContext] =
        * context, mode and nonce. Null for shares from an uploaded file.
        */
       sharesBinding: null as ShareBinding | null,
+      /**
+       * What shares from a keyshares file with proofs were selected for: the
+       * file's digest, the registration context, the account nonce and each
+       * validator's nonce. Null otherwise.
+       */
+      sharesImport: null as ImportBinding | null,
 
       selectedValidatorsCount: 0,
       depositAmount: 0n,
@@ -69,10 +76,12 @@ export const [RegisterValidatorGuard, useRegisterValidatorContext] =
       "/join/validator/:clusterHash/keyshares": (state) => {
         state.keysharesFile = createFileSetter();
         state.sharesBinding = null;
+        state.sharesImport = null;
       },
       "/join/validator/keyshares": (state) => {
         state.keysharesFile = createFileSetter();
         state.sharesBinding = null;
+        state.sharesImport = null;
       },
       "/join/validator/:nested/*": (state, { match }) => {
         if (state.started) return;
@@ -103,8 +112,12 @@ export const useSelectedOperatorIds = () => {
   const inCluster = Boolean(useClusterPageParams().clusterHash);
   const cluster = useCluster();
 
-  const { hasSelectedOperators, selectedOperatorsIds, keysharesFile } =
-    useRegisterValidatorContext();
+  const {
+    hasSelectedOperators,
+    selectedOperatorsIds,
+    keysharesFile,
+    sharesImport,
+  } = useRegisterValidatorContext();
 
   const { data: shares } = useKeysharesSchemaValidation(
     keysharesFile.files?.at(0) || null,
@@ -116,13 +129,16 @@ export const useSelectedOperatorIds = () => {
         ? getOperatorIds(cluster.data?.operators ?? [])
         : hasSelectedOperators
           ? selectedOperatorsIds
-          : shares?.[0].payload.operatorIds ?? [],
+          : sharesImport
+            ? [...sharesImport.operatorIds]
+            : shares?.[0].payload.operatorIds ?? [],
     );
   }, [
     inCluster,
     cluster.data?.operators,
     hasSelectedOperators,
     selectedOperatorsIds,
+    sharesImport,
     shares,
   ]);
 };

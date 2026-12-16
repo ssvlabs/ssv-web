@@ -38,7 +38,7 @@ import {
   importCapacityIds,
   registrationCap,
 } from "./selection";
-import type { Attempt } from "./submit-session";
+import type { Attempt, SubmissionState } from "./submit-session";
 
 // ---------------------------------------------------------------------------
 // Paths and scopes
@@ -391,7 +391,9 @@ export type SubmissionRefusal =
   | "shares-changed"
   | "changed"
   | "busy"
-  | "submitted";
+  | "submitted"
+  | "wallet-chain"
+  | "wallet-unanswered";
 
 export interface NonceDetail {
   shares: number;
@@ -552,6 +554,8 @@ export interface WalletState {
   address: string | undefined;
   chainId: number | undefined;
   isConnected: boolean;
+  /** The connection the app's copy of the wallet comes from. */
+  connector?: string;
 }
 
 export interface FinalCheckIo {
@@ -589,7 +593,8 @@ export interface FinalCheckIo {
 const sameWallet = (a: WalletState, b: WalletState) =>
   (a.address ?? "").toLowerCase() === (b.address ?? "").toLowerCase() &&
   a.chainId === b.chainId &&
-  a.isConnected === b.isConnected;
+  a.isConnected === b.isConnected &&
+  (a.connector ?? null) === (b.connector ?? null);
 
 const sameEntry = (a: NetworkEntry | undefined, b: NetworkEntry | undefined) =>
   JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
@@ -674,6 +679,102 @@ export const runFinalCheck = async (
     capacity,
     fileRead,
   });
+};
+
+// ---------------------------------------------------------------------------
+// The wallet's own chain, asked last
+// ---------------------------------------------------------------------------
+
+export type WalletChainAnswer = { ok: true; chainId: number } | { ok: false };
+
+const WALLET_CHAIN_TIMEOUT_MS = 10_000;
+
+/** A chain id as a wallet spells it: hex, a number or decimal digits. */
+export const walletChainFrom = (raw: unknown): WalletChainAnswer => {
+  let id: number | null = null;
+  if (typeof raw === "number") id = raw;
+  else if (typeof raw === "string") {
+    if (/^0x[0-9a-f]+$/i.test(raw)) id = Number.parseInt(raw.slice(2), 16);
+    else if (/^[0-9]+$/.test(raw)) id = Number(raw);
+  }
+  return id !== null && Number.isSafeInteger(id) && id > 0
+    ? { ok: true, chainId: id }
+    : { ok: false };
+};
+
+/**
+ * Asks the wallet itself which chain it is on, once. No answer, a failure or
+ * an answer later than the timeout is no answer.
+ */
+export const askWalletChain = async (
+  provider: unknown,
+  timeoutMs = WALLET_CHAIN_TIMEOUT_MS,
+): Promise<WalletChainAnswer> => {
+  if (!isRecord(provider) || typeof provider.request !== "function")
+    return { ok: false };
+  const request = provider.request as (args: {
+    method: "eth_chainId";
+  }) => Promise<unknown>;
+  const late = Symbol("late");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const answer = await Promise.race([
+      request.call(provider, { method: "eth_chainId" }),
+      new Promise<typeof late>((resolve) => {
+        timer = setTimeout(() => resolve(late), timeoutMs);
+      }),
+    ]);
+    return answer === late ? { ok: false } : walletChainFrom(answer);
+  } catch {
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/** A decided request goes only to a wallet that says it is on the chain. */
+export const decideWalletChain = (
+  decision: SubmissionDecision,
+  chainId: number | undefined,
+  answer: WalletChainAnswer,
+): SubmissionDecision => {
+  if (!decision.ok) return decision;
+  if (!answer.ok) return refuse("wallet-unanswered");
+  if (answer.chainId !== chainId) return refuse("wallet-chain");
+  return decision;
+};
+
+export interface SubmissionCheckIo extends FinalCheckIo {
+  /** The wallet's own answer to which chain it is on, asked now. */
+  askWalletChain: () => Promise<WalletChainAnswer>;
+}
+
+/**
+ * The final check of a proof-mode click, then the wallet's own chain: after
+ * every read, and only for a click the reads allow, the wallet is asked
+ * which chain it is on. A wallet that answers another chain, or none, gets
+ * no request, whatever the app was told about it. A wallet, network or
+ * selection that changed while the wallet answered refuses the click.
+ */
+export const runSubmissionCheck = async (
+  clicked: SubmissionIntent,
+  io: SubmissionCheckIo,
+): Promise<SubmissionDecision> => {
+  const wallet = io.wallet();
+  const entry = io.entry();
+  const decision = await runFinalCheck(clicked, io);
+  if (!decision.ok) return decision;
+  let answer: WalletChainAnswer;
+  try {
+    answer = await io.askWalletChain();
+  } catch {
+    answer = { ok: false };
+  }
+  if (!sameWallet(io.wallet(), wallet) || !sameEntry(io.entry(), entry))
+    return refuse("context-changed");
+  const now = io.intent();
+  if (!now.ok || now.intent.key !== clicked.key) return refuse("changed");
+  return decideWalletChain(decision, entry?.networkId, answer);
 };
 
 // ---------------------------------------------------------------------------
@@ -880,6 +981,10 @@ const REFUSAL_TEXT: Record<SubmissionRefusal, string> = {
   changed:
     "Your selection changed while it was being checked. Nothing was sent; review it and register again.",
   busy: "A registration from this account is already waiting for your wallet or the network.",
+  "wallet-chain":
+    "Your wallet says it is on another network than this registration's. Nothing was sent. Switch your wallet to this network, then register again.",
+  "wallet-unanswered":
+    "Your wallet did not say which network it is on. Nothing was sent. Check that your wallet is unlocked and connected, then register again.",
   submitted:
     "This selection was already included in a block. Open your cluster to follow it.",
   "unbound-shares":
@@ -910,23 +1015,36 @@ export const submissionRefusalText = (
   return REFUSAL_TEXT[reason] ?? REFUSAL_TEXT.changed;
 };
 
-export type WalletErrorKind = "rejected" | "failed";
+export type WalletErrorKind = "rejected" | "failed" | "wrong-chain";
 
-/** Whether the owner rejected the request, from the error's codes only. */
+const CHAIN_MISMATCH = new Set([
+  "ChainMismatchError",
+  "ConnectorChainMismatchError",
+]);
+
+/**
+ * Whether the owner rejected the request, or the wallet library refused it
+ * before the send because the wallet is on another chain, from the error's
+ * codes and names only.
+ */
 export const walletErrorKind = (error: unknown): WalletErrorKind => {
   let e: unknown = error;
+  let wrongChain = false;
   for (let depth = 0; depth < 8 && isRecord(e); depth += 1) {
     if (e.code === 4001 || e.name === "UserRejectedRequestError")
       return "rejected";
+    if (typeof e.name === "string" && CHAIN_MISMATCH.has(e.name))
+      wrongChain = true;
     e = e.cause;
   }
   if (e instanceof Error && (e as { code?: unknown }).code === 4001)
     return "rejected";
-  return "failed";
+  return wrongChain ? "wrong-chain" : "failed";
 };
 
 export const walletErrorText = (kind: WalletErrorKind | "receipt"): string => {
   if (kind === "rejected") return "The request was rejected in your wallet.";
+  if (kind === "wrong-chain") return REFUSAL_TEXT["wallet-chain"];
   if (kind === "receipt")
     return "The transaction's outcome could not be observed.";
   return "Your wallet reported an error.";
@@ -947,6 +1065,10 @@ export interface StatusView {
   text: string;
   action?: "check-again";
 }
+
+/** What lifts the block of a transaction that is never found, and what it does not undo. */
+const NEVER_FOUND =
+  "If it is never found, reloading the page lifts this block; the transaction may still be included later, and every registration is checked again first.";
 
 /** The status of an attempt, in observed facts and the next step. */
 export const statusView = (attempt: Attempt | null): StatusView | null => {
@@ -996,9 +1118,9 @@ export const statusView = (attempt: Attempt | null): StatusView | null => {
         kind: "uncertain",
         action: "check-again",
         text: attempt.reorg
-          ? "The block that included your transaction was replaced by a chain reorganization, so whether it is included now is not known. Check again before registering again."
+          ? `The block that included your transaction was replaced by a chain reorganization, so whether it is included now is not known. Check again before registering again. ${NEVER_FOUND}`
           : attempt.hash
-            ? "The outcome of your transaction could not be observed yet. Check again to look for it before registering again."
+            ? `The outcome of your transaction could not be observed yet. Check again to look for it before registering again. ${NEVER_FOUND}`
             : "Your wallet reported an error, so whether it sent the transaction is not known. Check your wallet's activity, then check again.",
       };
     default:
@@ -1025,7 +1147,27 @@ export interface ConfirmationView {
   operatorIds: number[];
   publicKeys: string[];
   notice: ConfirmationNotice | null;
+  /** The outcome of an earlier attempt from another selection, not yet shown. */
+  earlier: ConfirmationNotice | null;
 }
+
+const validatorsText = (n: number) => `${n} validator${n === 1 ? "" : "s"}`;
+
+/** An earlier attempt's observed outcome, attributed to that attempt. */
+const earlierNotice = (attempt: Attempt): ConfirmationNotice | null => {
+  const block = attempt.block?.number;
+  if (attempt.phase === "mined" && block)
+    return {
+      kind: "mined",
+      text: `An earlier registration of ${validatorsText(attempt.validators)} from this account was included in block ${block}. This does not confirm that the operators run those validators.`,
+    };
+  if (attempt.phase === "reverted" && block)
+    return {
+      kind: "reverted",
+      text: `An earlier registration of ${validatorsText(attempt.validators)} from this account was included in block ${block} but reverted, so those validators were not registered.`,
+    };
+  return null;
+};
 
 const CONTEXT_TEXT =
   "This network's latest data could not be confirmed for your wallet, so nothing can be sent now. Check your wallet's account and network.";
@@ -1038,9 +1180,17 @@ export const confirmationView = (input: {
   intent: IntentResult;
   attempt: Attempt | null;
   context: ContextResult;
+  /** Whether the success page was opened for an attempt. */
+  shown?: (id: number) => boolean;
 }): ConfirmationView => {
   const { intent, attempt, context } = input;
   const busy = attempt !== null && BUSY_PHASES.has(attempt.phase);
+  const own =
+    intent.ok && attempt !== null && attempt.intentKey === intent.intent.key;
+  const earlier =
+    attempt && !busy && !own && !(input.shown?.(attempt.id) ?? false)
+      ? earlierNotice(attempt)
+      : null;
   if (!intent.ok)
     return {
       canRegister: false,
@@ -1051,13 +1201,14 @@ export const confirmationView = (input: {
       notice: busy
         ? statusView(attempt)
         : { kind: "intent", text: submissionRefusalText(intent.reason) },
+      earlier,
     };
   const shown = {
     count: intent.intent.validators.length,
     operatorIds: [...intent.intent.operatorIds],
     publicKeys: intent.intent.validators.map((v) => v.publicKey),
+    earlier,
   };
-  const own = attempt !== null && attempt.intentKey === intent.intent.key;
   const status = busy || own ? statusView(attempt) : null;
   if (busy) return { ...shown, canRegister: false, notice: status };
   if (!context.ok)
@@ -1141,6 +1292,63 @@ export const outcomeView = (attempt: Attempt | null): OutcomeView => {
     warning:
       "Inclusion in a block does not confirm that the operators run your validators. Follow their status on the cluster page.",
   };
+};
+
+export type SuccessView =
+  | { kind: "today" }
+  | {
+      kind: "observed";
+      attempt: Attempt | null;
+      view: OutcomeView;
+      title: string;
+      lead: string | null;
+    };
+
+/**
+ * What the success page shows. Mainnet, and Hoodi before the hold, keep
+ * today's page. In proof mode the page reports only an outcome of the
+ * current owner, network and context: the one it was opened for, or the
+ * owner's latest attempt; with none, it says that nothing was observed.
+ */
+export const successView = (input: {
+  path: "bound" | "unbound";
+  state: SubmissionState;
+  /** The attempt the confirmation page opened the success page for. */
+  opened: number | null | undefined;
+  scope: string;
+  context: ContextResult | null;
+  /** Today's request was sent from this page session (pre-hold page). */
+  todaySent: boolean;
+}): SuccessView => {
+  const { state, scope, context } = input;
+  const attributed = (a: Attempt | null | undefined): Attempt | null =>
+    a &&
+    a.mode === "pop" &&
+    a.scope === scope &&
+    (!context?.ok || a.contextKey === context.context.key)
+      ? a
+      : null;
+  const observed = (a: Attempt | null): SuccessView => ({
+    kind: "observed",
+    attempt: a,
+    view: outcomeView(a),
+    title: a ? "Your registration transaction" : "Registration status",
+    lead: a ? "Sent for the following cluster:" : null,
+  });
+  if (input.opened !== null && input.opened !== undefined)
+    return observed(
+      attributed(state.attempts.find((a) => a.id === input.opened)),
+    );
+  if (input.path === "unbound") return { kind: "today" };
+  const latest = attributed(
+    [...state.attempts].reverse().find((a) => a.scope === scope),
+  );
+  if (latest) return observed(latest);
+  const mode = context?.ok ? context.context.mode : null;
+  if (input.todaySent && mode !== "pop" && mode !== "hold")
+    return { kind: "today" };
+  if (mode === "legacy") return { kind: "today" };
+  return observed(null);
 };
 
 export interface SubmissionTelemetry {

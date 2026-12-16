@@ -12,6 +12,10 @@ import { isFrom } from "@/lib/utils/router.ts";
 import type { KeySharesItem } from "@ssv-labs/ssv-sdk/keys";
 import type { ShareBinding, SharePayload } from "@/lib/registration/generate";
 import { outcomeOpen } from "@/lib/registration/submit-session";
+import { submissionScope } from "@/lib/registration/submit";
+import { getSSVNetworkDetails } from "@/hooks/use-ssv-network-details";
+import { getAccount } from "@wagmi/core";
+import { config } from "@/wagmi/config";
 import {
   clearImportSelection,
   selectedOperatorIdsFrom,
@@ -93,8 +97,18 @@ export const [RegisterValidatorGuard, useRegisterValidatorContext] =
         const activeRoute = inCluster ? match.params["*"] : match.params.nested;
 
         if (inCluster && activeRoute === "distribution-method") return;
-        // the outcome of a registration this page session saw included
-        if (activeRoute === "success" && outcomeOpen()) return;
+        // the outcome of a registration this page session saw included, for
+        // the owner and network that sent it only
+        if (
+          activeRoute === "success" &&
+          outcomeOpen(
+            submissionScope(
+              getSSVNetworkDetails()?.networkId,
+              getAccount(config).address,
+            ),
+          )
+        )
+          return;
 
         if (!state.started && startingRoutes.includes(activeRoute ?? "")) {
           state.started = true;

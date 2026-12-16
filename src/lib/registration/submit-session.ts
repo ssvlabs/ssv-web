@@ -13,6 +13,7 @@ import type {
   SubmissionDecision,
   SubmissionIntent,
   SubmissionRefusal,
+  WalletErrorKind,
   WalletRequest,
 } from "./submit";
 import { walletErrorKind } from "./submit";
@@ -45,6 +46,8 @@ export interface Attempt {
   indexed: "changed" | "not-seen" | null;
   /** A reorganization was observed after the receipt. */
   reorg: boolean;
+  /** The registration context the click was decided for, when it had one. */
+  contextKey: string | null;
 }
 
 export interface SubmissionState {
@@ -63,6 +66,7 @@ export interface BeginInput {
   mode: "legacy" | "pop";
   validators: number;
   operatorIds: readonly number[];
+  contextKey?: string | null;
 }
 
 export type SubmissionEvent =
@@ -75,7 +79,7 @@ export type SubmissionEvent =
     }
   | { type: "wallet"; id: number }
   | { type: "hash"; id: number; hash: string }
-  | { type: "wallet-error"; id: number; kind?: "rejected" | "failed" }
+  | { type: "wallet-error"; id: number; kind?: WalletErrorKind }
   | {
       type: "receipt";
       id: number;
@@ -84,7 +88,6 @@ export type SubmissionEvent =
       blockNumber: bigint;
       blockHash: string;
     }
-  | { type: "receipt-error"; id: number }
   | { type: "indexed"; id: number; changed: boolean }
   | { type: "reorg"; id: number }
   /** Checked again without a transaction to look for: free for a new click. */
@@ -145,6 +148,7 @@ export const submissionReducer = (
         block: null,
         indexed: null,
         reorg: false,
+        contextKey: event.contextKey ?? null,
       };
       return {
         nextId: state.nextId + 1,
@@ -175,6 +179,18 @@ export const submissionReducer = (
       );
     case "wallet-error":
       return update(state, event.id, (a) => {
+        // the library refused before the send: the wallet received nothing
+        if (
+          a.phase === "awaiting-wallet" &&
+          a.hash === null &&
+          event.kind === "wrong-chain"
+        )
+          return {
+            ...a,
+            phase: "refused",
+            refusal: "wallet-chain",
+            refusalNonce: null,
+          };
         if (a.phase === "awaiting-wallet" && a.hash === null)
           return {
             ...a,
@@ -200,10 +216,6 @@ export const submissionReducer = (
           reorg: false,
         };
       });
-    case "receipt-error":
-      return update(state, event.id, (a) =>
-        a.phase === "pending" ? { ...a, phase: "uncertain" } : null,
-      );
     case "indexed":
       return update(state, event.id, (a) =>
         a.phase === "mined" && a.indexed === null
@@ -233,10 +245,14 @@ export interface SubmissionSession {
   /** Starts an attempt; null while another attempt in its scope is busy. */
   begin: (input: BeginInput) => number | null;
   dispatch: (event: SubmissionEvent) => void;
+  /** The success page was opened for this attempt. */
+  markShown: (id: number) => void;
+  isShown: (id: number) => boolean;
 }
 
 export const createSubmissionSession = (): SubmissionSession => {
   let state = initialSubmissionState;
+  const shown = new Set<number>();
   const listeners = new Set<() => void>();
   const dispatch = (event: SubmissionEvent) => {
     const next = submissionReducer(state, event);
@@ -257,27 +273,46 @@ export const createSubmissionSession = (): SubmissionSession => {
       return state.attempts[state.attempts.length - 1].id;
     },
     dispatch,
+    markShown: (id) => {
+      shown.add(id);
+    },
+    isShown: (id) => shown.has(id),
   };
 };
 
 /** The page session's attempts: one per loaded page, shared by its mounts. */
 export const submissionSession = createSubmissionSession();
 
-/** Attempts whose outcome this page session has moved on to. */
-const shownOutcomes = new Set<number>();
-export const outcomeShown = (id: number) => shownOutcomes.has(id);
-export const markOutcomeShown = (id: number) => {
-  shownOutcomes.add(id);
+/** Whether the page session has moved on to an attempt's outcome. */
+export const outcomeShown = (
+  id: number,
+  session: SubmissionSession = submissionSession,
+) => session.isShown(id);
+export const markOutcomeShown = (
+  id: number,
+  session: SubmissionSession = submissionSession,
+) => session.markShown(id);
+
+/** Scopes that sent today's request (the pre-hold page) in this page session. */
+const todayScopes = new Set<string>();
+export const markTodaySent = (scope: string) => {
+  todayScopes.add(scope);
 };
+export const todaySent = (scope: string) => todayScopes.has(scope);
 
 /**
  * Whether the success page may open without the wizard's state: only for
- * the latest attempt of the session, once its outcome was moved on to (the
- * wizard's state is reset when the dashboard mounts the page again).
+ * the latest attempt of the current owner and network (its scope), once its
+ * outcome was moved on to (the wizard's state is reset when the dashboard
+ * mounts the page again). Another owner's or network's outcome never opens
+ * it.
  */
-export const outcomeOpen = (session: SubmissionSession = submissionSession) => {
-  const last = session.get().attempts.at(-1);
-  return Boolean(last && last.phase === "mined" && shownOutcomes.has(last.id));
+export const outcomeOpen = (
+  scope: string,
+  session: SubmissionSession = submissionSession,
+) => {
+  const last = latestAttempt(session.get(), scope);
+  return Boolean(last && last.phase === "mined" && session.isShown(last.id));
 };
 
 export interface SentReceipt {
@@ -360,6 +395,7 @@ export const createSubmitter = (io: SubmitterIo) => {
       mode: intent.mode,
       validators: intent.validators.length,
       operatorIds: intent.operatorIds,
+      contextKey: intent.contextKey,
     });
     if (id === null) return { sent: false, reason: "busy" };
     let decision: SubmissionDecision;

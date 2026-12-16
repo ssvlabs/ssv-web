@@ -45,6 +45,7 @@ import { useNavigate } from "react-router-dom";
 import { getAccount, getPublicClient, readContract } from "@wagmi/core";
 import { config } from "@/wagmi/config";
 import { GetterABI } from "@/lib/abi/getter";
+import { SetterABI } from "@/lib/abi/setter";
 import {
   getSSVNetworkDetails,
   useSSVNetworkDetails,
@@ -70,12 +71,14 @@ import type {
   WalletRequest,
 } from "@/lib/registration/submit";
 import {
+  askWalletChain,
   confirmationView,
   outcomeToShow,
   readSubmissionCapacity,
   readSubmissionCluster,
   readSubmissionFile,
   runFinalCheck,
+  runSubmissionCheck,
   submissionIntent,
   submissionPathFor,
   submissionRefusalText,
@@ -88,6 +91,7 @@ import {
   createSubmitter,
   latestAttempt,
   markOutcomeShown,
+  markTodaySent,
   outcomeShown,
   submissionSession,
 } from "@/lib/registration/submit-session";
@@ -303,8 +307,23 @@ const currentWallet = () => {
     address: account.address,
     chainId: account.chainId,
     isConnected: account.isConnected,
+    connector: account.connector?.uid,
   };
 };
+
+/** The connected wallet's own answer to which chain it is on, asked now. */
+const askConnectedWalletChain = async () =>
+  askWalletChain(
+    await getAccount(config)
+      .connector?.getProvider()
+      .catch(() => null),
+  );
+
+/** A request that would go out without a chain the wallet confirmed. */
+const unconfirmedChain = () =>
+  Object.assign(new Error("No confirmed chain for this request."), {
+    name: "ChainMismatchError",
+  });
 
 type WizardState = (typeof useRegisterValidatorContext)["state"];
 
@@ -413,6 +432,8 @@ const LegacyRegisterValidatorConfirmation: FC = () => {
           setRefusal(submissionRefusalText(decision.reason, decision.nonce));
           return;
         }
+        // the success page keeps today's sentence for today's request
+        markTodaySent(scope);
         return Promise.resolve(send(decision.request)).finally(release);
       })
       .catch(release);
@@ -588,6 +609,7 @@ const BoundRegisterValidatorConfirmation: FC<{
     intent,
     attempt,
     context: registration.result,
+    shown: outcomeShown,
   });
 
   // the attempt this page reached the success page with
@@ -604,7 +626,8 @@ const BoundRegisterValidatorConfirmation: FC<{
     const timer = setTimeout(() => {
       if (outcomeShown(id)) return;
       markOutcomeShown(id);
-      navigate(to);
+      // the success page reports this attempt, for its own owner only
+      navigate(to, { state: { registration: id } });
     }, 0);
     return () => clearTimeout(timer);
   }, [outcome, navigate]);
@@ -612,10 +635,10 @@ const BoundRegisterValidatorConfirmation: FC<{
   const submitter = (sent: SentTo, chainId: number | undefined) =>
     createSubmitter({
       session: submissionSession,
+      // the reads at the click, then the wallet's own chain, asked last
       check: (clicked: SubmissionIntent) =>
-        runFinalCheck(
-          clicked,
-          finalCheckIo({
+        runSubmissionCheck(clicked, {
+          ...finalCheckIo({
             intent: () =>
               submissionIntent(
                 intentInputOf(state, operatorIdsRef.current, inCluster),
@@ -628,19 +651,47 @@ const BoundRegisterValidatorConfirmation: FC<{
               sent.clusterHash = hash;
             },
           }),
-        ),
+          askWalletChain: askConnectedWalletChain,
+        }),
       send: async (request, onHash) => {
         sent.validatorCount = request.args.cluster.validatorCount;
+        // the request names the chain the wallet confirmed: the wallet
+        // library asks the wallet again right before sending and refuses
+        // another chain, and the wallet signs for this chain only; it goes
+        // to the registry the click's check compared with the page's target
+        const chainId = sent.context?.chainId as
+          | (typeof config)["chains"][number]["id"]
+          | undefined;
+        const address = sent.context?.registry;
+        if (!chainId || !address) throw unconfirmedChain();
         transactionModal.initiated();
         const hash =
           request.functionName === "registerValidator"
-            ? await registerValidator.send({
-                args: request.args,
+            ? await registerValidator.mutation.writeContractAsync({
+                abi: SetterABI,
+                address,
+                functionName: "registerValidator",
+                args: [
+                  request.args.publicKey,
+                  request.args.operatorIds,
+                  request.args.sharesData,
+                  request.args.cluster,
+                ],
                 value: request.value,
+                chainId,
               })
-            : await bulkRegisterValidator.send({
-                args: request.args,
+            : await bulkRegisterValidator.mutation.writeContractAsync({
+                abi: SetterABI,
+                address,
+                functionName: "bulkRegisterValidator",
+                args: [
+                  request.args.publicKeys,
+                  request.args.operatorIds,
+                  request.args.sharesData,
+                  request.args.cluster,
+                ],
                 value: request.value,
+                chainId,
               });
         sentByHash.set(hash.toLowerCase(), sent);
         onHash(hash);
@@ -754,6 +805,11 @@ const BoundRegisterValidatorConfirmation: FC<{
             fundingDays={fundingDays}
             effectiveBalance={effectiveBalance}
           />
+        )}
+        {view.earlier && (
+          <div role="status" data-submission-notice="earlier">
+            <Text variant="body-3-medium">{view.earlier.text}</Text>
+          </div>
         )}
         {view.notice && (
           <div

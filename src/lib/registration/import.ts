@@ -767,8 +767,13 @@ export type ImportRunState =
 export interface ImportState {
   file: ImportFileState;
   run: ImportRunState;
-  /** An explicit count, for the selection identity it was made for. */
+  /**
+   * An explicit count, for the selection identity it was made for. A count
+   * of 0 is an explicit "none": the owner withdrew the selection.
+   */
   choice: { key: string; count: number } | null;
+  /** A typed count that was not applied, for the selection it was typed for. */
+  typedOver?: { key: string; text: string } | null;
 }
 
 export type ImportEvent =
@@ -779,6 +784,8 @@ export type ImportEvent =
   | { type: "run-started"; runId: number; key: string }
   | { type: "run-finished"; runId: number; key: string; outcome: ImportOutcome }
   | { type: "choose"; key: string; count: number }
+  | { type: "choose-none"; key: string }
+  | { type: "refuse-count"; key: string; text: string }
   | { type: "withdraw" };
 
 const IDLE: ImportRunState = { status: "idle" };
@@ -854,10 +861,22 @@ export const importReducer = (
       };
     case "choose":
       if (!Number.isSafeInteger(event.count) || event.count < 1)
-        return { ...state, choice: null };
-      return { ...state, choice: { key: event.key, count: event.count } };
+        return { ...state, choice: null, typedOver: null };
+      return {
+        ...state,
+        choice: { key: event.key, count: event.count },
+        typedOver: null,
+      };
+    case "choose-none":
+      return {
+        ...state,
+        choice: { key: event.key, count: 0 },
+        typedOver: null,
+      };
+    case "refuse-count":
+      return { ...state, typedOver: { key: event.key, text: event.text } };
     case "withdraw":
-      return { ...state, choice: null };
+      return { ...state, choice: null, typedOver: null };
   }
 };
 

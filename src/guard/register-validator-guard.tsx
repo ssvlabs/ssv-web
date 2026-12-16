@@ -11,7 +11,11 @@ import { createFileSetter } from "@/lib/utils/valtio";
 import { isFrom } from "@/lib/utils/router.ts";
 import type { KeySharesItem } from "@ssv-labs/ssv-sdk/keys";
 import type { ShareBinding, SharePayload } from "@/lib/registration/generate";
-import type { ImportBinding } from "@/lib/registration/selection";
+import {
+  clearImportSelection,
+  selectedOperatorIdsFrom,
+  type ImportBinding,
+} from "@/lib/registration/selection";
 
 const startingRoutes = ["online", "offline", "keyshares", "select-operators"];
 
@@ -75,13 +79,11 @@ export const [RegisterValidatorGuard, useRegisterValidatorContext] =
       },
       "/join/validator/:clusterHash/keyshares": (state) => {
         state.keysharesFile = createFileSetter();
-        state.sharesBinding = null;
-        state.sharesImport = null;
+        clearImportSelection(state);
       },
       "/join/validator/keyshares": (state) => {
         state.keysharesFile = createFileSetter();
-        state.sharesBinding = null;
-        state.sharesImport = null;
+        clearImportSelection(state);
       },
       "/join/validator/:nested/*": (state, { match }) => {
         if (state.started) return;
@@ -124,15 +126,14 @@ export const useSelectedOperatorIds = () => {
   );
 
   return useMemo(() => {
-    return sortNumbers(
-      inCluster
-        ? getOperatorIds(cluster.data?.operators ?? [])
-        : hasSelectedOperators
-          ? selectedOperatorsIds
-          : sharesImport
-            ? [...sharesImport.operatorIds]
-            : shares?.[0].payload.operatorIds ?? [],
-    );
+    return selectedOperatorIdsFrom({
+      inCluster,
+      clusterOperatorIds: getOperatorIds(cluster.data?.operators ?? []),
+      hasSelectedOperators,
+      selectedOperatorsIds,
+      sharesImport,
+      legacyShares: shares,
+    });
   }, [
     inCluster,
     cluster.data?.operators,

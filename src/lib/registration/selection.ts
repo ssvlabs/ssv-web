@@ -11,18 +11,33 @@
  * count, and a count above the bound is ignored rather than reduced.
  *
  * What the page shows as selected is the payload Next hands on, built in one
- * place from the same values.
+ * place from the same values. The page's own wiring (the file reader, the
+ * run, the count field and its buttons, Next, the account reads) is made of
+ * the functions below, which the page calls with its raw inputs.
  */
 import { globals } from "@/config";
+import { sortNumbers } from "@/lib/utils/number";
+import { ref } from "valtio";
 import type { ContextResult, RegistrationContext } from "./context";
 import type { AccountState } from "./context-session";
 import { usesUnboundPath, type SharePayload } from "./generate";
 import {
   describeImportRefusal,
   importRunKey,
+  keysharesDigest,
+  readImportOperators,
+  readValidatorRegistration,
+  runProofImport,
   type ImportedFile,
   type ImportedValidator,
+  type ImportEvent,
+  type ImportOutcome,
+  type ImportServices,
   type ImportState,
+  type ImportTarget,
+  type LookupOptions,
+  type OperatorsReply,
+  type RegistrationLookup,
 } from "./import";
 
 export type CapMode = "legacy" | "pop";
@@ -181,6 +196,8 @@ export interface ProofImportModel {
   overflow: boolean;
   selectionKey: string | null;
   selectedCount: number;
+  /** A typed count above the limit that was not applied, for this selection. */
+  typedOver: string | null;
   canProceed: boolean;
   payload: SharePayload[];
   binding: ImportBinding | null;
@@ -224,6 +241,7 @@ const empty = (
   overflow: false,
   selectionKey: null,
   selectedCount: 0,
+  typedOver: null,
   canProceed: false,
   payload: [],
   binding: null,
@@ -404,6 +422,8 @@ export const proofImportModel = (input: ProofImportInput): ProofImportModel => {
   const limit = Math.min(bound, eligible.length);
   const overflow = eligible.length > bound;
   const choice = state.choice;
+  // an explicit "none" stays none: withdrawing never falls back to all
+  const withdrawn = choice !== null && choice.key === key && choice.count === 0;
   const chosen =
     choice !== null &&
     choice.key === key &&
@@ -412,8 +432,18 @@ export const proofImportModel = (input: ProofImportInput): ProofImportModel => {
     choice.count <= limit
       ? choice.count
       : null;
-  const count = chosen ?? (overflow ? 0 : eligible.length);
+  const count = withdrawn ? 0 : chosen ?? (overflow ? 0 : eligible.length);
   const selected = eligible.slice(0, count);
+  const typed =
+    state.typedOver && state.typedOver.key === key
+      ? state.typedOver.text
+      : null;
+  const typedOver =
+    typed !== null &&
+    limit >= 1 &&
+    !(Number.isSafeInteger(Number(typed)) && Number(typed) <= limit)
+      ? typed
+      : null;
 
   let notice: ImportNotice | null = null;
   if (overflow) {
@@ -429,6 +459,11 @@ export const proofImportModel = (input: ProofImportInput): ProofImportModel => {
         bound === 0
           ? `${eligible.length} validators in this file can be registered, but ${why}. Choose operators with remaining capacity.`
           : `${eligible.length} validators in this file can be registered, but ${why}. Choose how many to register now, up to ${bound}${count > 0 ? `; ${count} chosen` : ""}.`,
+    };
+  } else if (withdrawn) {
+    notice = {
+      kind: "warning",
+      text: `No validator is selected. Choose how many to register, up to ${limit}.`,
     };
   }
 
@@ -466,6 +501,7 @@ export const proofImportModel = (input: ProofImportInput): ProofImportModel => {
     limitBy,
     overflow,
     selectedCount: count,
+    typedOver,
     canProceed: count > 0,
     payload,
     binding,
@@ -533,6 +569,330 @@ export const importNextState = (
   sharesBinding: null,
   selectedValidatorsCount: decision.payload.length,
 });
+
+const NEXT_REFUSAL: Record<
+  Extract<ImportNextDecision, { ok: false }>["reason"],
+  string
+> = {
+  "file-changed":
+    "The keyshares file changed since it was checked. It is checked again.",
+  changed:
+    "The selection changed before Next. Please review it and continue again.",
+  "not-ready":
+    "The selection changed before Next. Please review it and continue again.",
+};
+
+/** A chosen file, as the page holds it. */
+export interface ReadableFile {
+  arrayBuffer(): Promise<ArrayBuffer>;
+}
+
+/** The wizard state the import reads its file from and Next writes. */
+export interface ImportWizard {
+  readonly keysharesFile: {
+    readonly files: readonly ReadableFile[] | null | undefined;
+  };
+  shares: unknown;
+  sharesImport: unknown;
+  sharesBinding: unknown;
+  selectedValidatorsCount: number;
+}
+
+/**
+ * Next for the page: `see` is called with every model the page renders;
+ * `click` takes the model shown at the click, reads the chosen file again,
+ * and writes the wizard state only when the page after that read still shows
+ * the same selection for the same bytes. It returns why it refused, or null.
+ */
+export const createImportNext = (io: {
+  wizard: ImportWizard;
+  navigate: (to: string) => void;
+  keep?: <T extends object>(value: T) => T;
+}) => {
+  const keep = io.keep ?? ref;
+  let latest: ProofImportModel | null = null;
+  return {
+    see(model: ProofImportModel) {
+      latest = model;
+    },
+    async click(): Promise<string | null> {
+      const clicked = latest;
+      if (clicked === null) return NEXT_REFUSAL["not-ready"];
+      const decision = await confirmImportNext(clicked, {
+        readDigest: async () => {
+          const now = io.wizard.keysharesFile.files?.[0];
+          return now
+            ? keysharesDigest(new Uint8Array(await now.arrayBuffer()))
+            : null;
+        },
+        current: () => latest ?? clicked,
+      });
+      if (!decision.ok) return NEXT_REFUSAL[decision.reason];
+      const patch = importNextState(decision);
+      io.wizard.shares = patch.shares;
+      io.wizard.sharesImport = keep(patch.sharesImport);
+      io.wizard.sharesBinding = patch.sharesBinding;
+      io.wizard.selectedValidatorsCount = patch.selectedValidatorsCount;
+      io.navigate("../effective-balance");
+      return null;
+    },
+  };
+};
+
+// ---------------------------------------------------------------------------
+// The page's file, run and account reads
+// ---------------------------------------------------------------------------
+
+/** Reads each chosen file once; a later choice supersedes an earlier read. */
+export const createImportFileReader = (dispatch: (e: ImportEvent) => void) => {
+  let tokens = 0;
+  return (file: ReadableFile | null | undefined) => {
+    if (!file) {
+      dispatch({ type: "file-cleared" });
+      return;
+    }
+    tokens += 1;
+    const token = tokens;
+    dispatch({ type: "file-selected", token });
+    let reading: Promise<ArrayBuffer>;
+    try {
+      reading = file.arrayBuffer();
+    } catch {
+      dispatch({ type: "file-unreadable", token });
+      return;
+    }
+    reading.then(
+      (buffer) =>
+        dispatch({ type: "file-read", token, bytes: new Uint8Array(buffer) }),
+      () => dispatch({ type: "file-unreadable", token }),
+    );
+  };
+};
+
+export interface ImportRunServices {
+  run: (
+    bytes: Uint8Array,
+    target: ImportTarget,
+    services: ImportServices,
+  ) => Promise<ImportOutcome>;
+  readOperators: (
+    context: RegistrationContext,
+    operatorIds: readonly number[],
+  ) => Promise<OperatorsReply>;
+  readRegistration: (
+    context: RegistrationContext,
+    publicKey: string,
+    options: LookupOptions,
+  ) => Promise<RegistrationLookup>;
+}
+
+/** The run the page's model needs that has not been started yet. */
+export const importRunToStart = (
+  model: ProofImportModel,
+  state: ImportState,
+) => {
+  const run = model.run;
+  if (!run || state.file.status !== "read") return null;
+  if (state.run.status !== "idle" && state.run.key === run.key) return null;
+  return { run, bytes: state.file.bytes };
+};
+
+/**
+ * Runs the import for the page: each run is for the model's file, context
+ * and cluster operators, and it and its lookups count as current only while
+ * the page's latest model still needs that run.
+ */
+export const createImportRunner = (
+  dispatch: (e: ImportEvent) => void,
+  services: Partial<ImportRunServices> = {},
+) => {
+  const io: ImportRunServices = {
+    run: runProofImport,
+    readOperators: readImportOperators,
+    readRegistration: readValidatorRegistration,
+    ...services,
+  };
+  let runs = 0;
+  let current: string | null = null;
+  const start = (
+    run: NonNullable<ProofImportModel["run"]>,
+    bytes: Uint8Array,
+  ) => {
+    runs += 1;
+    const runId = runs;
+    dispatch({ type: "run-started", runId, key: run.key });
+    const isCurrent = () => current === run.key;
+    void io
+      .run(
+        bytes,
+        { context: run.context, operatorIds: run.operatorIds },
+        {
+          readOperators: (ids) => io.readOperators(run.context, ids),
+          readRegistration: (publicKey) =>
+            io.readRegistration(run.context, publicKey, { isCurrent }),
+          isCurrent,
+        },
+      )
+      .then((outcome) =>
+        dispatch({ type: "run-finished", runId, key: run.key, outcome }),
+      );
+  };
+  return {
+    /** Called with every model the page renders. */
+    see(model: ProofImportModel) {
+      current = model.run?.key ?? null;
+    },
+    /** Starts the run the model needs, once. */
+    sync(model: ProofImportModel, state: ImportState) {
+      current = model.run?.key ?? null;
+      const todo = importRunToStart(model, state);
+      if (todo) start(todo.run, todo.bytes);
+    },
+    /** Runs the model's import again (Retry). */
+    retry(model: ProofImportModel, state: ImportState) {
+      current = model.run?.key ?? null;
+      if (model.run && state.file.status === "read")
+        start(model.run, state.file.bytes);
+    },
+  };
+};
+
+/** The account is read when the context takes proofs and has no read yet. */
+export const needsAccountRead = (
+  result: ContextResult,
+  account: AccountState,
+) => result.ok && result.context.mode === "pop" && account.status === "idle";
+
+/** Reads the account again when the owner comes back to the page. */
+export const watchAccountRereads = (
+  target: {
+    window: EventTarget;
+    document: EventTarget & { readonly visibilityState: string };
+  },
+  requestAccount: () => unknown,
+) => {
+  const again = () => {
+    if (target.document.visibilityState === "hidden") return;
+    void requestAccount();
+  };
+  target.window.addEventListener("focus", again);
+  target.document.addEventListener("visibilitychange", again);
+  return () => {
+    target.window.removeEventListener("focus", again);
+    target.document.removeEventListener("visibilitychange", again);
+  };
+};
+
+// ---------------------------------------------------------------------------
+// The count field, its buttons and the row badges
+// ---------------------------------------------------------------------------
+
+export interface CountControl {
+  /** The field's text: the selected count, empty when none is selected. */
+  value: string;
+  /** Why a typed count was not applied, while it is the last thing typed. */
+  alert: string | null;
+  disabled: boolean;
+  canDecrease: boolean;
+  canIncrease: boolean;
+}
+
+export const countControl = (model: ProofImportModel): CountControl => {
+  const off = model.selectionKey === null || model.limit < 1;
+  return {
+    value: model.selectedCount > 0 ? String(model.selectedCount) : "",
+    alert:
+      model.typedOver === null
+        ? null
+        : `At most ${model.limit} validators can be registered now; ${model.typedOver} is not selected.`,
+    disabled: off,
+    canDecrease: !off && model.selectedCount > 1,
+    canIncrease: !off && model.selectedCount < model.limit,
+  };
+};
+
+/**
+ * What the count field's new text does: a count within the limit selects
+ * that many, 0 or an empty field withdraws the selection, a count above the
+ * limit is not applied (and is named), anything else is ignored.
+ */
+export const countFieldEvent = (
+  model: ProofImportModel,
+  text: string,
+): ImportEvent | null => {
+  const key = model.selectionKey;
+  if (key === null || model.limit < 1 || !/^\d*$/.test(text)) return null;
+  const digits = text.replace(/^0+(?=\d)/, "");
+  const count = digits === "" ? 0 : Number(digits);
+  if (count === 0) return { type: "choose-none", key };
+  if (Number.isSafeInteger(count) && count <= model.limit)
+    return { type: "choose", key, count };
+  return { type: "refuse-count", key, text: digits };
+};
+
+/** What + (1) and − (-1) do: one more or one fewer, within 1 and the limit. */
+export const countStepEvent = (
+  model: ProofImportModel,
+  step: 1 | -1,
+): ImportEvent | null => {
+  const control = countControl(model);
+  if (step > 0 ? !control.canIncrease : !control.canDecrease) return null;
+  return {
+    type: "choose",
+    key: model.selectionKey!,
+    count: model.selectedCount + step,
+  };
+};
+
+export type BadgeVariant = "success" | "error" | "primary" | "info";
+
+/** A row's status badge: "Selected" exactly on the rows Next hands on. */
+export const proofRowBadge = (
+  row: ImportRow,
+): { text: string; variant: BadgeVariant } =>
+  row.status === "registered"
+    ? { text: "Registered", variant: "success" }
+    : row.status === "incorrect"
+      ? { text: "Incorrect owner-nonce", variant: "error" }
+      : row.selected
+        ? { text: "Selected", variant: "primary" }
+        : { text: "Available", variant: "info" };
+
+// ---------------------------------------------------------------------------
+// The wizard's operators and the import's binding
+// ---------------------------------------------------------------------------
+
+/**
+ * The cluster's operators for the registration pages: the cluster's own, the
+ * operators chosen, the operators the imported file was selected for, or the
+ * first share of a file read by today's reader.
+ */
+export const selectedOperatorIdsFrom = (input: {
+  inCluster: boolean;
+  clusterOperatorIds: number[];
+  hasSelectedOperators: boolean;
+  selectedOperatorsIds: number[];
+  sharesImport: Pick<ImportBinding, "operatorIds"> | null;
+  legacyShares: readonly { payload: { operatorIds: number[] } }[] | undefined;
+}): number[] =>
+  sortNumbers(
+    input.inCluster
+      ? input.clusterOperatorIds
+      : input.hasSelectedOperators
+        ? input.selectedOperatorsIds
+        : input.sharesImport
+          ? [...input.sharesImport.operatorIds]
+          : input.legacyShares?.[0].payload.operatorIds ?? [],
+  );
+
+/** On the upload page, no earlier selection or binding is kept. */
+export const clearImportSelection = (state: {
+  sharesBinding: unknown;
+  sharesImport: unknown;
+}) => {
+  state.sharesBinding = null;
+  state.sharesImport = null;
+};
 
 /**
  * Which upload the page shows: today's on mainnet, today's before the hold on
@@ -602,3 +962,41 @@ export const importCapacity = (input: {
     exceeded: records.some((r) => r.validators_count >= max),
   };
 };
+
+/** The operators whose capacity is read, in id order. */
+export const importCapacityIds = (operatorIds: readonly number[]): number[] =>
+  [...operatorIds].sort((a, b) => a - b);
+
+type RawRead<T> = { isError: boolean; isSuccess: boolean; data?: T };
+const readStatus = (read: RawRead<unknown>) =>
+  read.isError ? "failed" : read.isSuccess ? "ok" : "loading";
+
+/** The capacity from the page's raw reads of the limit, operators and permission. */
+export const importCapacityFrom = (input: {
+  operatorIds: readonly number[];
+  limit: RawRead<number | bigint>;
+  operators: RawRead<
+    readonly {
+      id: number | string;
+      validators_count: number;
+      is_deleted?: boolean;
+    }[]
+  >;
+  permitted: RawRead<readonly boolean[]>;
+}): Capacity =>
+  importCapacity({
+    limit: { status: readStatus(input.limit), value: input.limit.data },
+    operators: {
+      status: readStatus(input.operators),
+      records: input.operators.data?.map((o) => ({
+        id: Number(o.id),
+        validators_count: o.validators_count,
+        is_deleted: o.is_deleted,
+      })),
+    },
+    operatorIds: importCapacityIds(input.operatorIds),
+    permitted: {
+      status: readStatus(input.permitted),
+      value: input.permitted.data,
+    },
+  });

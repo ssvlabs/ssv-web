@@ -15,7 +15,7 @@ import type {
   TaggedValidators,
   ValidatorShareWithStatus,
 } from "@/hooks/keyshares/use-keyshares-validators-state-validation";
-import type { ImportRow } from "@/lib/registration/selection";
+import { proofRowBadge, type ImportRow } from "@/lib/registration/selection";
 
 export type ValidatorsSelectionTableProps = {
   taggedValidators: TaggedValidators;
@@ -152,12 +152,6 @@ export type ProofValidatorsSelectionTableProps = {
   rows: readonly ImportRow[];
 };
 
-const proofStatuses: Record<ImportRow["status"], string> = {
-  eligible: "Available",
-  registered: "Registered",
-  incorrect: "Incorrect owner-nonce",
-};
-
 export const ProofValidatorsSelectionTable: FC<
   ProofValidatorsSelectionTableProps
 > = ({ rows }) => (
@@ -187,23 +181,8 @@ export const ProofValidatorsSelectionTable: FC<
           <Text variant="body-2-medium">{row.ownerNonce}</Text>
         </TableCell>
         <TableCell>
-          <Badge
-            size="sm"
-            variant={
-              row.status === "registered"
-                ? "success"
-                : row.status === "incorrect"
-                  ? "error"
-                  : row.selected
-                    ? "primary"
-                    : "info"
-            }
-          >
-            {row.status === "eligible"
-              ? row.selected
-                ? "Selected"
-                : proofStatuses.eligible
-              : proofStatuses[row.status]}
+          <Badge size="sm" variant={proofRowBadge(row).variant}>
+            {proofRowBadge(row).text}
           </Badge>
         </TableCell>
       </TableRow>

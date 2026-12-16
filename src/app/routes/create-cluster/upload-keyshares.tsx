@@ -32,27 +32,27 @@ import { usesUnboundPath } from "@/lib/registration/generate";
 import {
   importReducer,
   initialImportState,
-  keysharesDigest,
-  readImportOperators,
-  readValidatorRegistration,
-  runProofImport,
+  type ImportEvent,
 } from "@/lib/registration/import";
 import {
-  confirmImportNext,
-  importNextState,
+  countControl,
+  countFieldEvent,
+  countStepEvent,
+  createImportFileReader,
+  createImportNext,
+  createImportRunner,
+  needsAccountRead,
   proofImportModel,
   uploadPathFor,
-  type ProofImportModel,
+  watchAccountRereads,
 } from "@/lib/registration/selection";
 import { createClusterHash } from "@/lib/utils/cluster";
 import { cn } from "@/lib/utils/tw";
 import {
   type ComponentPropsWithoutRef,
   type FC,
-  useCallback,
   useEffect,
   useReducer,
-  useRef,
   useState,
 } from "react";
 import { useNavigate } from "react-router-dom";
@@ -365,9 +365,6 @@ UploadKeyshares.displayName = "UploadKeyshares";
 
 type Registration = ReturnType<typeof useRegistrationContext>;
 
-const readBytes = async (upload: File) =>
-  new Uint8Array(await upload.arrayBuffer());
-
 const ProofUploadKeyshares: FC<
   ComponentPropsWithoutRef<"div"> & { registration: Registration }
 > = ({ registration, ...props }) => {
@@ -377,47 +374,27 @@ const ProofUploadKeyshares: FC<
   const context = useRegisterValidatorContext();
   const selectedOperatorIds = useSelectedOperatorIds();
   const [importState, dispatch] = useReducer(importReducer, initialImportState);
-  const { result, account: accountState, ready, requestAccount } = registration;
+  const { result, account: accountState, requestAccount } = registration;
+
+  // the file reader, the run and Next, made once for this page
+  const [wiring] = useState(() => ({
+    read: createImportFileReader(dispatch),
+    runner: createImportRunner(dispatch),
+    next: createImportNext({ wizard: state, navigate }),
+  }));
 
   // the chosen file, read once per selection and identified by its bytes
   const file = context.keysharesFile.files?.[0] ?? null;
-  const tokens = useRef(0);
-  useEffect(() => {
-    if (!file) {
-      dispatch({ type: "file-cleared" });
-      return;
-    }
-    tokens.current += 1;
-    const token = tokens.current;
-    dispatch({ type: "file-selected", token });
-    readBytes(file).then(
-      (bytes) => dispatch({ type: "file-read", token, bytes }),
-      () => dispatch({ type: "file-unreadable", token }),
-    );
-  }, [file]);
+  useEffect(() => wiring.read(file), [wiring, file]);
 
-  // the account's nonce, read for the current context
+  // the account's nonce, read for the current context and again on return
   useEffect(() => {
-    if (
-      result.ok &&
-      result.context.mode === "pop" &&
-      accountState.status === "idle"
-    ) {
-      void requestAccount();
-    }
-  }, [result, accountState.status, requestAccount]);
-  useEffect(() => {
-    const again = () => {
-      if (document.visibilityState === "hidden") return;
-      void requestAccount();
-    };
-    window.addEventListener("focus", again);
-    document.addEventListener("visibilitychange", again);
-    return () => {
-      window.removeEventListener("focus", again);
-      document.removeEventListener("visibilitychange", again);
-    };
-  }, [requestAccount]);
+    if (needsAccountRead(result, accountState)) void requestAccount();
+  }, [result, accountState, requestAccount]);
+  useEffect(
+    () => watchAccountRereads({ window, document }, requestAccount),
+    [requestAccount],
+  );
 
   const imported =
     importState.run.status === "done" && importState.run.outcome.ok
@@ -430,91 +407,33 @@ const ProofUploadKeyshares: FC<
   });
 
   const model = proofImportModel({
-    registration: { result, account: accountState, ready },
+    registration,
     operatorIds: selectedOperatorIds,
     state: importState,
     capacity,
   });
-  const latest = useRef(model);
-  latest.current = model;
-
+  wiring.runner.see(model);
+  wiring.next.see(model);
   // the run the current file, context and operators need
-  const runs = useRef(0);
-  const currentRun = useRef<string | null>(null);
-  currentRun.current = model.run?.key ?? null;
-  const startRun = useCallback(
-    (run: NonNullable<ProofImportModel["run"]>, bytes: Uint8Array) => {
-      runs.current += 1;
-      const runId = runs.current;
-      dispatch({ type: "run-started", runId, key: run.key });
-      const isCurrent = () => currentRun.current === run.key;
-      void runProofImport(
-        bytes,
-        { context: run.context, operatorIds: run.operatorIds },
-        {
-          readOperators: (ids) => readImportOperators(run.context, ids),
-          readRegistration: (publicKey) =>
-            readValidatorRegistration(run.context, publicKey, { isCurrent }),
-          isCurrent,
-        },
-      ).then((outcome) =>
-        dispatch({ type: "run-finished", runId, key: run.key, outcome }),
-      );
-    },
-    [],
-  );
-  const runKey = model.run?.key ?? null;
-  useEffect(() => {
-    const run = latest.current.run;
-    if (!run || importState.file.status !== "read") return;
-    if (importState.run.status !== "idle" && importState.run.key === run.key)
-      return;
-    startRun(run, importState.file.bytes);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [runKey, importState.file, importState.run.status]);
+  useEffect(() => wiring.runner.sync(model, importState));
 
   // Next hands on what is shown, if it is still what the page shows once the
   // file has been read again
   const [nextRefused, setNextRefused] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
   const submit = async () => {
-    const clicked = model;
     setChecking(true);
     setNextRefused(null);
-    const decision = await confirmImportNext(clicked, {
-      readDigest: async () => {
-        const now = state.keysharesFile.files?.[0];
-        return now ? keysharesDigest(await readBytes(now)) : null;
-      },
-      current: () => latest.current,
-    });
+    const refused = await wiring.next.click();
     setChecking(false);
-    if (!decision.ok) {
-      setNextRefused(
-        decision.reason === "file-changed"
-          ? "The keyshares file changed since it was checked. It is checked again."
-          : "The selection changed before Next. Please review it and continue again.",
-      );
-      return;
-    }
-    const patch = importNextState(decision);
-    state.shares = patch.shares;
-    state.sharesImport = ref(patch.sharesImport);
-    state.sharesBinding = patch.sharesBinding;
-    state.selectedValidatorsCount = patch.selectedValidatorsCount;
-    navigate("../effective-balance");
+    if (refused) setNextRefused(refused);
   };
 
-  // the owner's count, kept only for this selection
-  const [typed, setTyped] = useState<string | null>(null);
-  useEffect(() => setTyped(null), [model.selectionKey]);
-  const choose = (count: number) => {
-    if (!model.selectionKey) return;
-    dispatch({ type: "choose", key: model.selectionKey, count });
+  // the count field and its buttons show and change the selection itself
+  const count = countControl(model);
+  const apply = (event: ImportEvent | null) => {
+    if (event) dispatch(event);
   };
-  const typedCount =
-    typed !== null && /^\d+$/.test(typed) ? Number(typed) : null;
-  const typedTooMany = typedCount !== null && typedCount > model.limit;
 
   const busy =
     importState.file.status === "reading" ||
@@ -567,10 +486,7 @@ const ProofUploadKeyshares: FC<
                   importState.file.status === "read" && (
                     <Button
                       variant="link"
-                      onClick={() => {
-                        if (model.run && importState.file.status === "read")
-                          startRun(model.run, importState.file.bytes);
-                      }}
+                      onClick={() => wiring.runner.retry(model, importState)}
                     >
                       Retry
                     </Button>
@@ -612,9 +528,9 @@ const ProofUploadKeyshares: FC<
               </Text>
               <div className="flex items-center gap-1 justify-between">
                 <Button
-                  disabled={model.limit < 1 || model.selectedCount <= 1}
+                  disabled={!count.canDecrease}
                   variant="secondary"
-                  onClick={() => choose(Math.max(model.selectedCount - 1, 1))}
+                  onClick={() => apply(countStepEvent(model, -1))}
                 >
                   -
                 </Button>
@@ -622,38 +538,24 @@ const ProofUploadKeyshares: FC<
                   className="w-16 px-0"
                   aria-label="Validators to register"
                   inputProps={{ className: "text-center" }}
-                  disabled={model.limit < 1}
-                  value={
-                    typed ??
-                    (model.selectedCount ? String(model.selectedCount) : "")
+                  disabled={count.disabled}
+                  value={count.value}
+                  onChange={(ev) =>
+                    apply(countFieldEvent(model, ev.target.value))
                   }
-                  onChange={(ev) => {
-                    const value = ev.target.value;
-                    if (value !== "" && !/^\d+$/.test(value)) return;
-                    setTyped(value);
-                    if (value === "") dispatch({ type: "withdraw" });
-                    else choose(Number(value));
-                  }}
                 />
                 <Button
-                  disabled={
-                    model.limit < 1 || model.selectedCount >= model.limit
-                  }
-                  onClick={() =>
-                    choose(Math.min(model.selectedCount + 1, model.limit))
-                  }
+                  disabled={!count.canIncrease}
+                  onClick={() => apply(countStepEvent(model, 1))}
                   variant="secondary"
                 >
                   +
                 </Button>
               </div>
             </div>
-            {typedTooMany && (
+            {count.alert && (
               <Alert variant="error">
-                <AlertDescription>
-                  At most {model.limit} validators can be registered now;{" "}
-                  {typed} is not selected.
-                </AlertDescription>
+                <AlertDescription>{count.alert}</AlertDescription>
               </Alert>
             )}
             {model.rows.some((r) => r.status === "incorrect") && (

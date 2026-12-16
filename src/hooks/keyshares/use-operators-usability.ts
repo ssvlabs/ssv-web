@@ -9,7 +9,11 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import type { Address } from "abitype";
 import { useChainId } from "wagmi";
 import { useLocalStorage } from "react-use";
-import { importCapacity, type Capacity } from "@/lib/registration/selection";
+import {
+  importCapacityFrom,
+  importCapacityIds,
+  type Capacity,
+} from "@/lib/registration/selection";
 
 type Props = {
   account: Address;
@@ -127,7 +131,7 @@ export const useImportCapacity = ({
   operatorIds: readonly number[];
   enabled: boolean;
 }): Capacity => {
-  const ids = [...operatorIds].sort((a, b) => a - b);
+  const ids = importCapacityIds(operatorIds);
   const on = enabled && ids.length > 0 && Boolean(account);
   const limit = useGetValidatorsPerOperatorLimit({ enabled: on });
   const operators = useOperators(ids, { enabled: on, staleTime: 0 });
@@ -144,20 +148,6 @@ export const useImportCapacity = ({
     staleTime: 0,
     gcTime: 0,
   });
-  const status = (q: { isError: boolean; isSuccess: boolean }) =>
-    q.isError ? "failed" : q.isSuccess ? "ok" : "loading";
   if (!on) return { status: "loading" };
-  return importCapacity({
-    limit: { status: status(limit), value: limit.data },
-    operators: {
-      status: status(operators),
-      records: operators.data?.map((o) => ({
-        id: Number(o.id),
-        validators_count: o.validators_count,
-        is_deleted: o.is_deleted,
-      })),
-    },
-    operatorIds: ids,
-    permitted: { status: status(permitted), value: permitted.data },
-  });
+  return importCapacityFrom({ operatorIds, limit, operators, permitted });
 };

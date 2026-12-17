@@ -3880,3 +3880,555 @@ describe("the wallet's own chain at the send: a wallet that moved after the chec
     expect(sends).toBe(2);
   });
 });
+
+// ===========================================================================
+
+describe("the wallet's own account at the click: a request goes only to a wallet whose current account is the selection's owner", () => {
+  beforeAll(loadAll, 120_000);
+
+  type WalletChain = SubmitExports.WalletChainAnswer;
+  type WalletAccount = SubmitExports.WalletAccountAnswer;
+  const onChain = (chainId: number): WalletChain => ({ ok: true, chainId });
+  const asAccount = (account: string): WalletAccount => ({
+    ok: true,
+    account,
+  });
+  // an owner whose address has letters, so a case-only difference exists
+  const MIXED = getAddress("0xabcdef0123456789abcdef0123456789abcdef01");
+  const ioWith = (
+    world: World,
+    accounts: () => Promise<WalletAccount>,
+    chain: () => Promise<WalletChain> = async () => onChain(HOODI_CHAIN_ID),
+  ): SubmitExports.RegistrationCheckIo => ({
+    ...ioFor(world),
+    askWalletChain: async () => {
+      world.calls.push({ read: "wallet chain", contextKey: null });
+      return chain();
+    },
+    askWalletAccount: async () => {
+      world.calls.push({ read: "wallet account", contextKey: null });
+      return accounts();
+    },
+  });
+  /** A wallet that answers `eth_accounts` with this list, selected first. */
+  const wallet = (answer: () => Promise<unknown>) => {
+    const asked: string[] = [];
+    return {
+      asked,
+      provider: {
+        request: async (a: { method: string }) => {
+          asked.push(a.method);
+          return answer();
+        },
+      },
+    };
+  };
+
+  it("reads the wallet's current account from its own answer: the first account it lists", () => {
+    expect(sub.walletAccountFrom([OWNER_A, OWNER_B])).toEqual(
+      asAccount(OWNER_A),
+    );
+    expect(sub.walletAccountFrom([OWNER_B, OWNER_A])).toEqual(
+      asAccount(OWNER_B),
+    );
+    // wallets spell addresses in lower case as often as checksummed
+    expect(sub.walletAccountFrom([MIXED.toLowerCase()])).toEqual(
+      asAccount(MIXED),
+    );
+    for (const bad of [
+      undefined,
+      null,
+      [],
+      "",
+      OWNER_A,
+      [""],
+      ["0x1234"],
+      ["not an address", OWNER_A],
+      [null, OWNER_A],
+      [123],
+      {},
+      { 0: OWNER_A },
+      true,
+    ])
+      expect(sub.walletAccountFrom(bad), JSON.stringify(bad)).toEqual({
+        ok: false,
+      });
+  });
+
+  it("asks the wallet itself with eth_accounts, once and without a prompt, and takes no answer, a failure or a late answer as no answer", async () => {
+    const listed = wallet(async () => [OWNER_B, OWNER_A]);
+    expect(await sub.askWalletAccount(listed.provider)).toEqual(
+      asAccount(OWNER_B),
+    );
+    // eth_requestAccounts would open the wallet; the question must not
+    expect(listed.asked).toEqual(["eth_accounts"]);
+    expect(await sub.askWalletAccount(null)).toEqual({ ok: false });
+    expect(await sub.askWalletAccount(undefined)).toEqual({ ok: false });
+    expect(await sub.askWalletAccount({})).toEqual({ ok: false });
+    expect(
+      await sub.askWalletAccount(
+        wallet(async () => {
+          throw new Error("locked");
+        }).provider,
+      ),
+    ).toEqual({ ok: false });
+    expect(await sub.askWalletAccount(wallet(async () => []).provider)).toEqual(
+      { ok: false },
+    );
+    const silent = wallet(() => new Promise(() => undefined));
+    expect(await sub.askWalletAccount(silent.provider, 20)).toEqual({
+      ok: false,
+    });
+    expect(silent.asked).toEqual(["eth_accounts"]);
+  });
+
+  it("refuses a decided request when the wallet's current account is another one, or when it names none", async () => {
+    const c = await importCase("hoodi", 4, 2, 310);
+    const d = await decide(c);
+    expect(d.ok).toBe(true);
+    expect(sub.decideWalletAccount(d, OWNER_A, asAccount(OWNER_A))).toBe(d);
+    expect(sub.decideWalletAccount(d, OWNER_A, asAccount(OWNER_B))).toEqual({
+      ok: false,
+      reason: "wallet-account",
+    });
+    expect(sub.decideWalletAccount(d, OWNER_A, { ok: false })).toEqual({
+      ok: false,
+      reason: "wallet-account-unanswered",
+    });
+    expect(
+      sub.decideWalletAccount(
+        d,
+        OWNER_A,
+        sub.walletAccountFrom([]) as WalletAccount,
+      ),
+    ).toEqual({ ok: false, reason: "wallet-account-unanswered" });
+    // no owner to compare with is no match
+    expect(
+      refusal(sub.decideWalletAccount(d, undefined, asAccount(OWNER_A))),
+    ).toBe("wallet-account");
+    // a click already refused stays refused for its own reason
+    const refused = await decide(c, (w) => (w.nonce = 311));
+    expect(sub.decideWalletAccount(refused, OWNER_A, asAccount(OWNER_B))).toBe(
+      refused,
+    );
+  });
+
+  it("takes an address that differs only in letter case as the same account", async () => {
+    const c = await importCase("hoodi", 4, 1, 315);
+    const d = await decide(c);
+    expect(d.ok).toBe(true);
+    for (const spelled of [
+      MIXED.toLowerCase(),
+      MIXED.toUpperCase().replace("0X", "0x"),
+      MIXED,
+    ])
+      expect(
+        sub.decideWalletAccount(
+          d,
+          MIXED,
+          sub.walletAccountFrom([spelled]) as WalletAccount,
+        ),
+        spelled,
+      ).toBe(d);
+    expect(
+      sub.decideWalletAccount(d, MIXED.toLowerCase(), asAccount(MIXED)),
+    ).toBe(d);
+  });
+
+  it("asks the wallet's account and chain after every read, once each, and sends the same request as the reads decide when the account is the owner", async () => {
+    const c = await importCase("hoodi", 4, 2, 320);
+    const world = worldFor("hoodi", c.intent, c.bytes, 320);
+    const d = await sub.runRegistrationCheck(
+      c.intent,
+      ioWith(world, async () => sub.walletAccountFrom([OWNER_A, OWNER_B])),
+    );
+    expect(d.ok).toBe(true);
+    const plain = await sub.runFinalCheck(
+      c.intent,
+      ioFor(worldFor("hoodi", c.intent, c.bytes, 320)),
+    );
+    expect(plain.ok).toBe(true);
+    if (d.ok && plain.ok)
+      expect(encodedRequest(d.request)).toBe(encodedRequest(plain.request));
+    const reads = world.calls.map((x) => x.read);
+    expect(reads.filter((r) => r === "wallet account")).toHaveLength(1);
+    expect(reads.filter((r) => r === "wallet chain")).toHaveLength(1);
+    // both questions come after every read of the click
+    expect(new Set(reads.slice(-2))).toEqual(
+      new Set(["wallet account", "wallet chain"]),
+    );
+  });
+
+  it("sends nothing when the wallet silently lists another account first, while the app still holds the owner", async () => {
+    const c = await importCase("hoodi", 4, 2, 330);
+    const world = worldFor("hoodi", c.intent, c.bytes, 330);
+    // the app's own copy is unchanged: the owner, connected, on the chain
+    expect(world.wallet.address).toBe(OWNER_A);
+    expect(
+      refusal(
+        await sub.runRegistrationCheck(
+          c.intent,
+          ioWith(world, async () => sub.walletAccountFrom([OWNER_B, OWNER_A])),
+        ),
+      ),
+    ).toBe("wallet-account");
+    // an empty list, a failure or no answer at all is no account
+    for (const answer of [
+      async (): Promise<WalletAccount> => sub.walletAccountFrom([]),
+      async (): Promise<WalletAccount> => ({ ok: false }),
+      async (): Promise<WalletAccount> => {
+        throw new Error("wallet gone");
+      },
+      async (): Promise<WalletAccount> =>
+        sub.askWalletAccount(
+          wallet(() => new Promise(() => undefined)).provider,
+          20,
+        ),
+    ])
+      expect(
+        refusal(
+          await sub.runRegistrationCheck(
+            c.intent,
+            ioWith(worldFor("hoodi", c.intent, c.bytes, 330), answer),
+          ),
+        ),
+      ).toBe("wallet-account-unanswered");
+    // the owner's address in another letter case is the owner
+    expect(
+      refusal(
+        await sub.runRegistrationCheck(
+          c.intent,
+          ioWith(worldFor("hoodi", c.intent, c.bytes, 330), async () =>
+            sub.walletAccountFrom([OWNER_A.toLowerCase(), OWNER_B]),
+          ),
+        ),
+      ),
+    ).toBe("sent");
+  });
+
+  it("refuses on the wallet's chain or account, whichever it does not confirm, and never asks a wallet a click the reads refuse", async () => {
+    const c = await importCase("hoodi", 4, 1, 340);
+    const other = async () => asAccount(OWNER_B);
+    const owner = async () => asAccount(OWNER_A);
+    expect(
+      refusal(
+        await sub.runRegistrationCheck(
+          c.intent,
+          ioWith(worldFor("hoodi", c.intent, c.bytes, 340), owner, async () =>
+            onChain(1),
+          ),
+        ),
+      ),
+    ).toBe("wallet-chain");
+    expect(
+      ["wallet-chain", "wallet-account"].includes(
+        refusal(
+          await sub.runRegistrationCheck(
+            c.intent,
+            ioWith(worldFor("hoodi", c.intent, c.bytes, 340), other, async () =>
+              onChain(1),
+            ),
+          ),
+        ),
+      ),
+    ).toBe(true);
+    const moved = worldFor("hoodi", c.intent, c.bytes, 341);
+    expect(
+      refusal(await sub.runRegistrationCheck(c.intent, ioWith(moved, owner))),
+    ).toBe("nonce-advanced");
+    expect(moved.calls.some((x) => x.read.startsWith("wallet"))).toBe(false);
+  });
+
+  it("refuses when the app's wallet, the deployment or the selection changes while the wallet answers its account", async () => {
+    const c = await importCase("hoodi", 4, 1, 350);
+    const changes: [(w: World) => void, string][] = [
+      [
+        (w) => (w.wallet = { ...w.wallet, address: OWNER_B }),
+        "context-changed",
+      ],
+      [
+        (w) => (w.wallet = { ...w.wallet, isConnected: false }),
+        "context-changed",
+      ],
+      [
+        (w) =>
+          (w.wallet = {
+            ...w.wallet,
+            connector: "walletConnect",
+          } as World["wallet"]),
+        "context-changed",
+      ],
+      [(w) => (w.deployment = "hoodi-stage"), "context-changed"],
+      [
+        (w) => {
+          const changed = intentOf(c.wizard, c.operators, {
+            depositAmount: 9n,
+          });
+          w.intentNow = () => ({ ok: true, intent: changed });
+        },
+        "changed",
+      ],
+    ];
+    for (const [change, reason] of changes) {
+      const world = worldFor("hoodi", c.intent, c.bytes, 350);
+      expect(
+        refusal(
+          await sub.runRegistrationCheck(
+            c.intent,
+            ioWith(world, async () => {
+              change(world);
+              return asAccount(OWNER_A);
+            }),
+          ),
+        ),
+      ).toBe(reason);
+    }
+  });
+
+  it("names the corrective action when the wallet's account is another one or unknown, without addresses or claims", () => {
+    const other = sub.submissionRefusalText("wallet-account");
+    expect(other).toMatch(/account/i);
+    expect(other).toMatch(/switch back/i);
+    expect(other).toMatch(/reconnect/i);
+    expect(other).toMatch(/nothing was sent/i);
+    const none = sub.submissionRefusalText("wallet-account-unanswered");
+    expect(none).toMatch(/account/i);
+    expect(none).toMatch(/nothing was sent/i);
+    expect(none).toMatch(/unlock|connect/i);
+    expect(none).toMatch(/again/i);
+    for (const text of [other, none]) {
+      expect(text).not.toMatch(ACCEPTANCE_CLAIM);
+      expect(text).not.toMatch(RAW_DIAGNOSTIC);
+      expect(text).not.toMatch(/0x[0-9a-f]{8}/i);
+    }
+  });
+
+  it("one click with the wallet silently on another account sends nothing; the next click, the wallet back on the owner, sends once", async () => {
+    const c = await importCase("hoodi", 4, 1, 360);
+    const world = worldFor("hoodi", c.intent, c.bytes, 360);
+    let listed: string[] = [OWNER_B, OWNER_A];
+    const session = ses.createSubmissionSession();
+    const sent: SubmitExports.WalletRequest[] = [];
+    const outcomes: Attempt[] = [];
+    const submitter = ses.createSubmitter({
+      session,
+      check: (intent) =>
+        sub.runRegistrationCheck(
+          intent,
+          ioWith(world, async () => sub.walletAccountFrom(listed)),
+        ),
+      send: (request) => {
+        sent.push(request);
+        return new Promise<SentReceipt>(() => undefined);
+      },
+      afterMined: async () => ({ indexed: false, reorg: false }),
+      readReceipt: async () => null,
+      onOutcome: (a) => outcomes.push(a),
+    });
+    expect(await submitter.click(c.intent, "scope")).toEqual({
+      sent: false,
+      reason: "wallet-account",
+    });
+    expect(sent).toHaveLength(0);
+    const a = ses.latestAttempt(session.get(), "scope")!;
+    expect(a.phase).toBe("refused");
+    expect(ses.busyAttempt(session.get(), "scope")).toBeNull();
+    expect(sub.statusView(a)?.text).toMatch(/switch back/i);
+    expect(sub.submissionTelemetry(a, null)).toEqual({
+      validators_amount: 1,
+      status: "error",
+      error_reason: "wallet-account",
+    });
+    listed = [OWNER_A, OWNER_B];
+    expect(await submitter.click(c.intent, "scope")).toEqual({ sent: true });
+    expect(sent).toHaveLength(1);
+    expect(encodedRequest(sent[0])).toBe(
+      expectedCall(
+        c.content.shares.map((s) => s.payload),
+        c.operators,
+        NEW_CLUSTER,
+      ),
+    );
+  });
+});
+
+// ===========================================================================
+
+describe("the wallet's own account at the send: a wallet that moved to another account after the check receives nothing", () => {
+  beforeAll(loadAll, 120_000);
+
+  type WalletAccount = SubmitExports.WalletAccountAnswer;
+  const asAccount = (account: string): WalletAccount => ({
+    ok: true,
+    account,
+  });
+  const MIXED = getAddress("0xabcdef0123456789abcdef0123456789abcdef01");
+
+  it("asks the wallet's account right before the request and hands the write the owner only when the wallet still names it", async () => {
+    const writes: string[] = [];
+    const write = async (account: string) => {
+      writes.push(account);
+      return "0xhash";
+    };
+    expect(
+      await sub.sendFromOwner(OWNER_A, async () => asAccount(OWNER_A), write),
+    ).toBe("0xhash");
+    expect(writes).toEqual([OWNER_A]);
+    // letter case alone is the same account; the write gets the owner
+    expect(
+      await sub.sendFromOwner(
+        MIXED,
+        async () => asAccount(MIXED.toLowerCase()),
+        write,
+      ),
+    ).toBe("0xhash");
+    expect(writes).toEqual([OWNER_A, MIXED]);
+    const refusedBy = async (
+      owner: string | undefined,
+      ask: () => Promise<WalletAccount>,
+    ) => {
+      const before = writes.length;
+      const error = await sub.sendFromOwner(owner, ask, write).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(writes.length, String(owner)).toBe(before);
+      return error;
+    };
+    const moved = await refusedBy(OWNER_A, async () => asAccount(OWNER_B));
+    expect(sub.walletErrorKind(moved)).toBe("wrong-account");
+    for (const ask of [
+      async (): Promise<WalletAccount> => ({ ok: false }),
+      async (): Promise<WalletAccount> => {
+        throw new Error("wallet gone");
+      },
+    ])
+      expect(sub.walletErrorKind(await refusedBy(OWNER_A, ask))).toBe(
+        "no-account",
+      );
+    expect(
+      sub.walletErrorKind(
+        await refusedBy(undefined, async () => asAccount(OWNER_A)),
+      ),
+    ).toBe("wrong-account");
+  });
+
+  it("names the wallet library's refusal of an account the connection does not hold as another account, and keeps a rejection a rejection", () => {
+    expect(
+      sub.walletErrorKind({
+        name: "ContractFunctionExecutionError",
+        cause: { name: "ConnectorAccountNotFoundError" },
+      }),
+    ).toBe("wrong-account");
+    expect(
+      sub.walletErrorKind({
+        code: 4001,
+        cause: { name: "ConnectorAccountNotFoundError" },
+      }),
+    ).toBe("rejected");
+    expect(sub.walletErrorKind({ name: "ChainDisconnectedError" })).toBe(
+      "failed",
+    );
+  });
+
+  it("an attempt refused for the wallet's account before any hash is refused, not uncertain, and frees the next click", () => {
+    let s = ses.initialSubmissionState;
+    s = ses.submissionReducer(s, {
+      type: "begin",
+      intentKey: "k",
+      scope: "scope",
+      mode: "pop",
+      validators: 1,
+      operatorIds: [11, 25, 37, 42],
+    });
+    const id = s.attempts[0].id;
+    s = ses.submissionReducer(s, { type: "wallet", id });
+    const other = ses.submissionReducer(s, {
+      type: "wallet-error",
+      id,
+      kind: "wrong-account",
+    });
+    expect(other.attempts[0].phase).toBe("refused");
+    expect(other.attempts[0].refusal).toBe("wallet-account");
+    expect(ses.busyAttempt(other, "scope")).toBeNull();
+    const none = ses.submissionReducer(s, {
+      type: "wallet-error",
+      id,
+      kind: "no-account",
+    });
+    expect(none.attempts[0].phase).toBe("refused");
+    expect(none.attempts[0].refusal).toBe("wallet-account-unanswered");
+    // once a hash was reported the request reached the wallet: not known
+    const sent = ses.submissionReducer(s, {
+      type: "hash",
+      id,
+      hash: `0x${sha("account-moved")}`,
+    });
+    expect(
+      ses.submissionReducer(sent, {
+        type: "wallet-error",
+        id,
+        kind: "wrong-account",
+      }).attempts[0].phase,
+    ).toBe("uncertain");
+  });
+
+  it("a wallet that names the owner at the check and another account at the send receives no request; back on the owner, the next click sends once", async () => {
+    const c = await importCase("hoodi", 4, 1, 370);
+    const world = worldFor("hoodi", c.intent, c.bytes, 370);
+    // the wallet's answers in order: the owner at the check, then another
+    const answers: string[][] = [
+      [OWNER_A, OWNER_B],
+      [OWNER_B, OWNER_A],
+    ];
+    const asked: string[] = [];
+    const ask = async () => {
+      const listed = answers.length > 1 ? answers.shift()! : answers[0];
+      asked.push(listed[0]);
+      return sub.walletAccountFrom(listed);
+    };
+    const session = ses.createSubmissionSession();
+    const writes: { account: string; request: SubmitExports.WalletRequest }[] =
+      [];
+    const submitter = ses.createSubmitter({
+      session,
+      check: (intent) =>
+        sub.runRegistrationCheck(intent, {
+          ...ioFor(world),
+          askWalletChain: async () => ({ ok: true, chainId: HOODI_CHAIN_ID }),
+          askWalletAccount: ask,
+        }),
+      send: (request) =>
+        sub.sendFromOwner(world.wallet.address, ask, async (account) => {
+          writes.push({ account, request });
+          return new Promise<SentReceipt>(() => undefined);
+        }),
+      afterMined: async () => ({ indexed: false, reorg: false }),
+      readReceipt: async () => null,
+    });
+    expect(await submitter.click(c.intent, "scope")).toEqual({ sent: true });
+    for (let i = 0; i < 4; i += 1) await tick();
+    expect(asked).toEqual([OWNER_A, OWNER_B]);
+    expect(writes).toHaveLength(0);
+    const a = ses.latestAttempt(session.get(), "scope")!;
+    expect(a.phase).toBe("refused");
+    expect(a.refusal).toBe("wallet-account");
+    expect(a.hash).toBeNull();
+    expect(sub.statusView(a)?.text).toMatch(/switch back/i);
+    expect(sub.statusView(a)?.text).toMatch(/nothing was sent/i);
+    expect(ses.busyAttempt(session.get(), "scope")).toBeNull();
+    // the wallet is back on the owner
+    answers.splice(0, answers.length, [OWNER_A, OWNER_B]);
+    expect(await submitter.click(c.intent, "scope")).toEqual({ sent: true });
+    for (let i = 0; i < 4; i += 1) await tick();
+    expect(writes).toHaveLength(1);
+    expect(writes[0].account).toBe(OWNER_A);
+    expect(encodedRequest(writes[0].request)).toBe(
+      expectedCall(
+        c.content.shares.map((s) => s.payload),
+        c.operators,
+        NEW_CLUSTER,
+      ),
+    );
+  });
+});

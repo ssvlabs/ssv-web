@@ -1,6 +1,7 @@
 import { checkOperatorDKGHealth } from "@/api/operator";
 import type { Operator } from "@/types/api";
 import { useQuery, useQueryClient, queryOptions } from "@tanstack/react-query";
+import { ms } from "@/lib/utils/number";
 import type { UseQueryOptions } from "@/lib/react-query";
 import { getDefaultChainedQueryOptions, enabled } from "@/lib/react-query";
 import { getSSVNetworkDetails } from "@/hooks/use-ssv-network-details";
@@ -154,4 +155,58 @@ export const useOperatorsDKGHealth = (
     reply: query.data as unknown,
     hasOperatorsBelowMinVersionForAddress,
   };
+};
+
+// ---------------------------------------------------------------------------
+// Today's health query, unchanged (mainnet's offline commands page)
+// ---------------------------------------------------------------------------
+
+const legacyOperatorsDKGHealthQueryOptions = (
+  operators: Operator[],
+  chainId: number,
+  options: UseQueryOptions,
+) =>
+  queryOptions({
+    gcTime: 0,
+    staleTime: ms(10, "seconds"),
+    queryKey: ["operators-dkg-health", operators.map(({ id }) => id), chainId],
+    queryFn: async (): Promise<OperatorDKGHealthResponse[]> => {
+      const payload = operators.map(({ id, dkg_address }) => {
+        return {
+          id: id.toString(),
+          address: dkg_address,
+        };
+      });
+      return checkOperatorDKGHealth(payload);
+    },
+    enabled: operators.length > 0 && enabled(options?.enabled),
+  });
+
+export const useLegacyOperatorsDKGHealth = (
+  operators: Operator[],
+  options: UseQueryOptions = {},
+) => {
+  const chainId = useChainId();
+  const query = useQuery(
+    legacyOperatorsDKGHealthQueryOptions(operators, chainId, options),
+  );
+
+  const data = useMemo<EnrichedOperatorDKGHealthResponse[] | undefined>(() => {
+    if (!query.data) return undefined;
+    return query.data.map((item) =>
+      withMinDkgVersionFlags(item, DKG_VERSIONS.MIN_VERSION_FOR_ADDRESS),
+    ) satisfies EnrichedOperatorDKGHealthResponse[];
+  }, [query.data]);
+
+  // TEMPORARY: any operator below the minimum version blocks the DKG flows, so
+  // its real endpoint is never handed out. Remove alongside the constant.
+  const hasOperatorsBelowMinVersionForAddress = useMemo(
+    () =>
+      (data ?? []).some(
+        ({ isBelowMinVersionForAddress }) => isBelowMinVersionForAddress,
+      ),
+    [data],
+  );
+
+  return { ...query, data, hasOperatorsBelowMinVersionForAddress };
 };

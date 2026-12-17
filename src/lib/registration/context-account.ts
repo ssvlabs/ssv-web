@@ -11,6 +11,12 @@ import type { RegistrationContext } from "@/lib/registration/context";
  * the deployment the context was built for. The reply is used only if the
  * selection is still the same context when it arrives, and only if it names
  * the same owner and network.
+ *
+ * For an owner it has no account for yet, the API answers 200 with only a
+ * nonce (`{"type":"account","data":{"nonce":0}}`): that reply is read as "no
+ * account yet" with that nonce. A reply that names only one of the owner and
+ * the network is refused, and so is every other status: the API never answers
+ * 404 for an unknown owner, so a 404 means the route is not served.
  */
 
 export type AccountReadFailure =
@@ -29,7 +35,7 @@ export type AccountReadResult =
       owner: Address;
       /** The full registration nonce, never reduced. */
       nonce: number;
-      /** False when the API has no account for the owner yet (nonce 0). */
+      /** False when the API has no account for the owner yet (its reply holds only a nonce). */
       exists: boolean;
     }
   | { ok: false; reason: AccountReadFailure };
@@ -49,6 +55,10 @@ export const registrationAccountUrl = (context: RegistrationContext) =>
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** A full registration nonce: a safe, non-negative integer. */
+const isNonce = (nonce: unknown): nonce is number =>
+  typeof nonce === "number" && Number.isSafeInteger(nonce) && nonce >= 0;
 
 const fail = (reason: AccountReadFailure): AccountReadResult => ({
   ok: false,
@@ -92,15 +102,6 @@ export const readRegistrationAccount = async (
   // A reply for a context that is no longer selected is never used.
   if (!options.isCurrent(context)) return fail("context-changed");
 
-  if (status === 404) {
-    return {
-      ok: true,
-      contextKey: context.key,
-      owner: context.owner,
-      nonce: 0,
-      exists: false,
-    };
-  }
   if (status < 200 || status >= 300) return fail("unavailable");
 
   let body: unknown;
@@ -112,6 +113,17 @@ export const readRegistrationAccount = async (
   if (!isRecord(body) || !isRecord(body.data)) return fail("malformed");
   const data = body.data as Partial<GetAccountResponse["data"]> &
     Record<string, unknown>;
+  if (data.ownerAddress === undefined && data.network === undefined) {
+    // no account for this owner yet: the reply holds only the nonce
+    if (!isNonce(data.nonce)) return fail("invalid-nonce");
+    return {
+      ok: true,
+      contextKey: context.key,
+      owner: context.owner,
+      nonce: data.nonce,
+      exists: false,
+    };
+  }
   if (
     typeof data.ownerAddress !== "string" ||
     typeof data.network !== "string"
@@ -125,15 +137,12 @@ export const readRegistrationAccount = async (
     return fail("owner-mismatch");
   }
   if (data.network !== context.apiNetwork) return fail("network-mismatch");
-  const nonce = data.nonce;
-  if (typeof nonce !== "number" || !Number.isSafeInteger(nonce) || nonce < 0) {
-    return fail("invalid-nonce");
-  }
+  if (!isNonce(data.nonce)) return fail("invalid-nonce");
   return {
     ok: true,
     contextKey: context.key,
     owner: context.owner,
-    nonce,
+    nonce: data.nonce,
     exists: true,
   };
 };

@@ -596,9 +596,49 @@ const LOOKUP_TIMEOUT_MS = 15_000;
 
 const strip0x = (value: string) => value.replace(/^0x/i, "").toLowerCase();
 
+/** A validator public key: 48 bytes in hex, with or without 0x. */
+const WELL_FORMED_KEY = /^(0x)?[0-9a-fA-F]{96}$/;
+
 /**
- * Whether a validator is registered, from the context's API. A 404 is the
- * only "not registered"; every other failure is reported as such.
+ * The API's answer for a key it has no validator for. It gives the same
+ * answer for a malformed key, so it counts only for a well-formed one.
+ */
+const NOT_REGISTERED_MESSAGE = "Failed to fetch validator by public key";
+
+const sameKeys = (value: Record<string, unknown>, keys: string[]) =>
+  Object.keys(value).sort().join() === [...keys].sort().join();
+
+const isNotRegisteredReply = (status: number, text: string) => {
+  if (status !== 500) return false;
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  return (
+    isRecord(body) &&
+    sameKeys(body, ["statusCode", "message"]) &&
+    body.statusCode === 500 &&
+    isRecord(body.message) &&
+    sameKeys(body.message, ["status", "message"]) &&
+    body.message.status === 500 &&
+    body.message.message === NOT_REGISTERED_MESSAGE
+  );
+};
+
+/**
+ * Whether a validator is registered, from the context's API.
+ *
+ * A 2xx with the validator's record (at the top level, for this key and this
+ * network) is "registered", whether or not the record says it was removed.
+ * Exactly the API's 500 for an unknown key is "not registered", and only for
+ * a well-formed key. Every other status (a 404 included: the route is not
+ * served), body, timeout or network failure is reported as a failure.
+ *
+ * The API gives that same 500 when its own indexer fails, so an indexer
+ * outage reads as "not registered"; the registry then refuses a key that is
+ * already registered.
  */
 export const readValidatorRegistration = async (
   context: RegistrationContext,
@@ -633,7 +673,8 @@ export const readValidatorRegistration = async (
     clearTimeout(timer);
   }
   if (!options.isCurrent()) return { ok: false, reason: "context-changed" };
-  if (status === 404) return { ok: true, registered: false };
+  if (WELL_FORMED_KEY.test(publicKey) && isNotRegisteredReply(status, text))
+    return { ok: true, registered: false };
   if (status < 200 || status >= 300)
     return { ok: false, reason: "unavailable" };
   let body: unknown;
@@ -642,15 +683,12 @@ export const readValidatorRegistration = async (
   } catch {
     return { ok: false, reason: "malformed" };
   }
-  if (!isRecord(body) || !isRecord(body.data)) {
+  if (!isRecord(body)) return { ok: false, reason: "malformed" };
+  if (typeof body.publicKey !== "string")
     return { ok: false, reason: "malformed" };
-  }
-  const { data } = body;
-  if (typeof data.publicKey !== "string")
-    return { ok: false, reason: "malformed" };
-  if (strip0x(data.publicKey) !== strip0x(publicKey))
+  if (strip0x(body.publicKey) !== strip0x(publicKey))
     return { ok: false, reason: "mismatch" };
-  if (data.network !== undefined && data.network !== context.apiNetwork)
+  if (body.network !== undefined && body.network !== context.apiNetwork)
     return { ok: false, reason: "mismatch" };
   return { ok: true, registered: true };
 };
@@ -674,6 +712,9 @@ export interface ImportServices {
   isCurrent: () => boolean;
 }
 
+/** Registered lookups a file's import runs at the same time. */
+const LOOKUP_CONCURRENCY = 8;
+
 export const runProofImport = async (
   bytes: Uint8Array,
   target: ImportTarget,
@@ -694,18 +735,48 @@ export const runProofImport = async (
   const operators = checkImportOperators(keyshares, reply);
   if (!operators.ok) return { ok: false, reason: operators.reason };
 
-  const registered: Record<string, boolean> = {};
-  for (const v of keyshares.validators) {
-    let lookup: RegistrationLookup;
-    try {
-      lookup = await services.readRegistration(v.publicKey);
-    } catch {
-      lookup = { ok: false, reason: "unavailable" };
+  // The lookups run a few at a time. No new one starts once one has failed
+  // or the context has changed, and the outcome is decided only when every
+  // started lookup has answered, from all the answers together, so it does
+  // not depend on the order they come back in.
+  const validators = keyshares.validators;
+  const lookups: (RegistrationLookup | undefined)[] = validators.map(
+    () => undefined,
+  );
+  let next = 0;
+  let stop = false;
+  let stale = false;
+  const work = async () => {
+    while (!stop && next < validators.length) {
+      const i = next;
+      next += 1;
+      let lookup: RegistrationLookup;
+      try {
+        lookup = await services.readRegistration(validators[i].publicKey);
+      } catch {
+        lookup = { ok: false, reason: "unavailable" };
+      }
+      lookups[i] = lookup;
+      if (!services.isCurrent()) stale = true;
+      if (!lookup.ok || stale) stop = true;
     }
-    if (!lookup.ok && lookup.reason === "context-changed")
-      return { ok: false, reason: "context-changed" };
-    if (!services.isCurrent()) return { ok: false, reason: "context-changed" };
-    if (!lookup.ok) return { ok: false, reason: "lookup-failed" };
+  };
+  await Promise.all(
+    Array.from(
+      { length: Math.min(LOOKUP_CONCURRENCY, validators.length) },
+      work,
+    ),
+  );
+  if (
+    stale ||
+    !services.isCurrent() ||
+    lookups.some((l) => l && !l.ok && l.reason === "context-changed")
+  )
+    return { ok: false, reason: "context-changed" };
+  const registered: Record<string, boolean> = {};
+  for (const [i, v] of validators.entries()) {
+    const lookup = lookups[i];
+    if (!lookup?.ok) return { ok: false, reason: "lookup-failed" };
     registered[v.publicKey] = lookup.registered;
   }
   return { ok: true, keyshares, registered: Object.freeze(registered) };

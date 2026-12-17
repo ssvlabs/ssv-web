@@ -2,7 +2,7 @@ import ReshareDkg from "@/app/routes/reshare-dkg/reshare-dkg.tsx";
 import { UnhealthyOperatorsList } from "@/components/offline-generation/unhealthy-operators-list.tsx";
 import { Button } from "@/components/ui/button.tsx";
 import { Link } from "react-router-dom";
-import { useOperatorsDKGHealth } from "@/hooks/operator/use-operator-dkg-health.ts";
+import { useLegacyOperatorsDKGHealth } from "@/hooks/operator/use-operator-dkg-health.ts";
 import { Container } from "@/components/ui/container";
 import { Card } from "@/components/ui/card";
 import { Text } from "@/components/ui/text.tsx";
@@ -15,6 +15,8 @@ import { useClusterPageParams } from "@/hooks/cluster/use-cluster-page-params.ts
 import { useRegistrationContext } from "@/hooks/use-registration-context";
 import { ceremonyKindFor } from "@/lib/utils/dkg.ts";
 import ProofReshare from "@/app/routes/reshare-dkg/proof-reshare.tsx";
+import { useSSVNetworkDetails } from "@/hooks/use-ssv-network-details";
+import { usesUnboundPath } from "@/lib/registration/generate";
 
 /** Today's resign and reshare (mainnet, and Hoodi before share proofs). */
 const LegacyReshare = () => {
@@ -22,7 +24,7 @@ const LegacyReshare = () => {
   const operators = context.dkgReshareState.newOperators.length
     ? context.dkgReshareState.newOperators
     : context.dkgReshareState.operators;
-  const health = useOperatorsDKGHealth(operators);
+  const health = useLegacyOperatorsDKGHealth(operators);
   const operatorsHealthy = isContractWallet()
     ? health.data?.every(
         ({ isHealthy, isEthClientConnected, isOutdated, isMismatchId }) =>
@@ -89,16 +91,26 @@ const LegacyReshare = () => {
 };
 
 /**
- * Resign and reshare follow the registration context: today's flow on
- * mainnet and on Hoodi before the pause; with share proofs once a Hoodi
- * deployment requires them, paused around the switch, and not offered while
- * the network, wallet or registry cannot be confirmed.
+ * Resign and reshare on Hoodi follow the registration context: today's flow
+ * before the pause; with share proofs once a deployment requires them, paused
+ * around the switch, and not offered while the network, wallet or registry
+ * cannot be confirmed.
  */
-const Reshare = () => {
+const ContextReshare = () => {
   const registration = useRegistrationContext();
   const kind = ceremonyKindFor(registration.result);
   if (kind === "legacy") return <LegacyReshare />;
   return <ProofReshare registration={registration} />;
+};
+
+/** Mainnet keeps today's flow whatever the registration context says. */
+const Reshare = () => {
+  const network = useSSVNetworkDetails();
+  return usesUnboundPath(network?.networkId) ? (
+    <LegacyReshare />
+  ) : (
+    <ContextReshare />
+  );
 };
 
 export default Reshare;

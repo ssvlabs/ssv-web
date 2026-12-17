@@ -993,7 +993,9 @@ describe("account request", () => {
     const result = await account.readRegistrationAccount(
       contextFor(PROD_HOODI),
       {
-        fetch: fakeFetch(() => jsonResponse({ error: "not found" }, 404)).fn,
+        fetch: fakeFetch(() =>
+          jsonResponse({ type: "account", data: { nonce: 0 } }),
+        ).fn,
         isCurrent: () => true,
       },
     );
@@ -2592,5 +2594,151 @@ describe("registration hook", () => {
     expect(commits.filter((c) => c.value.ready?.nonce === 7)).toEqual([]);
     expect(hook.last().ready).toMatchObject({ nonce: 8 });
     await hook.unmount();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Account replies as the deployment APIs give them
+// ---------------------------------------------------------------------------
+
+/**
+ * Replies the deployment APIs gave, byte for byte (public on-chain data, read
+ * on 2026-12-17). An owner the API has no account for gets only a nonce; a
+ * route the API does not serve gets a 404; an address it cannot read gets a
+ * 400.
+ */
+const RECORDED_ACCOUNT = {
+  unknown: `{"type":"account","data":{"nonce":0}}`,
+  knownHoodi: `{"type":"account","data":{"id":2,"network":"hoodi","version":"v4","ownerAddress":"0xAAA8ef3449d58c6848a6FE477D79fb4E345B08F8","recipientAddress":"","nonce":395,"operators":0,"validators":295,"clusters":1,"effectiveBalance":"210297000000000","totalOperatorEthManaged":"0"}}`,
+  knownMainnet: `{"type":"account","data":{"id":1279,"network":"mainnet","version":"v4","ownerAddress":"0x3187a42658417a4d60866163A4534Ce00D40C0C8","recipientAddress":null,"nonce":1,"operators":4,"validators":1,"clusters":1,"effectiveBalance":"0","totalOperatorEthManaged":"18304"}}`,
+  knownStage: `{"type":"account","data":{"id":2,"network":"hoodi","version":"v4","ownerAddress":"0x693e99e1345896830fE3a4b701e7680858B9EbF5","recipientAddress":"","nonce":12297,"operators":0,"validators":12297,"clusters":17,"effectiveBalance":"393524000000000","totalOperatorEthManaged":"0"}}`,
+  routeMissing: `{"statusCode":404,"message":{"message":"Cannot GET /api/v4/hoodi/","error":"Not Found","statusCode":404}}`,
+  invalidOwner: `{"statusCode":400,"message":{"status":400,"message":"Invalid owner address"}}`,
+};
+const RECORDED_OWNER = {
+  hoodi: getAddress("0xAAA8ef3449d58c6848a6FE477D79fb4E345B08F8"),
+  mainnet: getAddress("0x3187a42658417a4d60866163A4534Ce00D40C0C8"),
+  stage: getAddress("0x693e99e1345896830fE3a4b701e7680858B9EbF5"),
+};
+
+describe("account replies as the deployment APIs give them", () => {
+  let ctx: ContextModule;
+  let account: AccountModule;
+  beforeEach(async () => {
+    ctx = await import("./context");
+    account = await import("./context-account");
+  });
+
+  const contextFor = (entry: Entry, owner: Address) => {
+    const result = ctx.createRegistrationContext(
+      entry.networkId === 1
+        ? inputsFor(entry, { owner, observation: undefined })
+        : inputsFor(entry, { owner }),
+    );
+    if (!result.ok) throw new Error(result.reason);
+    return result.context;
+  };
+  const read = (entry: Entry, owner: Address, status: number, body: string) =>
+    account.readRegistrationAccount(contextFor(entry, owner), {
+      fetch: fakeFetch(() => new Response(body, { status })).fn,
+      isCurrent: () => true,
+    });
+
+  it("reads an owner the API has no account for as no account yet, with the nonce it gives", async () => {
+    for (const entry of [PROD_HOODI, STAGE_HOODI, PROD_MAINNET]) {
+      expect(await read(entry, OWNER_A, 200, RECORDED_ACCOUNT.unknown)).toEqual(
+        {
+          ok: true,
+          contextKey: contextFor(entry, OWNER_A).key,
+          owner: OWNER_A,
+          nonce: 0,
+          exists: false,
+        },
+      );
+    }
+  });
+
+  it("reads a known owner's account with its full nonce on each deployment", async () => {
+    const cases: [Entry, Address, string, number][] = [
+      [PROD_HOODI, RECORDED_OWNER.hoodi, RECORDED_ACCOUNT.knownHoodi, 395],
+      [PROD_MAINNET, RECORDED_OWNER.mainnet, RECORDED_ACCOUNT.knownMainnet, 1],
+      [STAGE_HOODI, RECORDED_OWNER.stage, RECORDED_ACCOUNT.knownStage, 12297],
+    ];
+    for (const [entry, owner, body, nonce] of cases) {
+      expect(await read(entry, owner, 200, body)).toEqual({
+        ok: true,
+        contextKey: contextFor(entry, owner).key,
+        owner,
+        nonce,
+        exists: true,
+      });
+    }
+  });
+
+  it("still refuses a known account's reply for another owner or another network", async () => {
+    expect(
+      await read(PROD_HOODI, OWNER_A, 200, RECORDED_ACCOUNT.knownHoodi),
+    ).toEqual({ ok: false, reason: "owner-mismatch" });
+    expect(
+      await read(STAGE_HOODI, OWNER_A, 200, RECORDED_ACCOUNT.knownHoodi),
+    ).toEqual({ ok: false, reason: "owner-mismatch" });
+    expect(
+      await read(
+        PROD_HOODI,
+        RECORDED_OWNER.mainnet,
+        200,
+        RECORDED_ACCOUNT.knownMainnet,
+      ),
+    ).toEqual({ ok: false, reason: "network-mismatch" });
+  });
+
+  it("refuses a reply that names only the owner or only the network", async () => {
+    const half = (data: Record<string, unknown>) =>
+      read(
+        PROD_HOODI,
+        OWNER_A,
+        200,
+        JSON.stringify({ type: "account", data: { nonce: 0, ...data } }),
+      );
+    expect(await half({ ownerAddress: OWNER_A })).toEqual({
+      ok: false,
+      reason: "malformed",
+    });
+    expect(await half({ network: "hoodi" })).toEqual({
+      ok: false,
+      reason: "malformed",
+    });
+    expect(await half({ ownerAddress: null, network: null })).toEqual({
+      ok: false,
+      reason: "malformed",
+    });
+  });
+
+  it("refuses a reply without an account whose nonce is not a valid nonce", async () => {
+    for (const nonce of ["0", -1, 1.5, null, 2 ** 53]) {
+      expect(
+        await read(
+          PROD_HOODI,
+          OWNER_A,
+          200,
+          JSON.stringify({ type: "account", data: { nonce } }),
+        ),
+      ).toEqual({ ok: false, reason: "invalid-nonce" });
+    }
+    expect(
+      await read(PROD_HOODI, OWNER_A, 200, '{"type":"account","data":{}}'),
+    ).toEqual({ ok: false, reason: "invalid-nonce" });
+  });
+
+  it("never reads a missing route, a 404 or a refused address as an owner without an account", async () => {
+    expect(
+      await read(PROD_HOODI, OWNER_A, 404, RECORDED_ACCOUNT.routeMissing),
+    ).toEqual({ ok: false, reason: "unavailable" });
+    expect(
+      await read(PROD_HOODI, OWNER_A, 404, '{"error":"not found"}'),
+    ).toEqual({ ok: false, reason: "unavailable" });
+    expect(
+      await read(PROD_HOODI, OWNER_A, 400, RECORDED_ACCOUNT.invalidOwner),
+    ).toEqual({ ok: false, reason: "unavailable" });
   });
 });

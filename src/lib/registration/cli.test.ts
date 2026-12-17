@@ -3173,3 +3173,43 @@ describe("a copy judged when the browser's write takes effect", () => {
     expect(seen.lateKept).toBeGreaterThan(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// The DKG health check against the replies the deployment API gives
+// ---------------------------------------------------------------------------
+
+/**
+ * Replies the production API gave, byte for byte (public data, read on
+ * 2026-12-17): three Hoodi operators with DKG endpoints, and the health
+ * check's answer for them.
+ */
+const RECORDED_DKG = {
+  operators: String.raw`{"operators":[{"id":44,"id_str":"44","declared_fee":"0","previous_fee":"1065200000","fee":"0","eth_fee":"0","public_key":"LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBb3czbS9jUzJLdGtBQ3U5MG9pSG8KTDNFenVyNHMySGhlL0lITk5QeURTOWMrY1lId3FuZ2hpcmNZRjVSTW1Fa2lKTFMxbFJsOU42OS9RVDNyVDY2RApsSVZ4MTUzTXF0RCtXanhKZUZJNUZwYjZHSXhsQW5qOVJlMEdUOERyUHNSY1hWSW4vR1cvRGFJVlRVcENudUdhCjY3MzhtSFE1WWovUTQ0L21IQ0pIMGNuYVE4c09HL2hvbFVOcjNNWTJIVFQrVHFmZ2EwWkl6Uy9EOE9sVWd0NTkKUGovaXUzWjdNVlcybUZ1c0RGTVBIeGM3SkVoNHhQdVl3c3kyMkQ3eWhkMnY4QjIwVlJZMy94bmFlelVuNGtYZgpPRlhERGhXZTdWS0pFd1NHcEhNYldtWEc1WUdxUXd0N2dRRDlBcFMvWE12TnVOOUhMR0hFYXJUT3ZGaUgvdHQyCnh3SURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K","owner_address":"0x626Dd8ceb6BE6121982D2EeF2F772455d841047C","address_whitelist":"","is_private":true,"whitelisting_contract":"","whitelist_addresses":["0x90411FAC145033c0F774DDc7932cD829Ab55a718"],"is_valid":true,"is_deleted":false,"is_active":-1,"status":"No Validators","validators_count":0,"network":"hoodi","version":"v4","block":4219440,"location":"","setup_provider":"","eth1_node_client":"Geth","eth2_node_client":"Lighthouse","mev_relays":"Titan Relay, Ultra Sound, Flashbots","description":"Lido x SSV: Dauntless Diplodocus \nHoody testnet \noperator 44","website_url":"https://github.com/alexitprof","twitter_url":"https://x.com/AlexITPROF1","linkedin_url":"","dkg_address":"https://cloud2.alexit.xyz:3030","logo":"https://media-v2.ssv.network/operator_44_v4_hoodi_logo.jpeg","type":"operator","name":"AlexIT","ssv_client":"Anchor","performance":{"24h":0,"30d":0},"created_at":"2026-12-15T15:55:24Z","updated_at":"2026-12-15T18:13:00Z","effective_balance":0,"migrated":true},{"id":41,"id_str":"41","declared_fee":"0","previous_fee":"0","fee":"0","eth_fee":"1778800000","public_key":"LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBc3VyRmVWUVFHc09UWmtxeU5PM1AKUmE3c2w0bXJWbmxqTjRKL2g3bFR6em5CcjRWQW5nWW5Ib0lOV2hrdXp0NjRxUjBUNkdjLzlWOXNNTEYzSlNMdwpVMWNhbHpVVHBPY2hOVkIxL3lmYm1NVnZJM1ZYZjNWWFlzeXJwaENKcTZiSnJqbDZSYk5tUDMrajBURDJXR1lFClZ4MVFjTStodkhPVWhmcWlOd1ZHTkxsUk11OUFaNWRXWmkwQTlzOUNPYmJjenNnTHV5V3RLeWpqbTlic0JKR3UKSG9lSkhtR1UwU01DZG1CdDRCU1FITnI0MlJRM3hoanJvdFo1cWpYN1FKV2Zja3ZzbHMxZ1FXT2RLVEVZTWFtRApHQWlBeEk4bzF3WWRhQ2UxV01xanhiUFhPQkVHNUU3RGE5Y1pkbzBTcnlZT0c2QVRCSGdaYVNIUnJWWndpd2lyCmx3SURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K","owner_address":"0x984491297b105548812e0279a679932216E4cd31","address_whitelist":"","is_private":false,"whitelisting_contract":"","whitelist_addresses":[],"is_valid":true,"is_deleted":false,"is_active":-1,"status":"No Validators","validators_count":0,"network":"hoodi","version":"v4","block":4218800,"location":"Germany","setup_provider":"","eth1_node_client":"","eth2_node_client":"","mev_relays":"","description":"","website_url":"https://stakely.io","twitter_url":"","linkedin_url":"","dkg_address":"https://ssv-hoodi-dkg-stakely-02.stakely.io:8443","logo":"https://media-v2.ssv.network/operator_41_v4_hoodi_logo.png","type":"operator","name":"Stakely 02","ssv_client":"SSV Node","performance":{"24h":0,"30d":3.082},"created_at":"2026-12-15T09:59:12Z","updated_at":"2026-12-15T15:54:12Z","effective_balance":0,"migrated":true},{"id":40,"id_str":"40","declared_fee":"0","previous_fee":"0","fee":"0","eth_fee":"1778800000","public_key":"LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBNDRmYXRieFphd2V0dkhtM2cwdEcKODVWa2NSSWV2NnA4OUszeDhROTBXUmthVFdFZkdvNk1FU08zME40ZTZwNUkvZ0VqbFFXYmFmNWZkOERaTnVqWAp6ek0yRi8rWXVaY3MvVCs5eGlIb3Z2Y2d1NTQ0c0JmTURQb1dVODVVMXlKR3FqSDFCUkhKK3RSR1lyWHN3YjFiClN6WENYSG5DaGFPUFp5Qno0NUx1RGJCUXF5OTdqRSt6L2VPL2pPL01qRkZlT3BRLzM0akJ1Q0czTkJWVWN5SE4KaE5NU2x5dkpMazdMdlRsb1lBRnVyaXkvczgyRVZWaUpuRVhMNXVpVFYzV1JXRlpFYjNKZXhTZFRYKzdCSEdGOApFaE5taHhKWVJacytqaFVhSDhtTW5WWkFuVzVFTzJjSzZJellTR3Fsak55VUo4NDRqczJpN3ErNmRVcUs1bFVtCmt3SURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K","owner_address":"0x984491297b105548812e0279a679932216E4cd31","address_whitelist":"","is_private":false,"whitelisting_contract":"","whitelist_addresses":[],"is_valid":true,"is_deleted":false,"is_active":-1,"status":"No Validators","validators_count":0,"network":"hoodi","version":"v4","block":4218800,"location":"Germany","setup_provider":"","eth1_node_client":"","eth2_node_client":"","mev_relays":"","description":"","website_url":"https://stakely.io","twitter_url":"","linkedin_url":"","dkg_address":"https://ssv-hoodi-dkg-stakely-01.stakely.io:8443","logo":"https://media-v2.ssv.network/operator_40_v4_hoodi_logo.png","type":"operator","name":"Stakely 01","ssv_client":"Anchor","performance":{"24h":0,"30d":3.082},"created_at":"2026-12-15T09:34:48Z","updated_at":"2026-12-15T15:54:12Z","effective_balance":0,"migrated":true}],"pagination":{"total":3,"pages":1,"page":1,"per_page":3}}`,
+  health: String.raw`[{"id":"44","isHealthy":false,"isOutdated":false,"isMultiSig":true,"isEthClientConnected":false,"isMismatchId":true,"version":"v4.0.0-hoodi.0"},{"id":"41","isHealthy":true,"isOutdated":false,"isMultiSig":true,"isEthClientConnected":true,"isMismatchId":false,"version":"v4.0.0-hoodi.0"},{"id":"40","isHealthy":true,"isOutdated":false,"isMultiSig":true,"isEthClientConnected":true,"isMismatchId":false,"version":"v4.0.0-hoodi.0"}]`,
+};
+
+describe("the DKG health check against the replies the deployment API gives", () => {
+  beforeAll(async () => {
+    await loadFor("mac");
+  });
+  const served = () =>
+    (JSON.parse(RECORDED_DKG.operators) as { operators: Operator[] }).operators;
+  const health = () => JSON.parse(RECORDED_DKG.health) as unknown[];
+
+  it("accepts the operators that run the pre-release and refuses the one with another ID", () => {
+    const byId = (ids: number[]) => served().filter((o) => ids.includes(o.id));
+    expect(
+      keyshares.checkPopDkgOperators(
+        byId([40, 41]),
+        health().filter((h) => (h as { id: string }).id !== "44"),
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      keyshares.checkPopDkgOperators(byId([40, 41, 44]), health()),
+    ).toEqual({
+      ok: false,
+      reason: "operator-issue",
+      issues: { 44: "id-mismatch" },
+    });
+  });
+});

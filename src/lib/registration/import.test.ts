@@ -1426,12 +1426,10 @@ describe("import of keyshares files with proofs", () => {
           );
         }) as unknown as typeof fetch;
       const registered = {
-        type: "validator",
-        data: {
-          publicKey: pk.slice(2),
-          network: "hoodi",
-          ownerAddress: OWNER_A,
-        },
+        ownerAddress: OWNER_A,
+        publicKey: pk,
+        isDeleted: false,
+        network: "hoodi",
       };
       const read = (f: typeof fetch, isCurrent = () => true, timeoutMs = 200) =>
         imp.readValidatorRegistration(context, pk, {
@@ -1451,11 +1449,21 @@ describe("import of keyshares files with proofs", () => {
         await read(
           reply(200, {
             ...registered,
-            data: { ...registered.data, publicKey: `0x${pk.slice(2)}` },
+            publicKey: pk.slice(2),
           }),
         ),
       ).toEqual({ ok: true, registered: true });
-      expect(await read(reply(404, { error: "not found" }))).toEqual({
+      expect(
+        await read(
+          reply(500, {
+            statusCode: 500,
+            message: {
+              status: 500,
+              message: "Failed to fetch validator by public key",
+            },
+          }),
+        ),
+      ).toEqual({
         ok: true,
         registered: false,
       });
@@ -1477,7 +1485,7 @@ describe("import of keyshares files with proofs", () => {
           "another validator",
           reply(200, {
             ...registered,
-            data: { ...registered.data, publicKey: "b2".repeat(48) },
+            publicKey: "b2".repeat(48),
           }),
           "mismatch",
         ],
@@ -1485,7 +1493,7 @@ describe("import of keyshares files with proofs", () => {
           "another network",
           reply(200, {
             ...registered,
-            data: { ...registered.data, network: "mainnet" },
+            network: "mainnet",
           }),
           "mismatch",
         ],
@@ -3479,4 +3487,399 @@ describe("the page's wiring, held by the functions the page calls", () => {
       }, 30_000);
     },
   );
+});
+
+// ---------------------------------------------------------------------------
+// The registered lookup against the replies the deployment APIs give
+// ---------------------------------------------------------------------------
+
+/**
+ * Replies the deployment APIs gave, byte for byte (public on-chain data, read
+ * on 2026-12-17). A registered key gets its validator record at the top
+ * level; an unknown key and a malformed key both get the same 500; a route
+ * the API does not serve gets a 404.
+ */
+const RECORDED_LOOKUP = {
+  registeredHoodi: `{"ownerAddress":"0xAAA8ef3449d58c6848a6FE477D79fb4E345B08F8","publicKey":"0x81a554d2ae46c92f59050e0c288be56a485e066f8fdfacb93e736fa56bd20515f43ee95b2ecb66f53ada995cf43e7260","isDeleted":false,"network":"hoodi","version":"v4","addedAtBlockNumber":"4191771","addedAtLogIndex":"1","addedAtTransactionIndex":"1","blockNumber":"4191771","cluster":"0x3134f276766ecb6745139f30c4b90ab07137c75c7f916650447948d49f6f6f3f","createdAt":"2026-12-11T13:14:36.000Z","ignoreOnSync":false,"isLiquidated":false,"isOperatorsValid":true,"isPublicKeyValid":true,"isSharesValid":true,"isValid":true,"logIndex":"1","operators":["5","6","7","8"],"transactionIndex":"1","updatedAt":"2026-12-11T13:14:36.000Z"}`,
+  registeredMainnet: `{"ownerAddress":"0x3187a42658417a4d60866163A4534Ce00D40C0C8","publicKey":"0x849d44839ba6dcb18d351c3a9e3c66cabef2f7132c7854785b3f14472c1f8cfe4e7337fe6cd7edf254acc7025ffd8f2a","isDeleted":false,"network":"mainnet","version":"v4","addedAtBlockNumber":"17508204","addedAtLogIndex":"124","addedAtTransactionIndex":"82","blockNumber":"23274369","cluster":"0xe9a5b0fb62ec5a4a0b4614bf7a6313a65e3713d487657749c816123b07222fba","createdAt":"2023-06-18T17:39:59.000Z","ignoreOnSync":false,"isLiquidated":false,"isOperatorsValid":true,"isPublicKeyValid":true,"isSharesValid":true,"isValid":true,"logIndex":"124","operators":["1","2","3","4"],"transactionIndex":"82","updatedAt":"2025-09-02T08:56:35.000Z"}`,
+  registeredStage: `{"ownerAddress":"0x693e99e1345896830fE3a4b701e7680858B9EbF5","publicKey":"0x8356f22e5e0756cbf9a4dac1997a79ca29ae9f17063b6b18fdddbf9d5369164ef34988f73237cd3669d8f49de60dd71b","isDeleted":false,"network":"hoodi","version":"v4","addedAtBlockNumber":"4187553","addedAtLogIndex":"23","addedAtTransactionIndex":"42","blockNumber":"4187553","cluster":"0x92757514cb8a857c930b4f7400b773187cbc04f8db39ab0bdb97704bfc5371d1","createdAt":"2026-12-10T21:42:24.000Z","ignoreOnSync":false,"isLiquidated":false,"isOperatorsValid":true,"isPublicKeyValid":true,"isSharesValid":true,"isValid":true,"logIndex":"23","operators":["1","2","3","4"],"transactionIndex":"42","updatedAt":"2026-12-10T21:42:24.000Z"}`,
+  notRegistered: `{"statusCode":500,"message":{"status":500,"message":"Failed to fetch validator by public key"}}`,
+  routeMissing: `{"statusCode":404,"message":{"message":"Cannot GET /api/v4/hoodi/","error":"Not Found","statusCode":404}}`,
+  postRouteMissing: `{"statusCode":404,"message":{"message":"Cannot POST /api/v4/hoodi/validators/registeredByPublicKeys","error":"Not Found","statusCode":404}}`,
+};
+const RECORDED_KEY = {
+  hoodi:
+    "0x81a554d2ae46c92f59050e0c288be56a485e066f8fdfacb93e736fa56bd20515f43ee95b2ecb66f53ada995cf43e7260",
+  mainnet:
+    "0x849d44839ba6dcb18d351c3a9e3c66cabef2f7132c7854785b3f14472c1f8cfe4e7337fe6cd7edf254acc7025ffd8f2a",
+  stage:
+    "0x8356f22e5e0756cbf9a4dac1997a79ca29ae9f17063b6b18fdddbf9d5369164ef34988f73237cd3669d8f49de60dd71b",
+  unknown:
+    "0xaf864fb74a521cfd1d72fda3f76381ef3ebf9ac6517830eaf82ff857b4ce858c8cb01505a0e1addec4bc15b2951e5744",
+};
+
+describe("the registered lookup against the replies the deployment APIs give", () => {
+  beforeAll(loadAll, 60_000);
+
+  const answer = (status: number, body: string): typeof fetch =>
+    (async () => new Response(body, { status })) as unknown as typeof fetch;
+  const lookup = (
+    network: DeploymentName | "mainnet",
+    publicKey: string,
+    status: number,
+    body: string,
+  ) =>
+    imp.readValidatorRegistration(contextFor(network), publicKey, {
+      fetch: answer(status, body),
+      isCurrent: () => true,
+      timeoutMs: 1000,
+    });
+  const verdict = (r: ImportExports.RegistrationLookup) =>
+    r.ok ? (r.registered ? "registered" : "not registered") : r.reason;
+
+  it("counts a registered key's reply as registered on each deployment, with or without 0x", async () => {
+    const cases: [DeploymentName | "mainnet", string, string][] = [
+      ["hoodi", RECORDED_KEY.hoodi, RECORDED_LOOKUP.registeredHoodi],
+      ["mainnet", RECORDED_KEY.mainnet, RECORDED_LOOKUP.registeredMainnet],
+      ["hoodi-stage", RECORDED_KEY.stage, RECORDED_LOOKUP.registeredStage],
+    ];
+    for (const [network, key, body] of cases) {
+      expect(verdict(await lookup(network, key, 200, body)), network).toBe(
+        "registered",
+      );
+      expect(
+        verdict(await lookup(network, key.slice(2), 200, body)),
+        network,
+      ).toBe("registered");
+    }
+  });
+
+  it("counts the API's reply for an unknown key as not registered, for a well-formed key only", async () => {
+    for (const network of ["hoodi", "hoodi-stage", "mainnet"] as const) {
+      for (const key of [RECORDED_KEY.unknown, RECORDED_KEY.unknown.slice(2)])
+        expect(
+          verdict(
+            await lookup(network, key, 500, RECORDED_LOOKUP.notRegistered),
+          ),
+          network,
+        ).toBe("not registered");
+    }
+    for (const key of [
+      "0x1234",
+      "",
+      `0x${"zz".repeat(48)}`,
+      `${RECORDED_KEY.unknown}00`,
+    ])
+      expect(
+        verdict(await lookup("hoodi", key, 500, RECORDED_LOOKUP.notRegistered)),
+        key,
+      ).toBe("unavailable");
+  });
+
+  it("never counts a missing route or any other 404 as not registered", async () => {
+    for (const body of [
+      RECORDED_LOOKUP.routeMissing,
+      RECORDED_LOOKUP.postRouteMissing,
+      '{"error":"not found"}',
+      RECORDED_LOOKUP.notRegistered.replace(/500/g, "404"),
+    ])
+      expect(
+        verdict(await lookup("hoodi", RECORDED_KEY.unknown, 404, body)),
+        body,
+      ).toBe("unavailable");
+  });
+
+  it("treats every other 500, and the same body with another status, as an outage", async () => {
+    const other = [
+      '{"error":"x"}',
+      "",
+      "<html>",
+      RECORDED_LOOKUP.notRegistered.replace(
+        "Failed to fetch",
+        "Failed to read",
+      ),
+      RECORDED_LOOKUP.notRegistered.replace('"status":500', '"status":503'),
+      RECORDED_LOOKUP.notRegistered.replace(
+        '{"statusCode":500,',
+        '{"statusCode":503,',
+      ),
+      RECORDED_LOOKUP.notRegistered.replace(
+        '"statusCode":500',
+        '"statusCode":500,"extra":1',
+      ),
+      '{"statusCode":500,"message":"Failed to fetch validator by public key"}',
+    ];
+    for (const body of other)
+      expect(
+        verdict(await lookup("hoodi", RECORDED_KEY.unknown, 500, body)),
+        body,
+      ).toBe("unavailable");
+    for (const status of [200, 400, 502, 503])
+      expect(
+        verdict(
+          await lookup(
+            "hoodi",
+            RECORDED_KEY.unknown,
+            status,
+            RECORDED_LOOKUP.notRegistered,
+          ),
+        ),
+        String(status),
+      ).not.toBe("not registered");
+  });
+
+  it("refuses a registered reply for another key or another network", async () => {
+    expect(
+      verdict(
+        await lookup(
+          "hoodi",
+          RECORDED_KEY.unknown,
+          200,
+          RECORDED_LOOKUP.registeredHoodi,
+        ),
+      ),
+    ).toBe("mismatch");
+    expect(
+      verdict(
+        await lookup(
+          "hoodi",
+          RECORDED_KEY.mainnet,
+          200,
+          RECORDED_LOOKUP.registeredMainnet,
+        ),
+      ),
+    ).toBe("mismatch");
+  });
+
+  it("counts a removed validator's record as registered", async () => {
+    const removed = RECORDED_LOOKUP.registeredHoodi.replace(
+      '"isDeleted":false',
+      '"isDeleted":true',
+    );
+    expect(removed).not.toBe(RECORDED_LOOKUP.registeredHoodi);
+    expect(
+      verdict(await lookup("hoodi", RECORDED_KEY.hoodi, 200, removed)),
+    ).toBe("registered");
+  });
+
+  it("does not take a record wrapped in a data field as an answer", async () => {
+    const wrapped = `{"type":"validator","data":${RECORDED_LOOKUP.registeredHoodi}}`;
+    expect(
+      verdict(await lookup("hoodi", RECORDED_KEY.hoodi, 200, wrapped)),
+    ).toBe("malformed");
+  });
+
+  describe("a file's lookups", () => {
+    const COUNT = 12;
+    const readOperators = async () => ({
+      ok: true as const,
+      operators: apiOperatorsFor(4),
+    });
+    const target = () => ({
+      context: contextFor("hoodi"),
+      operatorIds: [] as number[],
+    });
+    const run = async (
+      bytes: Uint8Array,
+      answerFor: (
+        publicKey: string,
+        index: number,
+      ) => {
+        delay: number;
+        lookup: ImportExports.RegistrationLookup;
+      },
+      isCurrent: () => boolean = () => true,
+    ) => {
+      let inFlight = 0;
+      let most = 0;
+      const asked: string[] = [];
+      const outcome = await imp.runProofImport(bytes, target(), {
+        readOperators,
+        readRegistration: async (publicKey) => {
+          const index = asked.push(publicKey) - 1;
+          inFlight += 1;
+          most = Math.max(most, inFlight);
+          const { delay, lookup } = answerFor(publicKey, index);
+          await new Promise((r) => setTimeout(r, delay));
+          inFlight -= 1;
+          return lookup;
+        },
+        isCurrent,
+      });
+      return { outcome, most, asked };
+    };
+    const summary = (o: ImportExports.ImportOutcome) =>
+      o.ok ? { registered: o.registered } : { reason: o.reason };
+
+    it("run several at once, never more than eight, and ask for every validator once", async () => {
+      const bytes = bytesOf(
+        await multiFile("parallel", "hoodi", 4, 65535, COUNT),
+      );
+      const { outcome, most, asked } = await run(bytes, () => ({
+        delay: 20,
+        lookup: { ok: true, registered: false },
+      }));
+      expect(outcome.ok).toBe(true);
+      expect(most).toBeGreaterThan(1);
+      expect(most).toBeLessThanOrEqual(8);
+      expect(new Set(asked).size).toBe(COUNT);
+      expect(asked).toHaveLength(COUNT);
+    }, 120_000);
+
+    it("give the same outcome whatever order the answers come back in", async () => {
+      const bytes = bytesOf(
+        await multiFile("parallel", "hoodi", 4, 65535, COUNT),
+      );
+      const registeredAt = new Set([1, 4, 9]);
+      const keys: string[] = [];
+      const byKey = (publicKey: string) => {
+        if (!keys.includes(publicKey)) keys.push(publicKey);
+        return keys.indexOf(publicKey);
+      };
+      const outcomes = [];
+      for (const delays of [
+        (i: number) => 5 + i * 7,
+        (i: number) => 5 + (COUNT - i) * 7,
+        (i: number) => 5 + ((i * 5) % COUNT) * 7,
+      ]) {
+        const { outcome } = await run(bytes, (publicKey) => {
+          const i = byKey(publicKey);
+          return {
+            delay: delays(i),
+            lookup: { ok: true, registered: registeredAt.has(i) },
+          };
+        });
+        outcomes.push(summary(outcome));
+      }
+      expect(outcomes[0]).toMatchObject({ registered: expect.any(Object) });
+      expect(outcomes[1]).toEqual(outcomes[0]);
+      expect(outcomes[2]).toEqual(outcomes[0]);
+      const first = outcomes[0] as { registered?: Record<string, boolean> };
+      expect(
+        Object.values(first.registered ?? {}).filter(Boolean),
+      ).toHaveLength(3);
+    }, 120_000);
+
+    it("hold the import on any failed lookup, whether it answers first or last", async () => {
+      const bytes = bytesOf(
+        await multiFile("parallel", "hoodi", 4, 65535, COUNT),
+      );
+      for (const failing of [0, COUNT - 1]) {
+        for (const failFirst of [true, false]) {
+          const keys: string[] = [];
+          const { outcome } = await run(bytes, (publicKey) => {
+            if (!keys.includes(publicKey)) keys.push(publicKey);
+            const i = keys.indexOf(publicKey);
+            const fail = i === failing;
+            return {
+              delay: fail === failFirst ? 5 : 60,
+              lookup: fail
+                ? { ok: false, reason: "unavailable" }
+                : { ok: true, registered: false },
+            };
+          });
+          expect(summary(outcome), `${failing} ${failFirst}`).toEqual({
+            reason: "lookup-failed",
+          });
+        }
+      }
+    }, 120_000);
+
+    it("report a changed context over a failed lookup, whichever answers first", async () => {
+      const bytes = bytesOf(await multiFile("parallel", "hoodi", 4, 65535, 2));
+      for (const changedFirst of [true, false]) {
+        const keys: string[] = [];
+        const { outcome } = await run(bytes, (publicKey) => {
+          if (!keys.includes(publicKey)) keys.push(publicKey);
+          const i = keys.indexOf(publicKey);
+          return {
+            delay: (i === 0) === changedFirst ? 5 : 40,
+            lookup:
+              i === 0
+                ? { ok: false, reason: "context-changed" }
+                : { ok: false, reason: "unavailable" },
+          };
+        });
+        expect(summary(outcome), String(changedFirst)).toEqual({
+          reason: "context-changed",
+        });
+      }
+    }, 120_000);
+
+    it("stop when the context changes while lookups are out", async () => {
+      const bytes = bytesOf(
+        await multiFile("parallel", "hoodi", 4, 65535, COUNT),
+      );
+      let current = true;
+      const { outcome, asked } = await run(
+        bytes,
+        (_, index) => {
+          if (index === 2) current = false;
+          return { delay: 10, lookup: { ok: true, registered: false } };
+        },
+        () => current,
+      );
+      expect(summary(outcome)).toEqual({ reason: "context-changed" });
+      expect(asked.length).toBeLessThan(COUNT);
+    }, 120_000);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The operators read against the replies the deployment APIs give
+// ---------------------------------------------------------------------------
+
+/**
+ * Replies the deployment APIs gave, byte for byte (public on-chain data, read
+ * on 2026-12-17): four operators by ID, and an ID no operator has.
+ */
+const RECORDED_OPERATORS = {
+  hoodi: String.raw`{"operators":[{"id":8,"id_str":"8","declared_fee":"0","previous_fee":"0","fee":"0","eth_fee":"1770000000","public_key":"LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBd3J6R0IwR2Z5T3R2YzVyM1daOU8KTnpmU3JkdStyZWVNQk00SlpxbktPY0JvZHpVMnIzRW5lbUJBM0dYeTJkUGFtcTlSNytEWVB5bEhsV1pINjJIUQo1aFNZU0hjVTN3RWNmUzZjWWdSMnQrS2Y3S2d2UGkvRXRtaFlzWHFMSWZkeVpuL2VLZUZyUkdvM3laazN6QTd5CjBuNzBCZlYrUnAxdFNMVmZnMmpablRkRmZJN0R1Y1lZRVVBSjJJZlRydzd3MUo0UHQ3Mlc4eUJiTWhPeWlqMnYKNVA5TzhRQjFTdGZwZ3QrS2ZyaGZMdmlWSzlud1BJTnFUVXhMcjBxaDNYd3hROXN6c1o4bnJCWS9hUlEyeHFDRQpXYjBoQTJPYy8ralNjRWhRc2ZMb3J2TUdiTXBvSXpaYUc0UXFYWTlZbjAzV3dWVU0yT2JFdDlUUnhFNWRpR29mCnRRSURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K","owner_address":"0x68c8ca7a3433d60D327cDEB5b5D3fc2bB93da981","address_whitelist":"","is_private":false,"whitelisting_contract":"","whitelist_addresses":[],"is_valid":true,"is_deleted":false,"is_active":1,"status":"Active","validators_count":312,"network":"hoodi","version":"v4","block":4224283,"location":"","setup_provider":"","eth1_node_client":"","eth2_node_client":"","mev_relays":"","description":"","website_url":"","twitter_url":"","linkedin_url":"","dkg_address":"","logo":"","type":"operator","name":"Operator 8","ssv_client":"","performance":{"24h":99.981,"30d":99.986},"created_at":"2026-12-11T10:33:12Z","updated_at":"2026-12-16T12:24:36Z","effective_balance":14315,"migrated":true},{"id":7,"id_str":"7","declared_fee":"0","previous_fee":"0","fee":"0","eth_fee":"1770000000","public_key":"LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBd2pxNElDQTFoUXRQakRQRjZEVlgKL3dqWGhKb1J5M3JQcFBZWm5DQWkzMFhQVE1PeVR3VzEzYmxxblYvRlY4aWFtRmc5bnZ6UldDdGJsY0V4VkZrMQpvVlR6dEQwSnMvblo5bmQ1Q2x2V3JqVzZxQXE2cHpVVHA5TXJJbXBhTmRVUVBRUFJnQXpLYlc1aDYvSTQwckQrCjQ3WFFPL2xaaytwYzFqNXhNRHNBcWFUai9EN21qekFyMTlUeTdkMFUzcG4wMnZkeXhIOTZvNkcyd0tzRXNkZlEKNXdBOVNVcnJiOGtHaEszbkdBRm1jQlVySi9sYVYzUG80LzljcEJXTldWM3ZtS3lnM1NRZ0FQZ3JoQ0dMN2ZFawp5MGhDMVpUeS9LZnl0b2w4bkJMbnpvYUFzUFBXZXN2ejZQem5MM3BkZklDYitudGQ2WlNwbzZ2ZEZSVzhRelgyCitRSURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K","owner_address":"0x68c8ca7a3433d60D327cDEB5b5D3fc2bB93da981","address_whitelist":"","is_private":false,"whitelisting_contract":"","whitelist_addresses":[],"is_valid":true,"is_deleted":false,"is_active":1,"status":"Active","validators_count":305,"network":"hoodi","version":"v4","block":4224283,"location":"","setup_provider":"","eth1_node_client":"","eth2_node_client":"","mev_relays":"","description":"","website_url":"","twitter_url":"","linkedin_url":"","dkg_address":"","logo":"","type":"operator","name":"Operator 7","ssv_client":"","performance":{"24h":99.99,"30d":99.988},"created_at":"2026-12-11T10:33:00Z","updated_at":"2026-12-16T12:24:36Z","effective_balance":14159,"migrated":true},{"id":6,"id_str":"6","declared_fee":"0","previous_fee":"0","fee":"0","eth_fee":"1770000000","public_key":"LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBdU8vblRPSzUzSGdkcHNocFRxS3cKSjVNeUduSmJkZkk3TGNYczB3YzdWV0I5RCtQMDdPajkyN0c5eWQ3QmdqRWV6Z0E1TGRDd293U1FySFhPNlE3OQpsTWpUWWFTeWRpTHNpSnZsVDlkYitUSzhrWTBoRUVwRVlpWW5OeEkrVWNiTVJXdHIvRStJME5Hdnlzc3NYOFYzCmZUcHJ3ZzI0UUZEWll2UDFka0tOSGtoZ3lBS2I3c1d5ekdjMFJFUHNrekw5aUFrQ3JtTDVqdHE3bncrNU85Q0UKaDVvajdKR3Z6dlhFZ3RaamtiUUpkUVZSajZMeWpMNHphQlh4RmFzTE5CeFZqUjFTOE1RVmJKbHpyb0lkaVkyQgpIeFErYWxpUFBVK1pTaFA1cnovWVZzVVIyYWNZZGtRUTI4TzlvYjBNbCsxWkRKQTdLMzhOMm81eTdMMUh3SG1IClpRSURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K","owner_address":"0x68c8ca7a3433d60D327cDEB5b5D3fc2bB93da981","address_whitelist":"","is_private":false,"whitelisting_contract":"","whitelist_addresses":[],"is_valid":true,"is_deleted":false,"is_active":1,"status":"Active","validators_count":338,"network":"hoodi","version":"v4","block":4224283,"location":"","setup_provider":"","eth1_node_client":"","eth2_node_client":"","mev_relays":"","description":"","website_url":"","twitter_url":"","linkedin_url":"","dkg_address":"","logo":"","type":"operator","name":"Operator 6","ssv_client":"","performance":{"24h":99.97,"30d":99.991},"created_at":"2026-12-11T10:32:48Z","updated_at":"2026-12-16T12:24:36Z","effective_balance":15215,"migrated":true},{"id":5,"id_str":"5","declared_fee":"0","previous_fee":"0","fee":"0","eth_fee":"1770000000","public_key":"LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBMDRjMXQwdFQyOHptN1pIUUY1b0UKOEpTOEp3bDBBVXk5NHZheHJwT1JvZGpDN1RHTjNPQUlEZDZYc0hvb2VNdHNzTnpOZnkvTEhDUzYrNlE3akl6RwplcVEzWHJJNkxYZ24vOXR4KzNMWk1kcVJUUG91WnIyd2JVK0IzNWZ3ZUxJUmk0T3VCb054TXJxSWFzaGNOVkdpCm54cmRoMStWbExwU3F5K3RMS1VUWUl5RnhUbWdQRGJuNzVaRytPblVMT1pEbHN1ZFJ5OVBBb3dUVGpOeDNINzEKcE4vWnNvNExUdHhaQXJVUkd1Rlc1QmdGczAwam5DMTVDNmxCUEF1MjNyN1RINUFzcEE2OG54cmorSVRYc1NaTApaN0ZSTjBRb0FUT084Y3pIdWFnVVU1SFFkUlV2RVhuYjBObDhJcXRob2pwMGl4WXBiZHZ3MnRxRGNZSUFLUnBZCjR3SURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K","owner_address":"0x68c8ca7a3433d60D327cDEB5b5D3fc2bB93da981","address_whitelist":"","is_private":false,"whitelisting_contract":"","whitelist_addresses":[],"is_valid":true,"is_deleted":false,"is_active":1,"status":"Active","validators_count":304,"network":"hoodi","version":"v4","block":4224283,"location":"","setup_provider":"","eth1_node_client":"","eth2_node_client":"","mev_relays":"","description":"","website_url":"","twitter_url":"","linkedin_url":"","dkg_address":"","logo":"","type":"operator","name":"Operator 5","ssv_client":"","performance":{"24h":99.998,"30d":99.981},"created_at":"2026-12-11T10:32:36Z","updated_at":"2026-12-16T12:24:36Z","effective_balance":14127,"migrated":true}],"pagination":{"total":4,"pages":1,"page":1,"per_page":4}}`,
+  unknown: String.raw`{"operators":[],"pagination":{"total":0,"pages":0,"page":1,"per_page":1}}`,
+};
+
+describe("the operators read against the replies the deployment APIs give", () => {
+  beforeAll(loadAll, 60_000);
+
+  const read = (body: string, ids: number[]) =>
+    imp.readImportOperators(contextFor("hoodi"), ids, {
+      fetch: (async () =>
+        new Response(body, { status: 200 })) as unknown as typeof fetch,
+    });
+
+  it("takes the served records, and checks a file's operators against their IDs, keys and state", async () => {
+    const reply = await read(RECORDED_OPERATORS.hoodi, [5, 6, 7, 8]);
+    expect(reply.ok).toBe(true);
+    if (!reply.ok) return;
+    const served = reply.operators as { id: number; public_key: string }[];
+    expect(served.map((o) => o.id).sort()).toEqual([5, 6, 7, 8]);
+    const byId = new Map(served.map((o) => [o.id, o.public_key]));
+    const ids = [5, 6, 7, 8];
+    expect(
+      imp.checkImportOperators(
+        { operatorIds: ids, operatorKeys: ids.map((id) => byId.get(id)!) },
+        reply,
+      ),
+    ).toEqual({ ok: true });
+    expect(
+      imp.checkImportOperators(
+        {
+          operatorIds: ids,
+          operatorKeys: ids.map((id) => byId.get(id === 5 ? 6 : id)!),
+        },
+        reply,
+      ),
+    ).toEqual({ ok: false, reason: "operator-key-mismatch" });
+  });
+
+  it("checks no file against an answer without its operators", async () => {
+    const reply = await read(RECORDED_OPERATORS.unknown, [999999]);
+    expect(reply).toEqual({ ok: true, operators: [] });
+    expect(
+      imp.checkImportOperators(
+        { operatorIds: [999999], operatorKeys: ["x"] },
+        reply,
+      ),
+    ).toEqual({ ok: false, reason: "operators-unavailable" });
+  });
 });

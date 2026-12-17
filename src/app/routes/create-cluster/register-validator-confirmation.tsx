@@ -71,6 +71,7 @@ import type {
   WalletRequest,
 } from "@/lib/registration/submit";
 import {
+  askWalletAccount,
   askWalletChain,
   confirmationView,
   outcomeToShow,
@@ -78,7 +79,8 @@ import {
   readSubmissionCluster,
   readSubmissionFile,
   runFinalCheck,
-  runSubmissionCheck,
+  runRegistrationCheck,
+  sendFromOwner,
   submissionIntent,
   submissionPathFor,
   submissionRefusalText,
@@ -314,6 +316,14 @@ const currentWallet = () => {
 /** The connected wallet's own answer to which chain it is on, asked now. */
 const askConnectedWalletChain = async () =>
   askWalletChain(
+    await getAccount(config)
+      .connector?.getProvider()
+      .catch(() => null),
+  );
+
+/** The connected wallet's own answer to which account it uses, asked now. */
+const askConnectedWalletAccount = async () =>
+  askWalletAccount(
     await getAccount(config)
       .connector?.getProvider()
       .catch(() => null),
@@ -635,9 +645,10 @@ const BoundRegisterValidatorConfirmation: FC<{
   const submitter = (sent: SentTo, chainId: number | undefined) =>
     createSubmitter({
       session: submissionSession,
-      // the reads at the click, then the wallet's own chain, asked last
+      // the reads at the click, then the wallet's own chain and current
+      // account, asked last
       check: (clicked: SubmissionIntent) =>
-        runSubmissionCheck(clicked, {
+        runRegistrationCheck(clicked, {
           ...finalCheckIo({
             intent: () =>
               submissionIntent(
@@ -652,6 +663,7 @@ const BoundRegisterValidatorConfirmation: FC<{
             },
           }),
           askWalletChain: askConnectedWalletChain,
+          askWalletAccount: askConnectedWalletAccount,
         }),
       send: async (request, onHash) => {
         sent.validatorCount = request.args.cluster.validatorCount;
@@ -664,35 +676,49 @@ const BoundRegisterValidatorConfirmation: FC<{
           | undefined;
         const address = sent.context?.registry;
         if (!chainId || !address) throw unconfirmedChain();
-        transactionModal.initiated();
-        const hash =
-          request.functionName === "registerValidator"
-            ? await registerValidator.mutation.writeContractAsync({
-                abi: SetterABI,
-                address,
-                functionName: "registerValidator",
-                args: [
-                  request.args.publicKey,
-                  request.args.operatorIds,
-                  request.args.sharesData,
-                  request.args.cluster,
-                ],
-                value: request.value,
-                chainId,
-              })
-            : await bulkRegisterValidator.mutation.writeContractAsync({
-                abi: SetterABI,
-                address,
-                functionName: "bulkRegisterValidator",
-                args: [
-                  request.args.publicKeys,
-                  request.args.operatorIds,
-                  request.args.sharesData,
-                  request.args.cluster,
-                ],
-                value: request.value,
-                chainId,
-              });
+        // the wallet names the click's owner as its current account once
+        // more, right before the request, which names the owner as its
+        // sender and goes through the connection that answered
+        const connector = getAccount(config).connector;
+        const hash = await sendFromOwner(
+          sent.context?.owner,
+          async () =>
+            askWalletAccount(await connector?.getProvider().catch(() => null)),
+          (account) => {
+            transactionModal.initiated();
+            return request.functionName === "registerValidator"
+              ? registerValidator.mutation.writeContractAsync({
+                  abi: SetterABI,
+                  address,
+                  functionName: "registerValidator",
+                  args: [
+                    request.args.publicKey,
+                    request.args.operatorIds,
+                    request.args.sharesData,
+                    request.args.cluster,
+                  ],
+                  value: request.value,
+                  chainId,
+                  account,
+                  connector,
+                })
+              : bulkRegisterValidator.mutation.writeContractAsync({
+                  abi: SetterABI,
+                  address,
+                  functionName: "bulkRegisterValidator",
+                  args: [
+                    request.args.publicKeys,
+                    request.args.operatorIds,
+                    request.args.sharesData,
+                    request.args.cluster,
+                  ],
+                  value: request.value,
+                  chainId,
+                  account,
+                  connector,
+                });
+          },
+        );
         sentByHash.set(hash.toLowerCase(), sent);
         onHash(hash);
         transactionModal.pending(hash);

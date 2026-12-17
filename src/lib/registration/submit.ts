@@ -393,7 +393,9 @@ export type SubmissionRefusal =
   | "busy"
   | "submitted"
   | "wallet-chain"
-  | "wallet-unanswered";
+  | "wallet-unanswered"
+  | "wallet-account"
+  | "wallet-account-unanswered";
 
 export interface NonceDetail {
   shares: number;
@@ -778,6 +780,131 @@ export const runSubmissionCheck = async (
 };
 
 // ---------------------------------------------------------------------------
+// The wallet's own account, asked with its chain and again at the send
+// ---------------------------------------------------------------------------
+
+export type WalletAccountAnswer = { ok: true; account: string } | { ok: false };
+
+const WALLET_ACCOUNT_TIMEOUT_MS = 10_000;
+
+/** The wallet's current account: the first one it lists, a valid address. */
+export const walletAccountFrom = (raw: unknown): WalletAccountAnswer => {
+  if (!Array.isArray(raw) || raw.length === 0) return { ok: false };
+  const [first] = raw;
+  if (typeof first !== "string" || !isAddress(first, { strict: false }))
+    return { ok: false };
+  return { ok: true, account: getAddress(first) };
+};
+
+/**
+ * Asks the wallet itself which account it uses now, once and without opening
+ * it: `eth_accounts`, never `eth_requestAccounts`. No answer, a failure, an
+ * empty list or an answer later than the timeout is no answer.
+ */
+export const askWalletAccount = async (
+  provider: unknown,
+  timeoutMs = WALLET_ACCOUNT_TIMEOUT_MS,
+): Promise<WalletAccountAnswer> => {
+  if (!isRecord(provider) || typeof provider.request !== "function")
+    return { ok: false };
+  const request = provider.request as (args: {
+    method: "eth_accounts";
+  }) => Promise<unknown>;
+  const late = Symbol("late");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const answer = await Promise.race([
+      request.call(provider, { method: "eth_accounts" }),
+      new Promise<typeof late>((resolve) => {
+        timer = setTimeout(() => resolve(late), timeoutMs);
+      }),
+    ]);
+    return answer === late ? { ok: false } : walletAccountFrom(answer);
+  } catch {
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+/** A decided request goes only to a wallet whose current account is the owner. */
+export const decideWalletAccount = (
+  decision: SubmissionDecision,
+  owner: string | undefined,
+  answer: WalletAccountAnswer,
+): SubmissionDecision => {
+  if (!decision.ok) return decision;
+  if (!answer.ok) return refuse("wallet-account-unanswered");
+  if (!owner || !sameAddress(answer.account, owner))
+    return refuse("wallet-account");
+  return decision;
+};
+
+export interface RegistrationCheckIo extends SubmissionCheckIo {
+  /** The wallet's own answer to which account it uses, asked now. */
+  askWalletAccount: () => Promise<WalletAccountAnswer>;
+}
+
+/** A wallet's answer, or the given one when the question fails. */
+const askedOr = <T>(ask: () => Promise<T>, none: T): Promise<T> =>
+  Promise.resolve()
+    .then(ask)
+    .catch(() => none);
+
+/**
+ * The final check of a proof-mode click, then the wallet's own chain and
+ * current account, asked together: after every read, and only for a click
+ * the reads allow. A wallet that answers another chain, or another current
+ * account than the owner, or does not answer, gets no request, whatever the
+ * app was told about it. A wallet, network or selection that changed while
+ * the wallet answered refuses the click.
+ */
+export const runRegistrationCheck = async (
+  clicked: SubmissionIntent,
+  io: RegistrationCheckIo,
+): Promise<SubmissionDecision> => {
+  const asClicked = io.wallet();
+  const network = io.entry();
+  const decision = await runFinalCheck(clicked, io);
+  if (!decision.ok) return decision;
+  const [chain, account] = await Promise.all([
+    askedOr<WalletChainAnswer>(io.askWalletChain, { ok: false }),
+    askedOr<WalletAccountAnswer>(io.askWalletAccount, { ok: false }),
+  ]);
+  const walletMoved = !sameWallet(io.wallet(), asClicked);
+  if (walletMoved || !sameEntry(io.entry(), network))
+    return refuse("context-changed");
+  const current = io.intent();
+  if (!current.ok || current.intent.key !== clicked.key)
+    return refuse("changed");
+  const onChain = decideWalletChain(decision, network?.networkId, chain);
+  return decideWalletAccount(onChain, asClicked.address, account);
+};
+
+const accountError = (name: string, message: string) =>
+  Object.assign(new Error(message), { name });
+const accountUnanswered = () =>
+  accountError("AccountUnansweredError", "No current account was named.");
+const otherAccount = () =>
+  accountError("AccountMismatchError", "Another account is current.");
+
+/**
+ * Hands the request to the wallet library only while the wallet itself still
+ * names the owner as its current account, asked once more right before the
+ * write; the write names the owner as the sender.
+ */
+export const sendFromOwner = async <T>(
+  owner: string | undefined,
+  askAccount: () => Promise<WalletAccountAnswer>,
+  write: (account: Address) => Promise<T>,
+): Promise<T> => {
+  const answer = await askedOr(askAccount, { ok: false } as const);
+  if (!answer.ok) throw accountUnanswered();
+  if (!owner || !sameAddress(owner, answer.account)) throw otherAccount();
+  return write(getAddress(owner));
+};
+
+// ---------------------------------------------------------------------------
 // The reads the final check makes
 // ---------------------------------------------------------------------------
 
@@ -985,6 +1112,10 @@ const REFUSAL_TEXT: Record<SubmissionRefusal, string> = {
     "Your wallet says it is on another network than this registration's. Nothing was sent. Switch your wallet to this network, then register again.",
   "wallet-unanswered":
     "Your wallet did not say which network it is on. Nothing was sent. Check that your wallet is unlocked and connected, then register again.",
+  "wallet-account":
+    "Your wallet's current account is not the account this registration is for. Nothing was sent. Switch back to that account in your wallet, or disconnect and reconnect your wallet here, then register again.",
+  "wallet-account-unanswered":
+    "Your wallet did not say which account it is using. Nothing was sent. Check that your wallet is unlocked and connected to this site, then register again.",
   submitted:
     "This selection was already included in a block. Open your cluster to follow it.",
   "unbound-shares":
@@ -1015,11 +1146,22 @@ export const submissionRefusalText = (
   return REFUSAL_TEXT[reason] ?? REFUSAL_TEXT.changed;
 };
 
-export type WalletErrorKind = "rejected" | "failed" | "wrong-chain";
+export type WalletErrorKind =
+  | "rejected"
+  | "failed"
+  | "wrong-chain"
+  | "wrong-account"
+  | "no-account";
 
 const CHAIN_MISMATCH = new Set([
   "ChainMismatchError",
   "ConnectorChainMismatchError",
+]);
+
+/** Refusals of the account before the send: another one, or none named. */
+const ACCOUNT_MISMATCH = new Set([
+  "AccountMismatchError",
+  "ConnectorAccountNotFoundError",
 ]);
 
 /**
@@ -1030,21 +1172,28 @@ const CHAIN_MISMATCH = new Set([
 export const walletErrorKind = (error: unknown): WalletErrorKind => {
   let e: unknown = error;
   let wrongChain = false;
+  let account: "wrong-account" | "no-account" | null = null;
   for (let depth = 0; depth < 8 && isRecord(e); depth += 1) {
     if (e.code === 4001 || e.name === "UserRejectedRequestError")
       return "rejected";
     if (typeof e.name === "string" && CHAIN_MISMATCH.has(e.name))
       wrongChain = true;
+    if (typeof e.name === "string" && ACCOUNT_MISMATCH.has(e.name))
+      account = "wrong-account";
+    else if (e.name === "AccountUnansweredError") account ??= "no-account";
     e = e.cause;
   }
   if (e instanceof Error && (e as { code?: unknown }).code === 4001)
     return "rejected";
+  if (!wrongChain && account) return account;
   return wrongChain ? "wrong-chain" : "failed";
 };
 
 export const walletErrorText = (kind: WalletErrorKind | "receipt"): string => {
   if (kind === "rejected") return "The request was rejected in your wallet.";
   if (kind === "wrong-chain") return REFUSAL_TEXT["wallet-chain"];
+  if (kind === "wrong-account") return REFUSAL_TEXT["wallet-account"];
+  if (kind === "no-account") return REFUSAL_TEXT["wallet-account-unanswered"];
   if (kind === "receipt")
     return "The transaction's outcome could not be observed.";
   return "Your wallet reported an error.";

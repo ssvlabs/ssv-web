@@ -191,6 +191,20 @@ export const submissionReducer = (
             refusal: "wallet-chain",
             refusalNonce: null,
           };
+        // the wallet named another account, or none, right before the send
+        const accountRefusal =
+          event.kind === "wrong-account"
+            ? "wallet-account"
+            : event.kind === "no-account"
+              ? "wallet-account-unanswered"
+              : null;
+        if (accountRefusal && a.phase === "awaiting-wallet" && a.hash === null)
+          return {
+            ...a,
+            phase: "refused",
+            refusal: accountRefusal,
+            refusalNonce: null,
+          };
         if (a.phase === "awaiting-wallet" && a.hash === null)
           return {
             ...a,

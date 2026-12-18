@@ -1799,7 +1799,10 @@ describe("one wallet request per explicit click, and only what was observed afte
 
   const harness = (
     intent: SubmissionIntent,
-    options: { check?: () => Promise<SubmitExports.SubmissionDecision> } = {},
+    options: {
+      check?: () => Promise<SubmitExports.SubmissionDecision>;
+      afterMined?: SessionExports.SubmitterIo["afterMined"];
+    } = {},
   ) => {
     const session = ses.createSubmissionSession();
     const sends: {
@@ -1826,7 +1829,7 @@ describe("one wallet request per explicit click, and only what was observed afte
         sends.push({ request, d, onHash });
         return d.promise;
       },
-      afterMined: async () => mined,
+      afterMined: options.afterMined ?? (async () => mined),
       readReceipt: async () => receiptRead,
       onOutcome: (a) => outcomes.push(a),
     });
@@ -1988,6 +1991,89 @@ describe("one wallet request per explicit click, and only what was observed afte
     );
     expect(sub.statusView(h.latest()!)?.text).toMatch(/replaced|reorgani/i);
     expect(await h.click()).toEqual({ sent: false, reason: "busy" });
+  });
+
+  it("identifies a reorg only when the RPC supplies a different block hash", async () => {
+    const sent = receipt("success");
+    const matchingBlock = vi.fn(async () => ({
+      hash: sent.blockHash.toUpperCase(),
+    }));
+    expect(await ses.readReceiptBlock(sent, matchingBlock)).toBe("matched");
+    expect(matchingBlock).toHaveBeenCalledWith(sent.blockNumber);
+    expect(
+      await ses.readReceiptBlock(sent, async () => ({
+        hash: `0x${sha("different block")}`,
+      })),
+    ).toBe("reorg");
+    for (const getBlock of [
+      () => undefined,
+      async () => null,
+      async () => ({ hash: null }),
+      async () => ({ hash: "0x" }),
+      async () => {
+        throw new Error("RPC unavailable");
+      },
+    ]) {
+      expect(await ses.readReceiptBlock(sent, getBlock)).toBe("unverified");
+    }
+  });
+
+  it("keeps an unverified receipt block uncertain until a later block check succeeds", async () => {
+    const getBlock = vi.fn<() => Promise<{ hash: string } | null>>();
+    const unavailableBlock = deferred<null>();
+    const recoveredBlock = deferred<{ hash: string }>();
+    getBlock
+      .mockReturnValueOnce(unavailableBlock.promise)
+      .mockReturnValueOnce(recoveredBlock.promise);
+    const h = harness(intentStub, {
+      afterMined: async (sent) => {
+        const block = await ses.readReceiptBlock(sent, getBlock);
+        if (block === "unverified") return { blockUnverified: true };
+        return { indexed: false, reorg: block === "reorg" };
+      },
+    });
+    await h.click();
+    h.sends[0].onHash(HASH);
+    h.sends[0].d.resolve(receipt("success"));
+    await tick();
+    expect(h.latest()?.phase).toBe("pending");
+    expect(h.outcomes).toHaveLength(0);
+    expect(await h.click()).toEqual({ sent: false, reason: "busy" });
+    unavailableBlock.resolve(null);
+    await tick();
+    const uncertain = h.latest()!;
+    expect(uncertain).toMatchObject({
+      phase: "uncertain",
+      reorg: false,
+      indexed: null,
+    });
+    const status = sub.statusView(uncertain);
+    expect(status?.action).toBe("check-again");
+    expect(status?.text).toMatch(/could not confirm whether its block/i);
+    expect(status?.text).not.toMatch(/reorg|replaced/i);
+    expect(sub.submissionTelemetry(uncertain, null)).toMatchObject({
+      status: "error",
+      error_reason: "receipt-block-unverified",
+    });
+    expect(await h.click()).toEqual({ sent: false, reason: "busy" });
+
+    h.setReceipt(receipt("success"));
+    const checking = h.submitter.checkAgain("scope");
+    await h.submitter.checkAgain("scope");
+    expect(getBlock).toHaveBeenCalledTimes(2);
+    expect(h.latest()).toBe(uncertain);
+    recoveredBlock.resolve({ hash: receipt("success").blockHash });
+    await checking;
+    expect(h.latest()).toMatchObject({
+      phase: "mined",
+      reorg: false,
+      indexed: "not-seen",
+    });
+    expect(h.outcomes.map(({ phase }) => phase)).toEqual([
+      "uncertain",
+      "mined",
+    ]);
+    expect(h.sends).toHaveLength(1);
   });
 
   it("an approval reported twice, or for another hash, changes nothing", () => {

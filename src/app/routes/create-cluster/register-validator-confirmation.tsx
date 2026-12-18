@@ -87,7 +87,10 @@ import {
   submissionScope,
   submissionTelemetry,
 } from "@/lib/registration/submit";
-import type { SentReceipt } from "@/lib/registration/submit-session";
+import type {
+  AfterMinedResult,
+  SentReceipt,
+} from "@/lib/registration/submit-session";
 import {
   busyAttempt,
   createSubmitter,
@@ -95,6 +98,7 @@ import {
   markOutcomeShown,
   markTodaySent,
   outcomeShown,
+  readReceiptBlock,
   submissionSession,
 } from "@/lib/registration/submit-session";
 
@@ -518,20 +522,17 @@ interface SentTo {
 /** After a successful receipt: the block's place, then the cluster's count. */
 const afterMinedFor =
   (sent: SentTo) =>
-  async (
-    receipt: SentReceipt,
-  ): Promise<{ indexed: boolean; reorg: boolean }> => {
+  async (receipt: SentReceipt): Promise<AfterMinedResult> => {
     const { context, clusterHash } = sent;
-    if (!context || !clusterHash) return { indexed: false, reorg: false };
-    const client = getPublicClient(config, { chainId: context.chainId });
-    const block = await client
-      ?.getBlock({ blockNumber: receipt.blockNumber })
-      .catch(() => null);
-    if (
-      !block?.hash ||
-      block.hash.toLowerCase() !== receipt.blockHash.toLowerCase()
-    )
-      return { indexed: false, reorg: true };
+    if (!context) return { blockUnverified: true };
+    const block = await readReceiptBlock(receipt, (blockNumber) =>
+      getPublicClient(config, { chainId: context.chainId })?.getBlock({
+        blockNumber,
+      }),
+    );
+    if (block === "unverified") return { blockUnverified: true };
+    if (block === "reorg" || !clusterHash)
+      return { indexed: false, reorg: block === "reorg" };
     let indexed = false;
     await retryPromiseUntilSuccess(async () => {
       if (indexed) return true;

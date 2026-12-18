@@ -1250,7 +1250,7 @@ export const statusView = (attempt: Attempt | null): StatusView | null => {
     case "pending":
       return {
         kind: "pending",
-        text: "Your transaction was sent and is waiting to be included in a block. It is not yet included.",
+        text: "Your transaction was sent. Waiting to confirm its inclusion in a block.",
       };
     case "mined":
       return {
@@ -1268,9 +1268,11 @@ export const statusView = (attempt: Attempt | null): StatusView | null => {
         action: "check-again",
         text: attempt.reorg
           ? `The block that included your transaction was replaced by a chain reorganization, so whether it is included now is not known. Check again before registering again. ${NEVER_FOUND}`
-          : attempt.hash
-            ? `The outcome of your transaction could not be observed yet. Check again to look for it before registering again. ${NEVER_FOUND}`
-            : "Your wallet reported an error, so whether it sent the transaction is not known. Check your wallet's activity, then check again.",
+          : attempt.block
+            ? "The network returned a receipt but could not confirm whether its block is on the current chain. Check again before registering again. Reloading the page lifts this block on registration. The transaction may still be included, and every registration is checked again first."
+            : attempt.hash
+              ? `The outcome of your transaction could not be observed yet. Check again to look for it before registering again. ${NEVER_FOUND}`
+              : "Your wallet reported an error, so whether it sent the transaction is not known. Check your wallet's activity, then check again.",
       };
     default:
       return null;
@@ -1529,9 +1531,11 @@ export const submissionTelemetry = (
         status: "error",
         error_reason: attempt.reorg
           ? "reorg"
-          : attempt.hash
-            ? "receipt-unknown"
-            : "wallet-failed",
+          : attempt.block
+            ? "receipt-block-unverified"
+            : attempt.hash
+              ? "receipt-unknown"
+              : "wallet-failed",
       };
     case "refused":
       return {

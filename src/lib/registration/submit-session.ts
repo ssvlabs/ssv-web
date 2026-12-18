@@ -87,6 +87,7 @@ export type SubmissionEvent =
       status: "success" | "reverted";
       blockNumber: bigint;
       blockHash: string;
+      afterMined?: AfterMinedResult;
     }
   | { type: "indexed"; id: number; changed: boolean }
   | { type: "reorg"; id: number }
@@ -218,16 +219,29 @@ export const submissionReducer = (
         if (a.hash !== null && a.hash !== event.transactionHash) return null;
         if (!["awaiting-wallet", "pending", "uncertain"].includes(a.phase))
           return null;
+        const after = event.afterMined;
+        const blockUnverified = after && "blockUnverified" in after;
+        const reorg = after && !blockUnverified ? after.reorg : false;
         return {
           ...a,
           hash: event.transactionHash,
-          phase: event.status === "success" ? "mined" : "reverted",
+          phase:
+            event.status === "reverted"
+              ? "reverted"
+              : blockUnverified || reorg
+                ? "uncertain"
+                : "mined",
           block: {
             number: event.blockNumber.toString(),
             hash: event.blockHash,
           },
-          indexed: null,
-          reorg: false,
+          indexed:
+            event.status === "success" && after && !blockUnverified && !reorg
+              ? after.indexed
+                ? "changed"
+                : "not-seen"
+              : null,
+          reorg,
         };
       });
     case "indexed":
@@ -336,6 +350,33 @@ export interface SentReceipt {
   blockHash: string;
 }
 
+export type AfterMinedResult =
+  | { indexed: boolean; reorg: boolean }
+  | { blockUnverified: true };
+
+export const readReceiptBlock = async (
+  receipt: SentReceipt,
+  getBlock: (
+    blockNumber: bigint,
+  ) => Promise<{ hash: string | null } | null | undefined> | undefined,
+): Promise<"matched" | "reorg" | "unverified"> => {
+  try {
+    const block = await getBlock(receipt.blockNumber);
+    const blockHash = /^0x[0-9a-f]{64}$/i;
+    if (
+      !block?.hash ||
+      !blockHash.test(block.hash) ||
+      !blockHash.test(receipt.blockHash)
+    )
+      return "unverified";
+    return block.hash.toLowerCase() === receipt.blockHash.toLowerCase()
+      ? "matched"
+      : "reorg";
+  } catch {
+    return "unverified";
+  }
+};
+
 export interface SubmitterIo {
   session: SubmissionSession;
   /** The final check, at the click. */
@@ -346,9 +387,7 @@ export interface SubmitterIo {
     onHash: (hash: string) => void,
   ) => Promise<SentReceipt>;
   /** After a successful receipt: the cluster's count and the block's place. */
-  afterMined: (
-    receipt: SentReceipt,
-  ) => Promise<{ indexed: boolean; reorg: boolean }>;
+  afterMined: (receipt: SentReceipt) => Promise<AfterMinedResult>;
   /** Looks for a known transaction's receipt again. */
   readReceipt: (hash: string) => Promise<SentReceipt | null>;
   /** Every attempt that reaches an observed outcome, once per outcome. */
@@ -359,6 +398,9 @@ export type ClickResult =
   | { sent: true }
   | { sent: false; reason: SubmissionRefusal };
 
+// The confirmation page can create a new submitter for each Check again click.
+const checkingReceipts = new WeakSet<Attempt>();
+
 export const createSubmitter = (io: SubmitterIo) => {
   const { session } = io;
   const find = (id: number) =>
@@ -368,31 +410,28 @@ export const createSubmitter = (io: SubmitterIo) => {
     if (a) io.onOutcome?.(a, error);
   };
 
-  const mined = async (id: number, receipt: SentReceipt) => {
-    let after: { indexed: boolean; reorg: boolean };
-    try {
-      after = await io.afterMined(receipt);
-    } catch {
-      after = { indexed: false, reorg: false };
+  const received = async (a: Attempt, receipt: SentReceipt) => {
+    if (find(a.id) !== a) return;
+    let afterMined: AfterMinedResult | undefined;
+    if (receipt.status === "success") {
+      try {
+        afterMined = await io.afterMined(receipt);
+      } catch {
+        afterMined = { blockUnverified: true };
+      }
     }
-    if (after.reorg) session.dispatch({ type: "reorg", id });
-    else session.dispatch({ type: "indexed", id, changed: after.indexed });
-  };
-
-  const received = async (id: number, receipt: SentReceipt) => {
-    const a = find(id);
-    if (!a) return;
+    if (find(a.id) !== a) return;
     // the receipt the wallet's own request resolved with belongs to it
     session.dispatch({
       type: "receipt",
-      id,
+      id: a.id,
       transactionHash: a.hash ?? receipt.transactionHash,
       status: receipt.status,
       blockNumber: receipt.blockNumber,
       blockHash: receipt.blockHash,
+      afterMined,
     });
-    if (find(id)?.phase === "mined") await mined(id, receipt);
-    report(id);
+    if (find(a.id) !== a) report(a.id);
   };
 
   const click = async (
@@ -438,7 +477,10 @@ export const createSubmitter = (io: SubmitterIo) => {
       sending = Promise.reject(error);
     }
     sending.then(
-      (receipt) => received(id, receipt),
+      (receipt) => {
+        const a = find(id);
+        if (a) return received(a, receipt);
+      },
       (error) => {
         const a = find(id);
         if (!a) return;
@@ -456,28 +498,23 @@ export const createSubmitter = (io: SubmitterIo) => {
   /** Looks again for an uncertain attempt's transaction. */
   const checkAgain = async (scope: string) => {
     const a = latestAttempt(session.get(), scope);
-    if (!a || a.phase !== "uncertain") return;
+    if (!a || a.phase !== "uncertain" || checkingReceipts.has(a)) return;
     if (a.hash === null) {
       session.dispatch({ type: "released", id: a.id });
       return;
     }
-    let receipt: SentReceipt | null;
+    checkingReceipts.add(a);
     try {
-      receipt = await io.readReceipt(a.hash);
-    } catch {
-      receipt = null;
+      let receipt: SentReceipt | null;
+      try {
+        receipt = await io.readReceipt(a.hash);
+      } catch {
+        receipt = null;
+      }
+      if (receipt) await received(a, receipt);
+    } finally {
+      checkingReceipts.delete(a);
     }
-    if (!receipt) return;
-    session.dispatch({
-      type: "receipt",
-      id: a.id,
-      transactionHash: a.hash,
-      status: receipt.status,
-      blockNumber: receipt.blockNumber,
-      blockHash: receipt.blockHash,
-    });
-    if (find(a.id)?.phase === "mined") await mined(a.id, receipt);
-    report(a.id);
   };
 
   return { click, checkAgain };

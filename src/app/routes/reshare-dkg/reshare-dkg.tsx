@@ -30,7 +30,7 @@ import { ReshareSteps } from "@/lib/utils/dkg.ts";
 import { useCopyToClipboard } from "react-use";
 import { useRegisterValidatorContext } from "@/guard/register-validator-guard.tsx";
 import type { ClusterSize } from "@/components/operator/operator-picker/operator-cluster-size-picker.tsx";
-import { useOperatorsDKGHealth } from "@/hooks/operator/use-operator-dkg-health.ts";
+import { DKG_VERSIONS, supportsCompounding } from "@/lib/utils/keyshares";
 
 const nextStepToMapping: Record<ReshareSteps, ReshareSteps> = {
   [ReshareSteps.Signature]: ReshareSteps.Resign,
@@ -93,21 +93,16 @@ const ReshareDkg = () => {
 
   const { clusterHash } = useClusterPageParams();
 
-  const operators = context.dkgReshareState.newOperators.length
-    ? context.dkgReshareState.newOperators
-    : context.dkgReshareState.operators;
-  const { supportsCompounding, cliVersion } = useOperatorsDKGHealth(operators);
-
   useEffect(() => {
     useBulkActionContext.state.dkgReshareState.compounding =
       supportsCompounding;
-  }, [supportsCompounding]);
+  }, []);
 
   const watched = form.watch();
   const { getSignature, isLoading } = useReshareSignaturePayload({
     ownerAddress: watched.ownerAddress as Address,
     withdrawAddress: watched.withdrawAddress as Address,
-    cliVersion,
+    cliVersion: DKG_VERSIONS.NEW,
     effectiveBalanceGwei: watched.effectiveBalance,
   });
   const isMultiSign = isContractWallet();

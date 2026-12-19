@@ -5,9 +5,12 @@ import { Spinner } from "@/components/ui/spinner";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip } from "@/components/ui/tooltip";
-import { generateSSVKeysDockerCMD } from "@/lib/utils/keyshares";
+import {
+  DKG_VERSIONS,
+  generateSSVKeysDockerCMD,
+  supportsCompounding,
+} from "@/lib/utils/keyshares";
 import type { Operator } from "@/types/api";
-import { useOperatorsDKGHealth } from "@/hooks/operator/use-operator-dkg-health";
 import { LuCheck, LuCopy } from "react-icons/lu";
 import { useRegisterValidatorContext } from "@/guard/register-validator-guard";
 import { useSSVAccount } from "@/hooks/use-ssv-account";
@@ -82,8 +85,6 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
   const account = useAccount();
   const ssvAccount = useSSVAccount();
 
-  const { supportsCompounding, cliVersion } = useOperatorsDKGHealth(operators);
-
   const [_tab, setTab] = useState<Tab>("compounding");
   const tab: Tab = supportsCompounding ? _tab : "regular";
 
@@ -119,7 +120,7 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
       validators,
       operators,
       withdrawalAddress,
-      cliVersion,
+      DKG_VERSIONS.NEW,
       dkgCeremonyState.selectedOs,
       account.chainId,
       isCompounding,
@@ -133,7 +134,6 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
           account: account.address!,
           withdrawalAddress: withdrawalAddress as Address,
           chainId: account.chainId,
-          version: cliVersion!,
           validatorsCount: validators,
           os: dkgCeremonyState.selectedOs,
           compounding: isCompounding,

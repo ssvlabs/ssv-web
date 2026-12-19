@@ -8,7 +8,7 @@ import { getSSVNetworkDetails } from "@/hooks/use-ssv-network-details";
 import { useChainId } from "wagmi";
 import { useMemo } from "react";
 import { DKG_VERSIONS } from "@/lib/utils/keyshares";
-import { isVersionEqual, isVersionGTE, maxVersion } from "@/lib/utils/version";
+import { withMinDkgVersionFlags } from "@/lib/utils/version";
 
 export type OperatorDKGHealthResponse = {
   id: string;
@@ -17,11 +17,26 @@ export type OperatorDKGHealthResponse = {
   isOutdated: boolean;
   isEthClientConnected: boolean;
   isMismatchId: boolean;
-  version?: string;
+  /**
+   * Version the DKG node reported; `null` when it didn't answer or its answer
+   * couldn't be decoded. Once ssv-api validates versions, also `null` for a
+   * malformed one.
+   */
+  version?: string | null;
 };
 
+// The flags are required so that a result that skipped
+// `withMinDkgVersionFlags` doesn't type-check.
 export type EnrichedOperatorDKGHealthResponse = OperatorDKGHealthResponse & {
-  isMismatchVersion?: boolean;
+  /**
+   * TEMPORARY: the node is outdated, below
+   * `DKG_VERSIONS.MIN_VERSION_FOR_ADDRESS`, or answered without a usable
+   * version (see `withMinDkgVersionFlags`). Its `dkg_address` must be treated
+   * as unusable so it never reaches the user or a ceremony command.
+   */
+  isBelowMinVersionForAddress: boolean;
+  /** TEMPORARY: see `withMinDkgVersionFlags`. */
+  isVersionUnknown: boolean;
 };
 
 export const getOperatorsDKGHealthQueryOptions = (
@@ -34,7 +49,11 @@ export const getOperatorsDKGHealthQueryOptions = (
   return queryOptions({
     gcTime: 0,
     staleTime: ms(10, "seconds"),
-    queryKey: ["operators-dkg-health", operators.map(({ id }) => id), chainId],
+    queryKey: [
+      "operators-dkg-health",
+      operators.map(({ id, dkg_address }) => [id, dkg_address]),
+      chainId,
+    ],
     queryFn: async (): Promise<OperatorDKGHealthResponse[]> => {
       const payload = operators.map(({ id, dkg_address }) => {
         return {
@@ -60,77 +79,29 @@ export const useOperatorsDKGHealth = (
     }),
   );
 
-  const enrichedData = useMemo<
-    EnrichedOperatorDKGHealthResponse[] | undefined
-  >(() => {
+  const data = useMemo<EnrichedOperatorDKGHealthResponse[] | undefined>(() => {
     if (!query.data) return undefined;
-    const definedVersions = query.data
-      .map(({ version }) => version)
-      .filter(Boolean);
-
-    const highestVersion = maxVersion(
-      definedVersions.filter(Boolean) as string[],
-    );
-
-    return query.data.map((item) => ({
-      ...item,
-      isMismatchVersion:
-        item.version && highestVersion
-          ? !isVersionEqual(item.version, highestVersion)
-          : false,
-    })) satisfies EnrichedOperatorDKGHealthResponse[];
+    return query.data.map((item) =>
+      withMinDkgVersionFlags(item, DKG_VERSIONS.MIN_VERSION_FOR_ADDRESS),
+    ) satisfies EnrichedOperatorDKGHealthResponse[];
   }, [query.data]);
 
-  const data = enrichedData;
+  // Only release endpoints when every requested ID has a usable response.
+  const canUseAddresses =
+    query.isSuccess &&
+    operators.length > 0 &&
+    data?.length === operators.length &&
+    operators.every(
+      ({ id, dkg_address }) =>
+        Boolean(dkg_address) &&
+        data.some(
+          (item) =>
+            item.id === String(id) &&
+            item.isHealthy &&
+            !item.isMismatchId &&
+            !item.isBelowMinVersionForAddress,
+        ),
+    );
 
-  const hasVersionMismatch = useMemo(
-    () => (data ?? []).some(({ isMismatchVersion }) => isMismatchVersion),
-    [data],
-  );
-
-  const supportsCompounding = useMemo(
-    () =>
-      (data?.length ?? 0) > 0 &&
-      (data ?? []).every((h) =>
-        isVersionGTE(h.version, DKG_VERSIONS.COMPOUNDING_MIN),
-      ),
-    [data],
-  );
-
-  const hasOutdatedOperators = useMemo(
-    () => (data ?? []).some(({ isOutdated }) => isOutdated),
-    [data],
-  );
-
-  const areAllOperatorsOutdated = useMemo(
-    () =>
-      (data?.length ?? 0) > 0 &&
-      (data ?? []).every(({ isOutdated }) => isOutdated),
-    [data],
-  );
-
-  const hasUnhealthyOperators = useMemo(
-    () =>
-      (data ?? []).some(
-        ({ isHealthy, isMismatchId }) => !isHealthy || isMismatchId,
-      ),
-    [data],
-  );
-
-  const cliVersion = useMemo(() => {
-    if (!data || !data.length) return undefined;
-    const version = data[0].version;
-    return data.every((h) => h.version === version) ? version : undefined;
-  }, [data]);
-
-  return {
-    ...query,
-    data,
-    supportsCompounding,
-    hasOutdatedOperators,
-    areAllOperatorsOutdated,
-    hasUnhealthyOperators,
-    hasVersionMismatch,
-    cliVersion,
-  };
+  return { ...query, data, canUseAddresses };
 };

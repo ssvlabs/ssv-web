@@ -29,7 +29,10 @@ export const EffectiveBalanceBreakdownCard: FC<
   return (
     <Card className="w-full p-6 gap-6">
       <div className="flex items-center justify-between">
-        <Tooltip asChild content="Current beacon-chain effective balance for this validator (ETH)">
+        <Tooltip
+          asChild
+          content="Current beacon-chain effective balance for this validator (ETH)"
+        >
           <div className="flex items-center gap-1.5">
             <Text variant="headline4" className="text-gray-500">
               Effective Balance

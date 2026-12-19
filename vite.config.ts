@@ -13,7 +13,6 @@ export default defineConfig(({ mode }) => {
   }
 
   return {
-
     worker: {
       format: "es",
     },

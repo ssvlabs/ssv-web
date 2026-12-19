@@ -9,6 +9,7 @@ export const networkSchema = z.object({
   explorerUrl: z.string(),
   insufficientBalanceUrl: z.string(),
   googleTagSecret: z.string().optional(),
+  distributionContract: z.string().optional(),
   tokenAddress: z.string().refine(isAddress).optional(),
   setterContractAddress: z.string().refine(isAddress).optional(),
   getterContractAddress: z.string().refine(isAddress).optional(),

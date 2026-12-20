@@ -305,6 +305,36 @@ export type CeremonyOperator = {
   dkg_address?: string;
 };
 
+/** One health result can authorize only one endpoint and key per ID. */
+export const ceremonyOperatorUnion = <T extends CeremonyOperator>(
+  previous: T[],
+  next: T[],
+): T[] => {
+  const all = new Map<number, T>();
+  for (const op of [...previous, ...next]) {
+    const seen = all.get(op.id);
+    if (
+      seen &&
+      (seen.dkg_address !== op.dkg_address || seen.public_key !== op.public_key)
+    ) {
+      return [];
+    }
+    all.set(op.id, op);
+  }
+  return [...all.values()].sort((a, b) => a.id - b.id);
+};
+
+/** An address alone does not say whether the validator is compounding. */
+export const parseCeremonyWithdrawal = (raw: unknown) => {
+  if (typeof raw !== "string") return null;
+  const match = /^0x(01|02)0{22}([0-9a-fA-F]{40})$/.exec(raw);
+  if (!match) return null;
+  return {
+    address: getAddress(`0x${match[2]}`),
+    compounding: match[1] === "02",
+  };
+};
+
 export type CeremonyValidator = { publicKey: string; proofs: ProofType[] };
 
 export type CeremonyRequestInput = {
@@ -913,6 +943,8 @@ export type CeremonyInputs = {
   withdrawal: string;
   operators: number[];
   newOperators: number[];
+  /** The checked union, including the endpoints used in the command. */
+  checkedOperators?: CeremonyOperator[];
   /** Identity of the proofs file's content. */
   proofs: string;
 };
@@ -925,6 +957,11 @@ export const ceremonyInputsKey = (inputs: CeremonyInputs) =>
     [...inputs.operators].sort((a, b) => a - b),
     [...inputs.newOperators].sort((a, b) => a - b),
     inputs.proofs,
+    inputs.checkedOperators?.map(({ id, dkg_address, public_key }) => [
+      id,
+      dkg_address,
+      public_key,
+    ]),
   ]);
 
 type PreparedRequest = {

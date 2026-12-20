@@ -12,13 +12,7 @@ import { useForm } from "react-hook-form";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import type { Address, Hex } from "viem";
-import {
-  getAddress,
-  isAddress,
-  isAddressEqual,
-  sha256,
-  stringToBytes,
-} from "viem";
+import { isAddress, isAddressEqual, sha256, stringToBytes } from "viem";
 import { LuCheck, LuCopy } from "react-icons/lu";
 import { Container } from "@/components/ui/container.tsx";
 import { Card, CardHeader } from "@/components/ui/card.tsx";
@@ -54,12 +48,14 @@ import {
   ceremonyCommandFor,
   ceremonyCopyResult,
   ceremonyInputsKey,
+  ceremonyOperatorUnion,
   ceremonyReducer,
   ceremonySigningMessage,
   copyCeremonyCommand,
   decideCeremonyStep,
   initialCeremonyState,
   parseCeremonySignature,
+  parseCeremonyWithdrawal,
   ReshareSteps,
   verifyCeremonyProofs,
   type CeremonyClipboard,
@@ -222,20 +218,6 @@ const browserClipboard = (): CeremonyClipboard => ({
   writeText: (text: string) => navigator.clipboard.writeText(text),
 });
 
-const unionOf = (a: Operator[], b: Operator[]) => {
-  const all = new Map<number, Operator>();
-  for (const o of [...a, ...b]) all.set(o.id, o);
-  return [...all.values()].sort((x, y) => x.id - y.id);
-};
-
-const WITHDRAWAL_CREDENTIALS = /^0x(01|02)0{22}([0-9a-fA-F]{40})$/;
-
-type Withdrawal =
-  | { status: "reading" }
-  | { status: "none" }
-  | { status: "unsupported" }
-  | { status: "known"; address: Address; compounding: boolean };
-
 type Notice = { text: string; retry?: () => void } | null;
 
 const NoticeBox = ({ notice }: { notice: Notice }) =>
@@ -269,7 +251,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const newOperators = bulk.dkgReshareState.newOperators as Operator[];
   const isReshare = newOperators.length > 0;
   const allOperators = useMemo(
-    () => unionOf(oldOperators, newOperators),
+    () => ceremonyOperatorUnion(oldOperators, newOperators),
     [oldOperators, newOperators],
   );
   const os = bulk.dkgReshareState.selectedOs as "windows" | "mac" | "linux";
@@ -281,13 +263,11 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
 
   const form = useForm<{
     ownerAddress: Address | string;
-    withdrawAddress: Address | string;
     signature: string;
   }>({
     mode: "all",
     defaultValues: {
       ownerAddress: context?.owner ?? "",
-      withdrawAddress: "",
       signature: "",
     },
   });
@@ -297,7 +277,6 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   useEffect(() => {
     if (contextOwner) form.setValue("ownerAddress", contextOwner);
   }, [contextOwner, form]);
-  const [withdrawalLocked, setWithdrawalLocked] = useState(false);
   const values = form.watch();
 
   // The account is read for each new context and again when the owner comes
@@ -322,37 +301,23 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   // ----- the withdrawal credentials the validators have, as the API gives them
   const publicKeys = (proofs.data?.validators ?? []).map((v) => v.publicKey);
   const credentials = useQuery({
-    queryKey: ["ceremony-withdraw-credentials", publicKeys],
+    queryKey: [
+      "ceremony-withdraw-credentials",
+      context?.deployment,
+      publicKeys,
+    ],
     queryFn: () => getValidatorsWithdrawCredentials(publicKeys),
-    enabled: publicKeys.length > 0,
+    enabled: context?.mode === "pop" && publicKeys.length > 0,
     retry: false,
     staleTime: 0,
     gcTime: 0,
     refetchOnWindowFocus: false,
   });
-  const withdrawal: Withdrawal = useMemo(() => {
-    if (credentials.isLoading || !credentials.isFetched) {
-      return { status: "reading" };
-    }
-    const raw = credentials.data?.withdraw_credentials;
-    if (!raw) return { status: "none" };
-    const m = WITHDRAWAL_CREDENTIALS.exec(raw);
-    if (!m) return { status: "unsupported" };
-    return {
-      status: "known",
-      address: getAddress(`0x${m[2]}`),
-      compounding: m[1] === "02",
-    };
-  }, [credentials.isLoading, credentials.isFetched, credentials.data]);
-  const withdrawalAddress =
-    withdrawal.status === "known"
-      ? withdrawal.address
-      : withdrawal.status === "none" &&
-          withdrawalLocked &&
-          isAddress(values.withdrawAddress ?? "")
-        ? getAddress(values.withdrawAddress)
-        : null;
-  const compounding = withdrawal.status === "known" && withdrawal.compounding;
+  const withdrawal = credentials.isSuccess
+    ? parseCeremonyWithdrawal(credentials.data?.withdraw_credentials)
+    : null;
+  const withdrawalAddress = withdrawal?.address;
+  const compounding = withdrawal?.compounding ?? false;
 
   // ----- what the signed request depends on
   const proofsKey = useMemo(
@@ -369,6 +334,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     operators: oldOperators.map((o) => o.id),
     newOperators: newOperators.map((o) => o.id),
     proofs: proofsKey,
+    checkedOperators: allOperators,
   });
   const inputsKeyRef = useRef(inputsKey);
   inputsKeyRef.current = inputsKey;
@@ -445,10 +411,19 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const signed = state.step.status === "signed" ? state.step : null;
   const awaiting = state.step.status === "awaiting";
 
+  // ----- the gate: both operator sets must be able to run the ceremony
+  const gate: OperatorsCheck | null =
+    health.reply === undefined && (health.isLoading || health.isFetching)
+      ? null
+      : checkCeremonyOperators(
+          allOperators,
+          health.isSuccess ? health.reply : undefined,
+        );
+
   // ----- the command for the signed request
   let command: string | null = null;
   let commandError: string | null = null;
-  if (signed) {
+  if (signed && gate?.ok) {
     try {
       command = ceremonyCommandFor(
         {
@@ -468,12 +443,6 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     shownRef.current = command;
   }, [command]);
 
-  // ----- the gate: both operator sets must be able to run the ceremony
-  const gate: OperatorsCheck | null =
-    health.reply === undefined && (health.isLoading || health.isFetching)
-      ? null
-      : checkCeremonyOperators(allOperators, health.reply);
-
   // ----- checks made when the owner signs or pastes a signature
   /** Reads the account and prepares the request for the inputs shown now. */
   const prepare = useCallback(async () => {
@@ -490,7 +459,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       setNotice({ text: NOTICE.ownerKept(ctx.owner) });
       return null;
     }
-    if (!withdrawalAddress || !proofs.data) return null;
+    if (!withdrawalAddress || !proofs.data || !allOperators.length) return null;
     const account: AccountReadResult = await readRegistrationAccount(ctx, {
       isCurrent: (c) => contextRef.current?.key === c.key,
     }).catch(() => ({ ok: false, reason: "unavailable" }) as const);
@@ -544,6 +513,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     isReshare,
     withdrawalAddress,
     compounding,
+    allOperators,
     proofs.data,
     oldOperators,
     newOperators,
@@ -874,6 +844,14 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     );
   } else if (isHold) {
     signArea = <NoticeBox notice={{ text: NOTICE.hold }} />;
+  } else if (!allOperators.length) {
+    signArea = (
+      <NoticeBox
+        notice={{
+          text: "The operator records do not agree. Select the operators again before signing.",
+        }}
+      />
+    );
   } else if (gate === null) {
     signArea = (
       <Text className="text-gray-500">
@@ -902,7 +880,19 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
           }}
         />
       );
-  } else if (withdrawal.status === "unsupported") {
+  } else if (
+    credentials.isError ||
+    (credentials.isSuccess && !credentials.data?.withdraw_credentials)
+  ) {
+    signArea = (
+      <NoticeBox
+        notice={{
+          text: "We could not confirm the existing withdrawal credentials. Retry before signing.",
+          retry: () => void credentials.refetch(),
+        }}
+      />
+    );
+  } else if (credentials.isSuccess && !withdrawal) {
     signArea = (
       <NoticeBox
         notice={{
@@ -924,9 +914,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
             !proofs.data ||
             (!isMultiSign && awaiting)
           }
-          isLoading={
-            withdrawal.status === "reading" || (!isMultiSign && awaiting)
-          }
+          isLoading={credentials.isPending || (!isMultiSign && awaiting)}
         >
           {!isMultiSign && awaiting ? "Waiting for Confirmation..." : "Sign"}
         </Button>
@@ -1014,32 +1002,6 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
                   )}
                 />
               )}
-              {withdrawal.status === "none" && (
-                <FormField
-                  control={form.control}
-                  name="withdrawAddress"
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>Set Withdrawal Address</FormLabel>
-                      <FormControl>
-                        <DkgAddressInput
-                          field={field}
-                          isAcceptedButtonDisabled={
-                            !field.value || !isAddress(String(field.value))
-                          }
-                          isInputDisabled={withdrawalLocked}
-                          acceptedButtonLabel={
-                            withdrawalLocked ? "Change" : "Confirm"
-                          }
-                          setIsInputDisabled={setWithdrawalLocked}
-                          value={String(field.value ?? "")}
-                        />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
-              )}
               <NoticeBox notice={shownNotice} />
               {signArea}
             </div>
@@ -1086,6 +1048,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
                         file you signed for.
                       </Text>
                       <NoticeBox notice={shownNotice} />
+                      {!gate?.ok && signArea}
                       {commandError && (
                         <NoticeBox notice={{ text: commandError }} />
                       )}

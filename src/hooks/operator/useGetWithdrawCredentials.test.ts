@@ -1,4 +1,9 @@
 import { describe, it, expect, vi, beforeEach, assert } from "vitest";
+import {
+  onlineManager,
+  QueryClient,
+  QueryObserver,
+} from "@tanstack/react-query";
 import { getValidatorsWithdrawCredentials } from "@/api/validators";
 import { useBulkActionContext } from "@/guard/bulk-action-guard";
 import { generateSSVKeysDockerCMD } from "@/lib/utils/keyshares";
@@ -6,6 +11,8 @@ import type { Operator } from "@/types/api";
 import {
   checkWithdrawal,
   getSharedWithdrawal,
+  legacyWithdrawalState,
+  withdrawalQuery,
 } from "./useGetWithdrawCredentials";
 import { getReshareInputs } from "./use-reshare-signature-payload";
 
@@ -31,6 +38,86 @@ const operators = [1, 2, 3, 4].map(
 describe("legacy resign and reshare withdrawal credentials", () => {
   beforeEach(() => {
     lookup.mockReset();
+  });
+
+  const observe = (client = new QueryClient()) => {
+    const options = withdrawalQuery(["first", "second"]);
+    const observer = new QueryObserver(client, options);
+    const read = () => {
+      // Refresh the snapshot even in tests without a mounted subscriber.
+      observer.updateResult();
+      return legacyWithdrawalState(
+        { ...observer.getCurrentResult(), queryKey: options.queryKey },
+        operators,
+      );
+    };
+    return { observer, read };
+  };
+
+  it("rechecks every validator and signs once for the same credentials", async () => {
+    lookup.mockResolvedValue({ withdraw_credentials: compound });
+    const { observer, read } = observe();
+    await observer.refetch();
+    const shown = read();
+    const sign = vi.fn();
+    const pending = shown.confirm();
+    expect(read().withdrawal).toBeNull();
+    expect(read().key).toBe(shown.key);
+    if (await pending) sign();
+    expect(sign).toHaveBeenCalledOnce();
+    expect(read().key).toBe(shown.key);
+    const pair = [[["first"]], [["second"]]];
+    expect(lookup.mock.calls).toEqual([...pair, ...pair]);
+  });
+
+  it.each([
+    ["changed type", compound],
+    ["changed address", `0x01${"00".repeat(11)}${"cd".repeat(20)}`],
+    ["empty", ""],
+    ["invalid", `0x03${regular.slice(4)}`],
+    ["error", null],
+  ] as const)("blocks signing on click (%s)", async (_, raw) => {
+    lookup.mockResolvedValue({ withdraw_credentials: regular });
+    const { observer, read } = observe();
+    await observer.refetch();
+    const shown = read();
+    if (raw === null) lookup.mockRejectedValue(new Error("unavailable"));
+    else
+      lookup.mockResolvedValue({ withdraw_credentials: raw as `0x${string}` });
+    const sign = vi.fn();
+    if (await shown.confirm()) sign();
+    expect(sign).not.toHaveBeenCalled();
+    expect(read().key).not.toBe(shown.key);
+    if (raw && !raw.startsWith("0x03")) {
+      expect(read().withdrawal).not.toBeNull();
+      expect(await read().confirm()).toBe(true);
+    } else {
+      expect(read().error).toBe("unavailable");
+    }
+  });
+
+  it("rechecks on reconnect and resets the signed command's form key", async () => {
+    const client = new QueryClient();
+    client.mount();
+    lookup.mockResolvedValue({ withdraw_credentials: regular });
+    const { observer, read } = observe(client);
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      await vi.waitFor(() => expect(read().withdrawal).not.toBeNull());
+      const signed = read();
+      expect(await signed.confirm()).toBe(true);
+      lookup.mockClear();
+      onlineManager.setOnline(false);
+      lookup.mockResolvedValue({ withdraw_credentials: compound });
+      onlineManager.setOnline(true);
+      await vi.waitFor(() => expect(read().withdrawal?.compounding).toBe(true));
+      expect(lookup.mock.calls).toEqual([[["first"]], [["second"]]]);
+      expect(read().key).not.toBe(signed.key);
+    } finally {
+      unsubscribe();
+      client.unmount();
+      onlineManager.setOnline(true);
+    }
   });
 
   it("has no default withdrawal type before lookup", () => {

@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { useForm } from "react-hook-form";
+import { useMountedState } from "react-use";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import type { Address, Hex } from "viem";
@@ -38,10 +39,19 @@ import { useClusterPageParams } from "@/hooks/cluster/use-cluster-page-params.ts
 import { isContractWallet } from "@/hooks/account/use-account.ts";
 import { useOperatorsDKGHealth } from "@/hooks/operator/use-operator-dkg-health.ts";
 import { useCeremonySignature } from "@/hooks/operator/use-reshare-signature-payload.ts";
+import {
+  confirmWithdrawal,
+  sameWithdrawal,
+  withdrawalForInputs,
+} from "@/hooks/operator/useGetWithdrawCredentials";
 import type { useRegistrationContext } from "@/hooks/use-registration-context";
 import { readRegistrationAccount } from "@/lib/registration/context-account";
 import type { AccountReadResult } from "@/lib/registration/context-account";
-import { checkProofWithdrawal, proofWithdrawalQuery } from "./proof-withdrawal";
+import {
+  checkProofWithdrawal,
+  proofWithdrawalKey,
+  proofWithdrawalQuery,
+} from "./proof-withdrawal";
 import {
   buildCeremonyRequest,
   ceremonyClearResult,
@@ -304,6 +314,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     checkProofWithdrawal(credentials);
   const withdrawalAddress = withdrawal?.address;
   const compounding = withdrawal?.compounding ?? false;
+  const inputWithdrawal = withdrawalForInputs(credentials);
 
   // ----- what the signed request depends on
   const proofsKey = useMemo(
@@ -316,7 +327,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const inputsKey = ceremonyInputsKey({
     contextKey: context?.key ?? null,
     owner: String(values.ownerAddress ?? ""),
-    withdrawal: `${compounding ? "0x02" : "0x01"}:${withdrawalAddress ?? "none"}`,
+    withdrawal: proofWithdrawalKey(inputWithdrawal),
     operators: oldOperators.map((o) => o.id),
     newOperators: newOperators.map((o) => o.id),
     proofs: proofsKey,
@@ -364,12 +375,27 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   }, []);
   // a clear asked for from the warning, which a later copy's write waits for
   const clearing = useRef<Promise<unknown>>(Promise.resolve());
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [pasted, setPasted] = useState("");
+  const signed = state.step.status === "signed" ? state.step : null;
+  const withdrawalChanged =
+    signed &&
+    !sameWithdrawal(inputWithdrawal, {
+      address: signed.request.withdrawalAddress,
+      compounding: signed.request.compounding,
+    });
 
   // A change of any input discards what was prepared or signed (applied while
   // rendering, so no render shows a command for other inputs).
-  if (progress === "ceremony" && stateRef.current.inputs !== inputsKey) {
+  if (
+    (progress === "ceremony" || withdrawalChanged) &&
+    stateRef.current.inputs !== inputsKey
+  ) {
     const wasSigned = stateRef.current.step.status === "signed";
     send({ type: "inputs", inputs: inputsKey });
+    setProgress("ceremony");
+    setPasteOpen(false);
+    setPasted("");
     if (wasSigned) {
       setNoticeState({ text: NOTICE.changedAfterSign });
       setCopiedState(null);
@@ -394,7 +420,6 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     copiedRef.current = null;
   }
 
-  const signed = state.step.status === "signed" ? state.step : null;
   const awaiting = state.step.status === "awaiting";
 
   // ----- the gate: both operator sets must be able to run the ceremony
@@ -430,6 +455,15 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   }, [command]);
 
   // ----- checks made when the owner signs or pastes a signature
+  const isMounted = useMountedState();
+  const confirmInputs = useCallback(
+    async () =>
+      (await confirmWithdrawal(withdrawal, credentials)) &&
+      isMounted() &&
+      inputsKeyRef.current === inputsKey,
+    [withdrawal, credentials, isMounted, inputsKey],
+  );
+
   /** Reads the account and prepares the request for the inputs shown now. */
   const prepare = useCallback(async () => {
     const ctx = contextRef.current;
@@ -481,7 +515,11 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       });
       return null;
     }
-    if (inputsKeyRef.current !== key || contextRef.current?.key !== ctx.key) {
+    if (
+      !isMounted() ||
+      inputsKeyRef.current !== key ||
+      contextRef.current?.key !== ctx.key
+    ) {
       return null;
     }
     const message = ceremonySigningMessage(request);
@@ -496,6 +534,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     return { id: next.step.id, request, message };
   }, [
     form,
+    isMounted,
     isReshare,
     withdrawalAddress,
     compounding,
@@ -551,6 +590,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     signing.current = true;
     try {
       setNotice(null);
+      if (!(await confirmInputs())) return;
       const prepared = await prepare();
       if (!prepared) return;
       send({ type: "request", id: prepared.id });
@@ -571,11 +611,12 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     } finally {
       signing.current = false;
     }
-  }, [prepare, send, ceremonySignature, accept, setNotice]);
+  }, [confirmInputs, prepare, send, ceremonySignature, accept, setNotice]);
 
   // ----- a signature the owners made elsewhere (a multisig)
-  const [pasteOpen, setPasteOpen] = useState(false);
-  const [pasted, setPasted] = useState("");
+  const openSignatureModal = async () => {
+    if (await confirmInputs()) setPasteOpen(true);
+  };
   const submitPasted = useCallback(async () => {
     const signature = parseCeremonySignature(pasted);
     setPasteOpen(false);
@@ -585,6 +626,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       return;
     }
     setNotice(null);
+    if (!(await confirmInputs())) return;
     const s = stateRef.current;
     const current =
       (s.step.status === "prepared" || s.step.status === "awaiting") &&
@@ -597,7 +639,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         : await prepare();
     if (!current) return;
     await accept(current, signature);
-  }, [pasted, prepare, accept, setNotice]);
+  }, [pasted, confirmInputs, prepare, accept, setNotice]);
 
   // ----- copy and Next: decided on what is still current when they act
   const decideClick = useCallback(
@@ -900,7 +942,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         {isMultiSign && (
           <Button
             type="button"
-            onClick={() => setPasteOpen(true)}
+            onClick={openSignatureModal}
             className="w-full"
             size="xl"
             variant="secondary"

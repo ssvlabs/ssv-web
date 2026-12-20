@@ -42,8 +42,10 @@ export const useReshareSignaturePayload = (validators: CeremonyValidator[]) => {
   const getSignature = async (
     ownerAddress: Address,
     { withdrawalCredentials, effectiveBalanceGwei }: ReshareInputs,
+    isCurrent: () => boolean,
   ) => {
     const nonce = await getOwnerNonce(ownerAddress);
+    if (!isCurrent()) return null;
     const chainId = FORKS[getChainId(config)];
     const amount = Number(effectiveBalanceGwei);
     const payload = validators.map(({ publicKey, proofs }, index: number) => {

@@ -13,7 +13,7 @@ import { useForm } from "react-hook-form";
 import type { Address } from "viem";
 import { getAddress, isAddress } from "viem";
 import { Input } from "@/components/ui/input.tsx";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   getReshareInputs,
   type ReshareInputs,
@@ -31,7 +31,7 @@ import RemoveValidatorsSection from "@/app/routes/reshare-dkg/remove-validators-
 import { useMultisigTransactionModal } from "@/signals/modal.ts";
 import SignatureStep from "@/app/routes/reshare-dkg/SignatureStep.tsx";
 import { ReshareSteps } from "@/lib/utils/dkg.ts";
-import { useCopyToClipboard } from "react-use";
+import { useCopyToClipboard, useMountedState } from "react-use";
 import { useRegisterValidatorContext } from "@/guard/register-validator-guard.tsx";
 import type { ClusterSize } from "@/components/operator/operator-picker/operator-cluster-size-picker.tsx";
 import {
@@ -104,27 +104,47 @@ const ReshareDkg = ({ credentials }: { credentials: ReshareCredentials }) => {
   };
 
   const [isOpenModal, setIsOpenModal] = useState(false);
+  const isMounted = useMountedState();
+  const signing = useRef(false);
+
+  const openSignatureModal = async () => {
+    if (await credentials.confirm()) setIsOpenModal(true);
+  };
 
   const submit = form.handleSubmit(async (values) => {
     if (!credentials.withdrawal || currentStep !== ReshareSteps.Signature)
       return;
-    const inputs = getReshareInputs(
-      credentials.withdrawal,
-      values.effectiveBalance,
-    );
-    if (!values.signature) {
-      isMultiSign && useMultisigTransactionModal.state.open();
-      const signature = await getSignature(
-        values.ownerAddress as Address,
-        inputs,
+    // A multisig owner can paste the final signature while the wallet waits.
+    const requestSignature = !values.signature;
+    if (requestSignature && signing.current) return;
+    if (requestSignature) signing.current = true;
+    try {
+      if (!(await credentials.confirm()) || !isMounted()) return;
+      const inputs = getReshareInputs(
+        credentials.withdrawal,
+        values.effectiveBalance,
       );
-      form.setValue("signature", signature);
-      isMultiSign && useMultisigTransactionModal.state.close();
+      if (requestSignature) {
+        isMultiSign && useMultisigTransactionModal.state.open();
+        try {
+          const signature = await getSignature(
+            values.ownerAddress as Address,
+            inputs,
+            isMounted,
+          );
+          if (!signature || !isMounted() || form.getValues("signature")) return;
+          form.setValue("signature", signature);
+        } finally {
+          isMultiSign && useMultisigTransactionModal.state.close();
+        }
+      }
+      setSignedInputs(inputs);
+      setIsOpenModal(false);
+      copy("");
+      nextStep();
+    } finally {
+      if (requestSignature) signing.current = false;
     }
-    setSignedInputs(inputs);
-    setIsOpenModal(false);
-    copy("");
-    nextStep();
   });
 
   const activateStep = (step: ReshareSteps, callBack?: () => void) => {
@@ -169,7 +189,7 @@ const ReshareDkg = ({ credentials }: { credentials: ReshareCredentials }) => {
         isLoading={isLoading}
         isMultiSign={isMultiSign}
         isReshare={isReshare}
-        setIsOpenModal={setIsOpenModal}
+        openSignatureModal={openSignatureModal}
         submit={submit}
         credentials={credentials}
       />
@@ -242,6 +262,7 @@ const ReshareDkg = ({ credentials }: { credentials: ReshareCredentials }) => {
                         Submit Signatures
                       </Text>
                       <button
+                        type="button"
                         onClick={() => {
                           setIsOpenModal(false);
                           form.resetField("signature");

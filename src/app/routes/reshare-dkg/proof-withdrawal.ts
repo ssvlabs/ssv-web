@@ -1,6 +1,7 @@
-import { queryOptions, type UseQueryResult } from "@tanstack/react-query";
 import {
-  getSharedWithdrawal,
+  type WithdrawalQuery,
+  type Withdrawal,
+  withdrawalQuery,
   withdrawalErrors,
 } from "@/hooks/operator/useGetWithdrawCredentials";
 import type { RegistrationContext } from "@/lib/registration/context";
@@ -9,23 +10,16 @@ export const proofWithdrawalQuery = (
   context: Pick<RegistrationContext, "deployment" | "mode"> | null,
   publicKeys: string[],
 ) =>
-  queryOptions({
-    queryKey: [
-      "ceremony-withdraw-credentials",
-      context?.deployment,
-      publicKeys,
-    ],
-    queryFn: ({ signal }) => getSharedWithdrawal(publicKeys, signal),
-    enabled: context?.mode === "pop" && publicKeys.length > 0,
-    retry: false,
-    staleTime: 0,
-    gcTime: 0,
-    refetchOnWindowFocus: false,
-  });
+  withdrawalQuery(
+    publicKeys,
+    ["ceremony-withdraw-credentials", context?.deployment],
+    context?.mode === "pop",
+  );
 
-export const checkProofWithdrawal = (
-  query: UseQueryResult<Awaited<ReturnType<typeof getSharedWithdrawal>>>,
-) => {
+export const proofWithdrawalKey = (withdrawal: Withdrawal | null) =>
+  `${withdrawal?.compounding ? "0x02" : "0x01"}:${withdrawal?.address ?? "none"}`;
+
+export const checkProofWithdrawal = (query: WithdrawalQuery) => {
   // A refetch can retain the prior data even if the new lookup fails.
   if (query.isPending || query.isFetching) {
     return { withdrawal: null, error: null };

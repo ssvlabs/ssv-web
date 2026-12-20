@@ -44,7 +44,7 @@ type Props = {
   isMultiSign: boolean;
   isLoading: boolean;
   activateStep: (step: ReshareSteps, callback?: () => void) => void;
-  setIsOpenModal: (isOpenModal: boolean) => void;
+  openSignatureModal: () => void;
   credentials: ReshareCredentials;
 };
 
@@ -56,7 +56,7 @@ const SignatureStep = ({
   isMultiSign,
   activateStep,
   isLoading,
-  setIsOpenModal,
+  openSignatureModal,
   credentials,
 }: Props) => {
   const {
@@ -259,7 +259,7 @@ const SignatureStep = ({
               {isMultiSign && (
                 <Button
                   data-testid="reshare-dkg-have-signatures-btn"
-                  onClick={() => setIsOpenModal(true)}
+                  onClick={openSignatureModal}
                   className={"w-full"}
                   size="xl"
                   variant={isSubmitted ? "default" : "secondary"}

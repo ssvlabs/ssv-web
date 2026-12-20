@@ -1,4 +1,9 @@
 import { chunk } from "lodash-es";
+import {
+  queryOptions,
+  type QueryKey,
+  type UseQueryResult,
+} from "@tanstack/react-query";
 import { useReshareDkg } from "@/hooks/use-reshare-dkg.ts";
 import { useChainedQuery } from "@/hooks/react-query/use-chained-query";
 import { getValidatorsWithdrawCredentials } from "@/api/validators.ts";
@@ -16,7 +21,15 @@ export const withdrawalErrors = {
 };
 
 type OperatorVersions = { version?: string | null }[] | undefined;
-type Withdrawal = NonNullable<ReturnType<typeof parseCeremonyWithdrawal>>;
+export type Withdrawal = NonNullable<
+  ReturnType<typeof parseCeremonyWithdrawal>
+>;
+export type WithdrawalQuery = UseQueryResult<
+  Awaited<ReturnType<typeof getSharedWithdrawal>>
+>;
+
+export const sameWithdrawal = (a: Withdrawal | null, b: Withdrawal) =>
+  a?.address === b.address && a.compounding === b.compounding;
 
 // A bulk API response contains only the first credential found. Check each
 // distinct validator, limiting concurrent requests for large proof files.
@@ -33,17 +46,47 @@ export const getSharedWithdrawal = async (
     for (const reply of replies) {
       const current = parseCeremonyWithdrawal(reply?.withdraw_credentials);
       if (!current) return null;
-      if (
-        shared &&
-        (shared.address !== current.address ||
-          shared.compounding !== current.compounding)
-      ) {
+      if (shared && !sameWithdrawal(shared, current)) {
         return "mixed" as const;
       }
       shared = current;
     }
   }
   return shared;
+};
+
+export const withdrawalQuery = (
+  publicKeys: string[],
+  scope: QueryKey = ["legacy-withdraw-credentials"],
+  enabled = true,
+) =>
+  queryOptions({
+    queryKey: [...scope, publicKeys],
+    queryFn: ({ signal }) => getSharedWithdrawal(publicKeys, signal),
+    enabled: enabled && publicKeys.length > 0,
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: true,
+    // Let an offline click fail instead of resuming it later on reconnect.
+    networkMode: "always",
+  });
+
+// Keep the form and prepared request stable during a refetch. A failed
+// refetch can retain old data, so only a successful result identifies inputs.
+export const withdrawalForInputs = (query: WithdrawalQuery) =>
+  query.isSuccess && query.data !== "mixed" ? query.data : null;
+
+export const confirmWithdrawal = async (
+  shown: Withdrawal | null,
+  query: WithdrawalQuery,
+) => {
+  if (!shown || query.fetchStatus !== "idle") return false;
+  // Cancellation must also stop the click, even if the cache rolls back.
+  const fresh = await query.refetch({ throwOnError: true }).catch(() => null);
+  if (!fresh || fresh.fetchStatus !== "idle") return false;
+  return sameWithdrawal(withdrawalForInputs(fresh), shown);
 };
 
 export const checkWithdrawal = (
@@ -68,31 +111,31 @@ export const checkWithdrawal = (
   return { withdrawal: result, error: null };
 };
 
+export const legacyWithdrawalState = (
+  credentials: WithdrawalQuery & { queryKey: QueryKey },
+  operators: OperatorVersions,
+) => {
+  const checked = checkWithdrawal(
+    credentials.isSuccess ? credentials.data : null,
+    operators,
+  );
+  return {
+    ...(credentials.fetchStatus === "idle"
+      ? checked
+      : checkWithdrawal(null, operators)),
+    // Reset any signature and command when the chain, selection or credentials change.
+    key: JSON.stringify([credentials.queryKey, checked.withdrawal]),
+    confirm: () => confirmWithdrawal(checked.withdrawal, credentials),
+  };
+};
+
 export const useGetWithdrawCredentials = (operators: OperatorVersions) => {
   const { proofsQuery } = useReshareDkg();
   const validators = proofsQuery.isSuccess ? proofsQuery.data.validators : [];
   const publicKeys = validators.map(({ publicKey }) => publicKey);
-  const credentials = useChainedQuery({
-    queryKey: ["legacy-withdraw-credentials", publicKeys],
-    retry: false,
-    staleTime: 0,
-    gcTime: 0,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: false,
-    enabled: publicKeys.length > 0,
-    queryFn: ({ signal }) => getSharedWithdrawal(publicKeys, signal),
-  });
-  const result =
-    publicKeys.length &&
-    credentials.isSuccess &&
-    credentials.fetchStatus === "idle"
-      ? credentials.data
-      : null;
-  const checked = checkWithdrawal(result, operators);
+  const credentials = useChainedQuery(withdrawalQuery(publicKeys));
   return {
-    ...checked,
-    // Reset any signature and command when the chain, selection or credentials change.
-    key: JSON.stringify([credentials.queryKey, checked.withdrawal]),
+    ...legacyWithdrawalState(credentials, operators),
     validators,
     isLoading: proofsQuery.isLoading || credentials.isFetching,
     retry: () =>

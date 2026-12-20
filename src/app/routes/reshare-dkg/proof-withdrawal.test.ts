@@ -1,8 +1,17 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { getValidatorsWithdrawCredentials } from "@/api/validators";
-import { withdrawalErrors } from "@/hooks/operator/useGetWithdrawCredentials";
-import { checkProofWithdrawal, proofWithdrawalQuery } from "./proof-withdrawal";
+import {
+  confirmWithdrawal,
+  withdrawalErrors,
+  withdrawalForInputs,
+} from "@/hooks/operator/useGetWithdrawCredentials";
+import { ceremonyReducer, initialCeremonyState } from "@/lib/utils/dkg";
+import {
+  checkProofWithdrawal,
+  proofWithdrawalKey,
+  proofWithdrawalQuery,
+} from "./proof-withdrawal";
 
 vi.mock("@/api/validators", () => ({
   getValidatorsWithdrawCredentials: vi.fn(),
@@ -21,6 +30,72 @@ const observe = (keys: string[]) =>
 describe("proof resign and reshare withdrawal credentials", () => {
   beforeEach(() => {
     lookup.mockReset();
+  });
+
+  it("refuses a newly mixed batch before signing or accepting a pasted signature", async () => {
+    lookup.mockResolvedValue({ withdraw_credentials: regular });
+    const query = observe(["first", "second"]);
+    const shown = await query.refetch();
+    lookup
+      .mockResolvedValueOnce({ withdraw_credentials: regular })
+      .mockResolvedValueOnce({ withdraw_credentials: compound });
+    expect(
+      await confirmWithdrawal(checkProofWithdrawal(shown).withdrawal, shown),
+    ).toBe(false);
+    expect(checkProofWithdrawal(query.getCurrentResult()).error).toBe(
+      withdrawalErrors.mixed,
+    );
+    expect(lookup).toHaveBeenCalledTimes(4);
+  });
+
+  it("discards the signed request used for the command when a later read changes", async () => {
+    lookup.mockResolvedValue({ withdraw_credentials: regular });
+    const query = observe(["only"]);
+    const shown = await query.refetch();
+    const inputs = proofWithdrawalKey(withdrawalForInputs(shown));
+    expect(
+      await confirmWithdrawal(checkProofWithdrawal(shown).withdrawal, shown),
+    ).toBe(true);
+    const prepared = ceremonyReducer(initialCeremonyState(inputs), {
+      type: "prepare",
+      inputs,
+      contextKey: "hoodi",
+      request: {
+        kind: "resign",
+        network: "hoodi",
+        chainId: 560048,
+        registry: address,
+        fork: "0x10000910",
+        owner: address,
+        nonce: 7n,
+        amount: 32_000_000_000n,
+        withdrawalAddress: address,
+        compounding: false,
+        withdrawalCredentials: regular,
+        operators: [],
+        newOperators: null,
+        oldThreshold: 3,
+        newThreshold: null,
+        validators: [],
+      },
+      message: "message",
+    });
+    const signed = ceremonyReducer(prepared, {
+      type: "signature",
+      id: 1,
+      signature: "0x12",
+    });
+    expect(signed.step.status).toBe("signed");
+    lookup.mockResolvedValue({ withdraw_credentials: compound });
+    const next = await query.refetch();
+    const changed = ceremonyReducer(signed, {
+      type: "inputs",
+      inputs: proofWithdrawalKey(withdrawalForInputs(next)),
+    });
+    expect(changed.step).toEqual({ status: "empty" });
+    expect(
+      ceremonyReducer(changed, { type: "inputs", inputs }).step.status,
+    ).toBe("empty");
   });
 
   it.each([

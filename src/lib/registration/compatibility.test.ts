@@ -369,17 +369,20 @@ describe("registration deployment", () => {
     expect(PROD_HOODI).toMatchObject({
       api: PROD_HOODI_API,
       apiNetwork: "hoodi",
+      explorerUrl: "https://explorer.hoodi.ssv.network/",
       setterContractAddress: PROD_REGISTRY,
       getterContractAddress: PROD_VIEWS,
     });
     expect(STAGE_HOODI).toMatchObject({
       apiNetwork: "hoodi",
       apiVersion: PROD_HOODI.apiVersion,
+      explorerUrl: "https://explorer.stage.ssv.network",
       setterContractAddress: STAGE_REGISTRY,
       getterContractAddress: STAGE_VIEWS,
     });
     expect(STAGE_HOODI.api).not.toBe(PROD_HOODI_API);
     expect(PROD_MAINNET.api).toBe("https://api.ssv.network/api");
+    expect(PROD_MAINNET.explorerUrl).toBe("https://explorer.ssv.network");
   });
 
   it("resolves the production and stage builds to distinct deployments on the same chain and API label", () => {

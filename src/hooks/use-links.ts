@@ -1,8 +1,14 @@
 import { useMemo } from "react";
 import { useAccount } from "@/hooks/account/use-account";
+import { useSSVNetworkDetails } from "@/hooks/use-ssv-network-details";
 
 export const useLinks = () => {
   const { chain } = useAccount();
+  const network = useSSVNetworkDetails();
+  const explorer =
+    network?.apiNetwork === "hoodi"
+      ? network.explorerUrl
+      : import.meta.env.VITE_EXPLORER_URL;
   return useMemo(() => {
     const chainPrefix = chain?.testnet ? `${chain.name.toLowerCase()}.` : "";
     return {
@@ -10,7 +16,7 @@ export const useLinks = () => {
       launchpad: `https://${chainPrefix}launchpad.ethereum.org`,
       etherscan: `https://${chainPrefix}etherscan.io`,
       ssv: {
-        explorer: import.meta.env.VITE_EXPLORER_URL,
+        explorer,
         stake: import.meta.env.VITE_STAKE_URL,
         docs: `https://docs.ssv.network`,
         forum: `https://forum.ssv.network/`,
@@ -23,5 +29,5 @@ export const useLinks = () => {
         website: "https://ssv.network/",
       },
     };
-  }, [chain?.name, chain?.testnet]);
+  }, [chain?.name, chain?.testnet, explorer]);
 };

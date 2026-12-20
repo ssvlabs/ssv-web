@@ -4,6 +4,10 @@ import { UnhealthyOperatorsList } from "@/components/offline-generation/unhealth
 import { Button } from "@/components/ui/button.tsx";
 import { Link } from "react-router-dom";
 import { useOperatorsDKGHealth } from "@/hooks/operator/use-operator-dkg-health.ts";
+import {
+  withdrawalErrors,
+  useGetWithdrawCredentials,
+} from "@/hooks/operator/useGetWithdrawCredentials";
 import { Container } from "@/components/ui/container";
 import { Card } from "@/components/ui/card";
 import { Text } from "@/components/ui/text.tsx";
@@ -26,6 +30,7 @@ const LegacyReshare = () => {
   const { operators: previous, newOperators } = context.dkgReshareState;
   const operators = uniqBy([...previous, ...newOperators], "id");
   const health = useOperatorsDKGHealth(operators);
+  const credentials = useGetWithdrawCredentials(health.data);
   const reshareAccepted =
     health.canUseAddresses &&
     newOperators.every((op) =>
@@ -55,7 +60,7 @@ const LegacyReshare = () => {
   }
 
   return reshareAccepted ? (
-    <ReshareDkg />
+    <ReshareDkg key={credentials.key} credentials={credentials} />
   ) : (
     <Container
       data-testid="reshare-unhealthy-operators-page"
@@ -72,6 +77,9 @@ const LegacyReshare = () => {
         >
           Pick the cluster of network operators to run your validator
         </Text>
+        {credentials.error === "unsupported" && !!health.data?.length && (
+          <Text>{withdrawalErrors.unsupported}</Text>
+        )}
         <UnhealthyOperatorsList
           isMultiSigFlow={isContractWallet()}
           operators={operators ?? []}

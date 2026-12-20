@@ -10,15 +10,15 @@ import {
   DKG_VERSIONS,
   generateSSVKeysDockerCMD,
 } from "@/lib/utils/keyshares.ts";
+import type { ReshareInputs } from "@/hooks/operator/use-reshare-signature-payload";
 import type { Address } from "viem";
 import { useAccount } from "@/hooks/account/use-account.ts";
 import { useSSVAccount } from "@/hooks/use-ssv-account.ts";
 import { useBulkActionContext } from "@/guard/bulk-action-guard.tsx";
-import { useReshareDkg } from "@/hooks/use-reshare-dkg.ts";
 import { CompletedBadge } from "@/components/ui/completed-badge.tsx";
 import { getOwnerNonce } from "@/api/account.ts";
 import { Spinner } from "@/components/ui/spinner.tsx";
-import { ReshareSteps } from "@/lib/utils/dkg.ts";
+import { type CeremonyValidator, ReshareSteps } from "@/lib/utils/dkg.ts";
 import type { CopyToClipboardState } from "react-use/lib/useCopyToClipboard";
 
 const VALIDATOR_COUNT_THRESHOLD = 0;
@@ -29,7 +29,8 @@ const CeremonySection = ({
   isReshare,
   selectedOs,
   ownerAddress,
-  withdrawalAddress,
+  inputs,
+  validators,
   signatures,
   nextStep,
   activateStep,
@@ -41,7 +42,8 @@ const CeremonySection = ({
   isReshare: boolean;
   selectedOs: string;
   ownerAddress: Address;
-  withdrawalAddress: Address;
+  inputs?: ReshareInputs;
+  validators: CeremonyValidator[];
   signatures: string;
   nextStep: () => void;
   activateStep: (step: ReshareSteps, callback?: () => void) => void;
@@ -51,9 +53,6 @@ const CeremonySection = ({
   const account = useAccount();
   const ssvAccount = useSSVAccount();
   const context = useBulkActionContext();
-  const reshareContext = useReshareDkg();
-
-  const { compounding, effectiveBalanceGwei } = context.dkgReshareState;
 
   const cmd = useChainedQuery({
     queryKey: stringifyBigints([
@@ -67,19 +66,16 @@ const CeremonySection = ({
       signatures,
       isReshare,
       DKG_VERSIONS.NEW,
-      compounding,
-      effectiveBalanceGwei,
+      ownerAddress,
+      inputs,
     ]),
     queryFn: async () => {
+      if (!inputs) throw new Error("Missing withdrawal credentials");
+      const { withdrawalAddress, compounding, effectiveBalanceGwei } = inputs;
       const proofsString =
-        (reshareContext.proofsQuery.data?.validators || []).length >
-        VALIDATOR_COUNT_THRESHOLD
+        validators.length > VALIDATOR_COUNT_THRESHOLD
           ? undefined
-          : JSON.stringify(
-              (reshareContext.proofsQuery?.data?.validators || []).map(
-                ({ proofs }) => proofs,
-              ),
-            );
+          : JSON.stringify(validators.map(({ proofs }) => proofs));
       const nonce = await getOwnerNonce(ownerAddress);
       return generateSSVKeysDockerCMD(
         stringifyBigints({
@@ -97,7 +93,7 @@ const CeremonySection = ({
         }),
       );
     },
-    enabled: isEnabled,
+    enabled: isEnabled && !!inputs,
   });
 
   return (
@@ -139,8 +135,7 @@ const CeremonySection = ({
                       </Button>{" "}
                       on the machine hosting the DKG client
                     </Text>
-                    {(reshareContext.proofsQuery.data?.validators || [])
-                      .length > VALIDATOR_COUNT_THRESHOLD && (
+                    {validators.length > VALIDATOR_COUNT_THRESHOLD && (
                       <Alert variant="warning">
                         <AlertDescription>
                           Please ensure you run the provided command from the

@@ -3,7 +3,7 @@ import { getOperatorIds, sortOperators } from "@/lib/utils/operator";
 import type { Operator } from "@/types/api";
 import type { KeySharesItem } from "@ssv-labs/ssv-sdk/keys";
 import type { Address } from "viem";
-import { isAddress } from "viem";
+import { isAddress, parseGwei } from "viem";
 import { getChainName } from "@/lib/utils/wagmi";
 import { getChainId } from "@wagmi/core";
 import { config } from "@/wagmi/config";
@@ -58,6 +58,9 @@ export const SSV_KEYS_VERSIONS = {
   // The ssv-keys pre-release for Hoodi registrations with share proofs.
   HOODI_POP: "3.0.0-hoodi.0",
 };
+
+export const MIN_EFFECTIVE_BALANCE_GWEI = parseGwei("32");
+export const MAX_EFFECTIVE_BALANCE_GWEI = parseGwei("2048");
 
 // Both routes gate all endpoints before mounting the ceremony UI.
 export const supportsCompounding = isVersionGTE(
@@ -367,6 +370,7 @@ export type OfflineCommandError = Error & {
     | "duplicate-operator"
     | "operator-key"
     | "operator-address"
+    | "effective-balance"
     | "withdrawal-address"
     | "validators-count";
 };
@@ -479,14 +483,30 @@ export const dkgInitCommandFor = (
     validatorsCount,
     os,
     outdated = false,
+    effectiveBalanceGwei,
   }: {
     operators: Operator[];
     withdrawalAddress: Address;
     validatorsCount: number;
     os: ReturnType<typeof getOSName>;
     outdated?: boolean;
+    /** A balance selects 0x02 credentials, including at the 32 ETH minimum. */
+    effectiveBalanceGwei?: bigint;
   },
 ) => {
+  const compounding = effectiveBalanceGwei !== undefined;
+  if (
+    compounding &&
+    (typeof effectiveBalanceGwei !== "bigint" ||
+      effectiveBalanceGwei < MIN_EFFECTIVE_BALANCE_GWEI ||
+      effectiveBalanceGwei > MAX_EFFECTIVE_BALANCE_GWEI ||
+      outdated)
+  ) {
+    refuse(
+      "effective-balance",
+      "Compounding requires 32 to 2048 ETH in Gwei and a supported client",
+    );
+  }
   if (target.kind === "legacy") {
     if (!isNonce(target.nonce))
       refuse("nonce", "The account nonce is not valid");
@@ -498,6 +518,8 @@ export const dkgInitCommandFor = (
       chainId: target.chainId,
       validatorsCount,
       os,
+      compounding,
+      effectiveBalanceGwei,
       version: outdated ? DKG_VERSIONS.OLD : DKG_VERSIONS.NEW,
     });
   }
@@ -533,6 +555,8 @@ export const dkgInitCommandFor = (
     network: target.network!,
     validatorsCount,
     os,
+    compounding,
+    effectiveBalanceGwei,
     version: DKG_VERSIONS.HOODI_POP,
   });
 };

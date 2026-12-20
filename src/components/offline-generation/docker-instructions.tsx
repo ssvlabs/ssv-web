@@ -185,7 +185,7 @@ export const LegacyDockerInstructions: FC<LegacyDockerInstructionsProps> = ({
       command={canGenerateCMD ? cmd.data : undefined}
       copied={Boolean(copyState.value)}
       onCopy={() => copy(cmd.data ?? "")}
-      mainnet
+      showAuditNotice
     />
   );
 };
@@ -266,6 +266,7 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
     <InitInstructions
       init={init}
       submit={submit}
+      showAuditNotice={offline.kind === "legacy"}
       command={built.command}
       copied={copied}
       checkingNext={checkingNext}
@@ -309,7 +310,7 @@ const InitInstructions = ({
   copied,
   onCopy,
   checkingNext = false,
-  mainnet = false,
+  showAuditNotice,
   children,
 }: {
   init: ReturnType<typeof useInitForm>;
@@ -318,7 +319,7 @@ const InitInstructions = ({
   copied: boolean;
   onCopy: () => void;
   checkingNext?: boolean;
-  mainnet?: boolean;
+  showAuditNotice: boolean;
   children?: ReactNode;
 }) => {
   const hasConfirmed = form.watch("hasConfirmed");
@@ -328,7 +329,7 @@ const InitInstructions = ({
 
   return (
     <div className="space-y-6 font-medium">
-      {mainnet && (
+      {showAuditNotice && (
         <Alert variant="default" className="bg-gray-50 border-gray-400">
           <AlertDescription className="text-gray-800 text-sm leading-5">
             Please note that this tool is yet to be audited. Please refrain from

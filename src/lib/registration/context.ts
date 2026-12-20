@@ -98,7 +98,7 @@ export const REVIEWED_DEPLOYMENTS: readonly ReviewedDeployment[] =
       registry: "0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2",
       views: "0x1CF2b0faf2137CeEfC308D79b0f5ed5EF8025D64",
       apiDigest:
-        "0x2034cc28db2f9deaf7308323d89aaef7a07b65c723f7893a8f0f24de8825a852",
+        "0x465b9a9477dfc40c6caa873682fb090fe859d6e9cfa484fb500540f7a25c5472",
       activationTimestamp: HOODI_PROOF_ACTIVATION,
     }),
     Object.freeze({

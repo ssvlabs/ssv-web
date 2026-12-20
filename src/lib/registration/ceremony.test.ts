@@ -1520,7 +1520,7 @@ describe("today's request", () => {
         })),
       );
     expect(resign).toBe(
-      `docker pull ssvlabs/ssv-dkg:v3.1.1 && docker run --rm -v $(pwd):/ssv-dkg/data -it "ssvlabs/ssv-dkg:v3.1.1" resign --operatorIDs 11,25,37,42  --withdrawAddress 0x4444444444444444444444444444444444444444 --owner 0x1111111111111111111111111111111111111111 --nonce 7 --network hoodi --proofsFilePath ./data/proofs.json --operatorsInfo '${info([11, 25, 37, 42])}' --signatures abcd --outputPath ./data --logLevel info --logFormat json --logLevelFormat capitalColor --logFilePath ./data/debug.log --tlsInsecure`,
+      `docker pull ssvlabs/ssv-dkg:v3.1.1 && docker run --rm -v $(pwd):/ssv-dkg/data -it "ssvlabs/ssv-dkg:v3.1.1" resign --withdrawAddress 0x4444444444444444444444444444444444444444 --owner 0x1111111111111111111111111111111111111111 --nonce 7 --network hoodi --operatorIDs 11,25,37,42 --operatorsInfo '${info([11, 25, 37, 42])}' --proofsFilePath ./data/proofs.json --signatures abcd --outputPath ./data --logLevel info --logFormat json --logLevelFormat capitalColor --logFilePath ./data/debug.log --tlsInsecure`,
     );
     const reshare = cmd({
       operators: ops,
@@ -1540,7 +1540,7 @@ describe("today's request", () => {
       ] as never[],
     });
     expect(reshare).toBe(
-      `docker pull ssvlabs/ssv-dkg:v3.1.1 && docker run --rm -v %cd%:/ssv-dkg/data -it "ssvlabs/ssv-dkg:v3.1.1" reshare --operatorIDs 11,25,37,42 --newOperatorIDs 58 --withdrawAddress 0x4444444444444444444444444444444444444444 --owner 0x1111111111111111111111111111111111111111 --nonce 7 --network mainnet --proofsFilePath ./data/proofs.json --operatorsInfo "${info([11, 25, 37, 42, 58]).replace(/"/g, '\\"')}" --signatures abcd --outputPath ./data --logLevel info --logFormat json --logLevelFormat capitalColor --logFilePath ./data/debug.log --tlsInsecure`,
+      `docker pull ssvlabs/ssv-dkg:v3.1.1 && docker run --rm -v %cd%:/ssv-dkg/data -it "ssvlabs/ssv-dkg:v3.1.1" reshare --withdrawAddress 0x4444444444444444444444444444444444444444 --owner 0x1111111111111111111111111111111111111111 --nonce 7 --network mainnet --operatorIDs 11,25,37,42 --operatorsInfo "${info([11, 25, 37, 42, 58]).replace(/"/g, '\\"')}" --newOperatorIDs 58 --proofsFilePath ./data/proofs.json --signatures abcd --outputPath ./data --logLevel info --logFormat json --logLevelFormat capitalColor --logFilePath ./data/debug.log --tlsInsecure`,
     );
   });
 });

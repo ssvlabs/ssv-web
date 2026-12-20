@@ -87,21 +87,23 @@ const SuccessPage: FC<{ context: ContextResult | null }> = ({ context }) => {
   if (!operatorIds.length) return <Navigate to="/clusters" />;
 
   return (
-    <Container variant="vertical" className="py-6">
+    <Container
+      data-testid="create-cluster-register-success-page"
+      variant="vertical"
+      className="py-6"
+    >
       <Card>
-        {observed ? (
-          <>
-            <Text variant="headline4">{observed.title}</Text>
-            <Text variant="body-2-medium">{observed.lead}</Text>
-          </>
-        ) : (
-          <>
-            <Text variant="headline4">Welcome to the SSV Network!</Text>
-            <Text variant="body-2-medium">
-              Your new validator is managed by the following cluster:
-            </Text>
-          </>
-        )}
+        <Text
+          data-testid="create-cluster-register-success-title"
+          variant="headline4"
+        >
+          {observed ? observed.title : "Welcome to the SSV Network!"}
+        </Text>
+        <Text variant="body-2-medium">
+          {observed
+            ? observed.lead
+            : "Your new validator is managed by the following cluster:"}
+        </Text>
         <Tooltip
           asChild
           content={
@@ -160,7 +162,12 @@ const SuccessPage: FC<{ context: ContextResult | null }> = ({ context }) => {
             validator operation instantly.
           </Text>
         )}
-        <Button as={Link} to={`/clusters/${clusterHash}`} size="xl">
+        <Button
+          data-testid="create-cluster-register-success-manage-cluster-btn"
+          as={Link}
+          to={`/clusters/${clusterHash}`}
+          size="xl"
+        >
           Manage Cluster
         </Button>
       </Card>

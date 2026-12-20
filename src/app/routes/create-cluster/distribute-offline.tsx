@@ -7,10 +7,7 @@ import { SelectionCard } from "@/components/ui/selection-card";
 import Cmd from "@/assets/images/cmd.svg?react";
 import Dkg from "@/assets/images/dkg.svg?react";
 import { useSelectedOperatorIds } from "@/guard/register-validator-guard";
-import {
-  useLegacyOperatorsDKGHealth,
-  useOperatorsDKGHealth,
-} from "@/hooks/operator/use-operator-dkg-health";
+import { useOperatorsDKGHealth } from "@/hooks/operator/use-operator-dkg-health";
 import { useOperators } from "@/hooks/operator/use-operators";
 import { UnhealthyOperatorsList } from "@/components/offline-generation/unhealthy-operators-list";
 import { Button } from "@/components/ui/button";
@@ -23,7 +20,7 @@ import {
   LegacySSVKeysInstructions,
   SSVKeysInstructions,
 } from "@/components/offline-generation/ssv-keys-instructions";
-import { useSearchParams } from "react-router-dom";
+import { parseAsStringEnum, useQueryState } from "nuqs";
 import { useClusterPageParams } from "@/hooks/cluster/use-cluster-page-params";
 import { NavigateBackBtn } from "@/components/ui/navigate-back-btn";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -222,22 +219,12 @@ export const OfflineCommandNotice: FC<{ state: OfflineCommandState }> = ({
 
 /** The offline commands for the registration context (Hoodi). */
 const ContextDistributeOffline: FC = () => {
-  const [searchParams, setSearchParams] = useSearchParams();
   const inCluster = Boolean(useClusterPageParams().clusterHash);
 
-  const selectedOption = searchParams.get("option") as
-    | "existing"
-    | "new"
-    | null;
-
-  const setSelectedOption = (option: "existing" | "new" | null) => {
-    if (option) {
-      setSearchParams({ option });
-    } else {
-      searchParams.delete("option");
-      setSearchParams(searchParams);
-    }
-  };
+  const [selectedOption, setSelectedOption] = useQueryState(
+    "method",
+    parseAsStringEnum(["existing", "new"]),
+  );
 
   const isNew = selectedOption === "new";
 
@@ -261,23 +248,6 @@ const ContextDistributeOffline: FC = () => {
     readHealth: health.readFresh,
   });
   const isPop = offline.kind === "pop";
-  const hasOutdatedOperator = health.data?.some(({ isOutdated }) => isOutdated);
-  const isAllOperatorsAreOutdated =
-    health.data?.every(({ isOutdated }) => isOutdated) || false;
-  const hasUnhealthyOperators = health.data?.some(
-    ({ isHealthy, isMismatchId }) => !isHealthy || isMismatchId,
-  );
-  // TEMPORARY: the DKG ceremony command embeds each operator's endpoint, so an
-  // operator below the minimum version counts as an issue and blocks the flow.
-  // Outdated nodes count as below it, so until the gate is removed a set where
-  // every node is outdated is blocked rather than given the old-client command.
-  const hasIssuedOperator =
-    (hasOutdatedOperator
-      ? hasUnhealthyOperators || !isAllOperatorsAreOutdated
-      : hasUnhealthyOperators) || health.hasOperatorsBelowMinVersionForAddress;
-  // a reply that is not a list of objects cannot be checked
-  const healthUnreadable = health.isSuccess && health.data === undefined;
-
   // A proof ceremony needs every operator on exactly the pre-release, and a
   // complete health reply for the selection.
   const popCheck = isPop
@@ -298,17 +268,8 @@ const ContextDistributeOffline: FC = () => {
   const renderDkg = () => {
     if (offline.kind === null) return dkgPending;
     if (!isPop) {
-      if (healthUnreadable) {
-        return (
-          <Alert variant="error">
-            <AlertDescription>
-              We could not check the selected operators&apos; DKG nodes. Try
-              again in a moment.
-            </AlertDescription>
-          </Alert>
-        );
-      }
-      if (hasIssuedOperator) {
+      if (health.isLoading) return null;
+      if (!health.canUseAddresses) {
         return (
           <>
             <UnhealthyOperatorsList
@@ -317,6 +278,7 @@ const ContextDistributeOffline: FC = () => {
             />
             {!inCluster && (
               <Button
+                data-testid="create-cluster-distribute-offline-change-operators-btn"
                 as={Link}
                 to="../select-operators?has_dkg_address=true"
                 size="xl"
@@ -328,10 +290,8 @@ const ContextDistributeOffline: FC = () => {
           </>
         );
       }
-      if (!health.isSuccess) return null;
       return (
         <DockerInstructions
-          isOutdatedOperators={isAllOperatorsAreOutdated}
           operators={operators.data ?? []}
           offline={offline}
           target={dkgTarget}
@@ -373,6 +333,7 @@ const ContextDistributeOffline: FC = () => {
           />
           {!inCluster && (
             <Button
+              data-testid="create-cluster-distribute-offline-change-operators-btn"
               as={Link}
               to="../select-operators?has_dkg_address=true"
               size="xl"
@@ -386,7 +347,6 @@ const ContextDistributeOffline: FC = () => {
     }
     return (
       <DockerInstructions
-        isOutdatedOperators={false}
         operators={shownOperators}
         offline={offline}
         target={held ? null : dkgTarget}
@@ -417,14 +377,27 @@ const ContextDistributeOffline: FC = () => {
   };
 
   return (
-    <Container size="lg" variant="vertical" className="py-6">
-      <NavigateBackBtn by="path" to="../distribution-method" />
+    <Container
+      data-testid="create-cluster-distribute-offline-page"
+      size="lg"
+      variant="vertical"
+      className="py-6"
+    >
+      <NavigateBackBtn
+        data-testid="create-cluster-distribute-offline-back-btn"
+        by="path"
+        to="../distribution-method"
+      />
       <Card className="w-full">
-        <Text variant="headline4">
+        <Text
+          data-testid="create-cluster-distribute-offline-title"
+          variant="headline4"
+        >
           How do you want to generate your keyshares?
         </Text>
         <div className="flex gap-6">
           <SelectionCard
+            data-testid="create-cluster-distribute-offline-cli-card"
             icon={<Cmd />}
             title="Command Line Interface"
             description="Generate from Existing Key"
@@ -432,6 +405,7 @@ const ContextDistributeOffline: FC = () => {
             onClick={() => setSelectedOption("existing")}
           />
           <SelectionCard
+            data-testid="create-cluster-distribute-offline-dkg-card"
             icon={<Dkg />}
             title="DKG"
             description="Generate from New Key"
@@ -477,54 +451,46 @@ ContextDistributeOffline.displayName = "ContextDistributeOffline";
 // ---------------------------------------------------------------------------
 
 const MainnetDistributeOffline: FC = () => {
-  const [searchParams, setSearchParams] = useSearchParams();
   const inCluster = Boolean(useClusterPageParams().clusterHash);
 
-  const selectedOption = searchParams.get("option") as
-    | "existing"
-    | "new"
-    | null;
-
-  const setSelectedOption = (option: "existing" | "new" | null) => {
-    if (option) {
-      setSearchParams({ option });
-    } else {
-      searchParams.delete("option");
-      setSearchParams(searchParams);
-    }
-  };
+  const [selectedOption, setSelectedOption] = useQueryState(
+    "method",
+    parseAsStringEnum(["existing", "new"]),
+  );
 
   const isNew = selectedOption === "new";
 
   const selectedOperators = useSelectedOperatorIds();
   const operators = useOperators(selectedOperators);
-  const health = useLegacyOperatorsDKGHealth(operators.data ?? [], {
+  const health = useOperatorsDKGHealth(operators.data ?? [], {
     enabled: isNew,
   });
-  const hasOutdatedOperator = health.data?.some(({ isOutdated }) => isOutdated);
-  const isAllOperatorsAreOutdated =
-    health.data?.every(({ isOutdated }) => isOutdated) || false;
-  const hasUnhealthyOperators = health.data?.some(
-    ({ isHealthy, isMismatchId }) => !isHealthy || isMismatchId,
-  );
-  // TEMPORARY: the DKG ceremony command embeds each operator's endpoint, so an
-  // operator below the minimum version counts as an issue and blocks the flow.
-  // Outdated nodes count as below it, so until the gate is removed a set where
-  // every node is outdated is blocked rather than given the old-client command.
+
   const hasIssuedOperator =
-    (hasOutdatedOperator
-      ? hasUnhealthyOperators || !isAllOperatorsAreOutdated
-      : hasUnhealthyOperators) || health.hasOperatorsBelowMinVersionForAddress;
+    health.isError || (health.isSuccess && !health.canUseAddresses);
 
   return (
-    <Container size="lg" variant="vertical" className="py-6">
-      <NavigateBackBtn by="path" to="../distribution-method" />
+    <Container
+      data-testid="create-cluster-distribute-offline-page"
+      size="lg"
+      variant="vertical"
+      className="py-6"
+    >
+      <NavigateBackBtn
+        data-testid="create-cluster-distribute-offline-back-btn"
+        by="path"
+        to="../distribution-method"
+      />
       <Card className="w-full">
-        <Text variant="headline4">
+        <Text
+          data-testid="create-cluster-distribute-offline-title"
+          variant="headline4"
+        >
           How do you want to generate your keyshares?
         </Text>
         <div className="flex gap-6">
           <SelectionCard
+            data-testid="create-cluster-distribute-offline-cli-card"
             icon={<Cmd />}
             title="Command Line Interface"
             description="Generate from Existing Key"
@@ -532,6 +498,7 @@ const MainnetDistributeOffline: FC = () => {
             onClick={() => setSelectedOption("existing")}
           />
           <SelectionCard
+            data-testid="create-cluster-distribute-offline-dkg-card"
             icon={<Dkg />}
             title="DKG"
             description="Generate from New Key"
@@ -548,6 +515,7 @@ const MainnetDistributeOffline: FC = () => {
             />
             {!inCluster && (
               <Button
+                data-testid="create-cluster-distribute-offline-change-operators-btn"
                 as={Link}
                 to="../select-operators?has_dkg_address=true"
                 size="xl"
@@ -558,11 +526,8 @@ const MainnetDistributeOffline: FC = () => {
             )}
           </>
         )}
-        {selectedOption === "new" && !hasIssuedOperator && health.isSuccess && (
-          <LegacyDockerInstructions
-            isOutdatedOperators={isAllOperatorsAreOutdated}
-            operators={operators.data ?? []}
-          />
+        {isNew && health.canUseAddresses && (
+          <LegacyDockerInstructions operators={operators.data ?? []} />
         )}
         {selectedOption === "existing" && (
           <LegacySSVKeysInstructions operators={operators.data ?? []} />

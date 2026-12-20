@@ -19,6 +19,12 @@ import type {
   AccountReadOptions,
   AccountReadResult,
 } from "@/lib/registration/context-account";
+import clsx from "clsx";
+import {
+  isVersionGTE,
+  isVersionLTE,
+  normalizeVersion,
+} from "@/lib/utils/version";
 export enum KeysharesValidationErrors {
   OPERATOR_NOT_EXIST_ID,
   OPERATOR_NOT_MATCHING_ID,
@@ -41,6 +47,7 @@ export const DKG_VERSIONS = {
   // least this version. Below it the address must not reach the user or be
   // embedded in a ceremony command. Remove once every operator has upgraded.
   MIN_VERSION_FOR_ADDRESS: "3.1.1",
+  COMPOUNDING_MIN: "3.1.0",
   // The Hoodi pre-release that makes one share proof per operator. Used only
   // for Hoodi registrations with share proofs; every operator of such a
   // ceremony must run exactly this version.
@@ -51,6 +58,12 @@ export const SSV_KEYS_VERSIONS = {
   // The ssv-keys pre-release for Hoodi registrations with share proofs.
   HOODI_POP: "3.0.0-hoodi.0",
 };
+
+// Both routes gate all endpoints before mounting the ceremony UI.
+export const supportsCompounding = isVersionGTE(
+  DKG_VERSIONS.NEW,
+  DKG_VERSIONS.COMPOUNDING_MIN,
+);
 
 export class KeysharesValidationError extends Error {
   constructor(public code: KeysharesValidationErrors) {
@@ -119,6 +132,23 @@ export const ensureValidatorsUniqueness = (keyshares: KeySharesItem[]) => {
 
 const cmd = isWindows ? "ssv-keys.exe" : "./ssv-keys-mac";
 
+export const getOperatorsData = (
+  operators: Operator[],
+  os: ReturnType<typeof getOSName>,
+) => {
+  const jsonOperatorInfo = JSON.stringify(
+    sortOperators(operators).map(({ id, public_key, dkg_address }) => ({
+      id,
+      public_key,
+      ip: dkg_address,
+    })),
+  );
+
+  return os === "windows"
+    ? `"${jsonOperatorInfo.replace(/"/g, '\\"')}"`
+    : `'${jsonOperatorInfo}'`;
+};
+
 type GenerateSSVKeysCMDParams = {
   operators: Operator[];
   nonce: number;
@@ -136,7 +166,13 @@ export const generateSSVKeysCMD = ({
     .map((op) => op.public_key)
     .join(",");
 
-  return `${cmd} --operator-keys=${operatorPublicKeys} --operator-ids=${operatorIds} --owner-address=${account} --owner-nonce=${nonce}`;
+  return clsx([
+    cmd,
+    `--operator-keys=${operatorPublicKeys}`,
+    `--operator-ids=${operatorIds}`,
+    `--owner-address=${account}`,
+    `--owner-nonce=${nonce}`,
+  ]);
 };
 
 type GenerateSSVKeysDockerCMDParams = {
@@ -154,6 +190,8 @@ type GenerateSSVKeysDockerCMDParams = {
   isReshare?: boolean;
   proofsString?: string;
   version?: string;
+  compounding?: boolean;
+  effectiveBalanceGwei?: bigint | string;
 };
 
 export const generateSSVKeysDockerCMD = ({
@@ -170,7 +208,11 @@ export const generateSSVKeysDockerCMD = ({
   isReshare,
   signatures,
   proofsString,
+  compounding = false,
+  effectiveBalanceGwei = 0n,
 }: GenerateSSVKeysDockerCMDParams) => {
+  const ver = normalizeVersion(version);
+
   const chainName =
     network ??
     (chainId === 1 ? "mainnet" : getChainName(chainId)?.toLowerCase());
@@ -178,30 +220,69 @@ export const generateSSVKeysDockerCMD = ({
   const operatorIds = sortedOperators.map((op) => op.id).join(",");
   const dynamicFullPath = os === "windows" ? "%cd%" : "$(pwd)";
 
-  const getOperatorsData = (operators: Operator[]) => {
-    const jsonOperatorInfo = JSON.stringify(
-      sortOperators(operators).map(({ id, public_key, dkg_address }) => ({
-        id,
-        public_key,
-        ip: dkg_address,
-      })),
-    );
-
-    return os === "windows"
-      ? `"${jsonOperatorInfo.replace(/"/g, '\\"')}"`
-      : `'${jsonOperatorInfo}'`;
-  };
+  const compoundingFlags = clsx([
+    "--compounding",
+    [`--amount ${effectiveBalanceGwei}`],
+  ]);
 
   if (signatures) {
-    return `docker pull ssvlabs/ssv-dkg:v${version} && docker run --rm -v ${dynamicFullPath}:/ssv-dkg/data -it "ssvlabs/ssv-dkg:v${version}" ${isReshare ? "reshare" : "resign"} --operatorIDs ${operatorIds} ${
-      newOperators?.length
-        ? `--newOperatorIDs ${sortOperators(newOperators)
-            .map((op) => op.id)
-            .join(",")}`
-        : ""
-    } --withdrawAddress ${withdrawalAddress} --owner ${account} --nonce ${nonce} --network ${chainName} ${proofsString ? `--proofsString '${proofsString}'` : "--proofsFilePath ./data/proofs.json"} --operatorsInfo ${newOperators ? getOperatorsData([...operators, ...newOperators]) : getOperatorsData(operators)} --signatures ${signatures.slice(2)} --outputPath ./data --logLevel info --logFormat json --logLevelFormat capitalColor --logFilePath ./data/debug.log --tlsInsecure`;
+    const newOperatorIds = sortOperators(newOperators || [])
+      .map((op) => op.id)
+      .join(",");
+
+    const operatorsInfo = newOperators
+      ? getOperatorsData([...operators, ...newOperators], os)
+      : getOperatorsData(operators, os);
+
+    return clsx([
+      `docker pull ssvlabs/ssv-dkg:v${ver} &&`,
+      `docker run --rm -v ${dynamicFullPath}:/ssv-dkg/data`,
+      `-it "ssvlabs/ssv-dkg:v${ver}"`,
+      isReshare ? "reshare" : "resign",
+      `--withdrawAddress ${withdrawalAddress}`,
+      `--owner ${account}`,
+      `--nonce ${nonce}`,
+      `--network ${chainName}`,
+      `--operatorIDs ${operatorIds}`,
+      `--operatorsInfo ${operatorsInfo}`,
+      {
+        [`--newOperatorIDs ${newOperatorIds}`]: newOperatorIds,
+        [`--proofsString '${proofsString}'`]: proofsString,
+        "--proofsFilePath ./data/proofs.json": !proofsString,
+        [compoundingFlags]: compounding,
+      },
+      `--signatures ${signatures.slice(2)}`,
+      "--outputPath ./data",
+      "--logLevel info",
+      "--logFormat json",
+      "--logLevelFormat capitalColor",
+      "--logFilePath ./data/debug.log",
+      "--tlsInsecure",
+    ]);
   }
-  return `docker pull ssvlabs/ssv-dkg:v${version} && docker run --rm -v ${dynamicFullPath}:/${version === DKG_VERSIONS.OLD ? "data" : "ssv-dkg/data"} -it "ssvlabs/ssv-dkg:v${version}" init --owner ${account} --nonce ${nonce} --withdrawAddress ${withdrawalAddress} --operatorIDs ${operatorIds} --operatorsInfo ${getOperatorsData(sortedOperators)} --network ${chainName} --validators ${validatorsCount} ${version === DKG_VERSIONS.OLD ? "--logFilePath /data/debug.log --outputPath /data" : "--logFilePath ./data/debug.log --outputPath ./data --tlsInsecure"}`;
+
+  const isOldVersion = isVersionLTE(ver, DKG_VERSIONS.OLD);
+
+  return clsx([
+    `docker pull ssvlabs/ssv-dkg:v${ver} &&`,
+    `docker run --rm -v ${dynamicFullPath}:/${
+      isOldVersion ? "data" : "ssv-dkg/data"
+    }`,
+    `-it "ssvlabs/ssv-dkg:v${ver}" init`,
+    `--owner ${account}`,
+    `--nonce ${nonce}`,
+    `--withdrawAddress ${withdrawalAddress}`,
+    `--operatorIDs ${operatorIds}`,
+    `--operatorsInfo ${getOperatorsData(sortedOperators, os)}`,
+    `--network ${chainName}`,
+    `--validators ${validatorsCount}`,
+    {
+      [compoundingFlags]: compounding,
+      "--logFilePath /data/debug.log --outputPath /data": isOldVersion,
+      "--logFilePath ./data/debug.log --outputPath ./data --tlsInsecure":
+        !isOldVersion,
+    },
+  ]);
 };
 
 // ---------------------------------------------------------------------------

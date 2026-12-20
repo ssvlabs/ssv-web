@@ -41,7 +41,7 @@ import { useCeremonySignature } from "@/hooks/operator/use-reshare-signature-pay
 import type { useRegistrationContext } from "@/hooks/use-registration-context";
 import { readRegistrationAccount } from "@/lib/registration/context-account";
 import type { AccountReadResult } from "@/lib/registration/context-account";
-import { getValidatorsWithdrawCredentials } from "@/api/validators.ts";
+import { checkProofWithdrawal, proofWithdrawalQuery } from "./proof-withdrawal";
 import {
   buildCeremonyRequest,
   ceremonyClearResult,
@@ -55,7 +55,6 @@ import {
   decideCeremonyStep,
   initialCeremonyState,
   parseCeremonySignature,
-  parseCeremonyWithdrawal,
   ReshareSteps,
   verifyCeremonyProofs,
   type CeremonyClipboard,
@@ -300,22 +299,9 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
 
   // ----- the withdrawal credentials the validators have, as the API gives them
   const publicKeys = (proofs.data?.validators ?? []).map((v) => v.publicKey);
-  const credentials = useQuery({
-    queryKey: [
-      "ceremony-withdraw-credentials",
-      context?.deployment,
-      publicKeys,
-    ],
-    queryFn: () => getValidatorsWithdrawCredentials(publicKeys),
-    enabled: context?.mode === "pop" && publicKeys.length > 0,
-    retry: false,
-    staleTime: 0,
-    gcTime: 0,
-    refetchOnWindowFocus: false,
-  });
-  const withdrawal = credentials.isSuccess
-    ? parseCeremonyWithdrawal(credentials.data?.withdraw_credentials)
-    : null;
+  const credentials = useQuery(proofWithdrawalQuery(context, publicKeys));
+  const { withdrawal, error: withdrawalError } =
+    checkProofWithdrawal(credentials);
   const withdrawalAddress = withdrawal?.address;
   const compounding = withdrawal?.compounding ?? false;
 
@@ -880,23 +866,12 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
           }}
         />
       );
-  } else if (
-    credentials.isError ||
-    (credentials.isSuccess && !credentials.data?.withdraw_credentials)
-  ) {
+  } else if (withdrawalError) {
     signArea = (
       <NoticeBox
         notice={{
-          text: "We could not confirm the existing withdrawal credentials. Retry before signing.",
+          text: withdrawalError,
           retry: () => void credentials.refetch(),
-        }}
-      />
-    );
-  } else if (credentials.isSuccess && !withdrawal) {
-    signArea = (
-      <NoticeBox
-        notice={{
-          text: "These validators do not have 0x01 or 0x02 withdrawal credentials, which a resign or reshare keeps. They cannot be resigned here.",
         }}
       />
     );
@@ -914,7 +889,11 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
             !proofs.data ||
             (!isMultiSign && awaiting)
           }
-          isLoading={credentials.isPending || (!isMultiSign && awaiting)}
+          isLoading={
+            credentials.isFetching ||
+            credentials.isPending ||
+            (!isMultiSign && awaiting)
+          }
         >
           {!isMultiSign && awaiting ? "Waiting for Confirmation..." : "Sign"}
         </Button>
@@ -1003,6 +982,16 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
                 />
               )}
               <NoticeBox notice={shownNotice} />
+              {withdrawal && gate?.ok && context?.mode === "pop" && (
+                <div className="flex flex-col gap-1">
+                  <Text variant="body-3-medium">
+                    {withdrawal.compounding
+                      ? "Compounding (0x02)"
+                      : "Regular Withdrawals (0x01)"}
+                  </Text>
+                  <Text className="break-all">{withdrawal.address}</Text>
+                </div>
+              )}
               {signArea}
             </div>
           )}

@@ -6,7 +6,10 @@ import { LuCheck, LuCopy } from "react-icons/lu";
 import CeremonySummary from "@/app/routes/create-cluster/ceremony-summary.tsx";
 import { useChainedQuery } from "@/hooks/react-query/use-chained-query";
 import { stringifyBigints } from "@/lib/utils/bigint.ts";
-import { generateSSVKeysDockerCMD } from "@/lib/utils/keyshares.ts";
+import {
+  DKG_VERSIONS,
+  generateSSVKeysDockerCMD,
+} from "@/lib/utils/keyshares.ts";
 import type { Address } from "viem";
 import { useAccount } from "@/hooks/account/use-account.ts";
 import { useSSVAccount } from "@/hooks/use-ssv-account.ts";
@@ -17,7 +20,6 @@ import { getOwnerNonce } from "@/api/account.ts";
 import { Spinner } from "@/components/ui/spinner.tsx";
 import { ReshareSteps } from "@/lib/utils/dkg.ts";
 import type { CopyToClipboardState } from "react-use/lib/useCopyToClipboard";
-import { useOperatorsDKGHealth } from "@/hooks/operator/use-operator-dkg-health.ts";
 
 const VALIDATOR_COUNT_THRESHOLD = 0;
 
@@ -51,11 +53,6 @@ const CeremonySection = ({
   const context = useBulkActionContext();
   const reshareContext = useReshareDkg();
 
-  const { cliVersion } = useOperatorsDKGHealth([
-    ...context.dkgReshareState.operators,
-    ...context.dkgReshareState.newOperators,
-  ]);
-
   const { compounding, effectiveBalanceGwei } = context.dkgReshareState;
 
   const cmd = useChainedQuery({
@@ -69,7 +66,7 @@ const CeremonySection = ({
       context.dkgReshareState.newOperators,
       signatures,
       isReshare,
-      cliVersion,
+      DKG_VERSIONS.NEW,
       compounding,
       effectiveBalanceGwei,
     ]),
@@ -95,7 +92,6 @@ const CeremonySection = ({
           isReshare,
           os: context.dkgReshareState.selectedOs,
           proofsString,
-          version: cliVersion,
           compounding,
           effectiveBalanceGwei,
         }),

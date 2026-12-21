@@ -56,7 +56,10 @@ export const ClusterValidatorsList: FC<ComponentPropsWithoutRef<"div">> = ({
               <FaCircleInfo className="size-3 text-gray-500" />
             </div>
           </Tooltip>,
-          <Tooltip asChild content="Each validator's effective balance according to the beacon chain. Operational runway is calculated from the cluster effective balance reported by the oracles.">
+          <Tooltip
+            asChild
+            content="Each validator's effective balance according to the beacon chain. Operational runway is calculated from the cluster effective balance reported by the oracles."
+          >
             <div className="flex items-center gap-1.5">
               <Text>Effective Balance</Text>
               <FaCircleInfo className="size-3 text-gray-500" />

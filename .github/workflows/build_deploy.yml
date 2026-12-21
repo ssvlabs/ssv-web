@@ -16,25 +16,27 @@ jobs:
       pull-requests: write
     runs-on: ubuntu-latest
 
+    # Hoodi is temporarily removed from PROD_SSV_NETWORKS (app.ssv.network and
+    # preview.app.ssv.network) until the web app supports the Glamsterdam fork.
+    # To restore it, add this entry back after the mainnet one:
     # {
-    #   \"networkId\": 1,
+    #   \"networkId\": 560048,
     #   \"apiVersion\": \"v4\",
-    #   \"apiNetwork\": \"mainnet\",
+    #   \"apiNetwork\": \"hoodi\",
     #   \"api\": \"https://api.ssv.network/api\",
-    #   \"explorerUrl\": \"https://explorer.ssv.network\",
-    #   \"insufficientBalanceUrl\": \"https://coinmarketcap.com/currencies/ssv-network/#Markets\",
-    #   \"googleTagSecret\": \"${{ secrets.PROD_GOOGLE_TAG_SECRET }}\",
-    #   \"distributionContract\": \"${{ secrets.PROD_DISTRIBUTION_CONTRACT_ADDRESS_MAINNET }}\",
-    #   \"tokenAddress\": \"0x9D65fF81a3c488d585bBfb0Bfe3c7707c7917f54\",
-    #   \"setterContractAddress\": \"0xDD9BC35aE942eF0cFa76930954a156B3fF30a4E1\",
-    #   \"getterContractAddress\": \"0xafE830B6Ee262ba11cce5F32fDCd760FFE6a66e4\"
-    # },
+    #   \"explorerUrl\": \"https://explorer.ssv.network/\",
+    #   \"insufficientBalanceUrl\": \"https://faucet.ssv.network\",
+    #   \"googleTagSecret\": \"${{ secrets.STAGE_GOOGLE_TAG_SECRET }}\",
+    #   \"tokenAddress\": \"0x9F5d4Ec84fC4785788aB44F9de973cF34F7A038e\",
+    #   \"setterContractAddress\": \"0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2\",
+    #   \"getterContractAddress\": \"0x1CF2b0faf2137CeEfC308D79b0f5ed5EF8025D64\"
+    # }
     env:
       STAGE_SETTER_CONTRACT_ADDRESS: "0xA1563c18f5d95E82c5BA0512416722EA8243Ae27"
       STAGE_GETTER_CONTRACT_ADDRESS: "0xC3FB0e84883C0634E5B34186880F697a969DF58D"
       PROD_SSV_NETWORKS: >
         [
-          {
+             {
              \"networkId\": 1,
              \"apiVersion\": \"v4\",
              \"apiNetwork\": \"mainnet\",
@@ -42,22 +44,11 @@ jobs:
              \"explorerUrl\": \"https://explorer.ssv.network\",
              \"insufficientBalanceUrl\": \"https://coinmarketcap.com/currencies/ssv-network/#Markets\",
              \"googleTagSecret\": \"${{ secrets.PROD_GOOGLE_TAG_SECRET }}\",
+             \"distributionContract\": \"${{ secrets.PROD_DISTRIBUTION_CONTRACT_ADDRESS_MAINNET }}\",
              \"tokenAddress\": \"0x9D65fF81a3c488d585bBfb0Bfe3c7707c7917f54\",
              \"setterContractAddress\": \"0xDD9BC35aE942eF0cFa76930954a156B3fF30a4E1\",
              \"getterContractAddress\": \"0xafE830B6Ee262ba11cce5F32fDCd760FFE6a66e4\"
-          },
-          {
-            \"networkId\": 560048,
-            \"apiVersion\": \"v4\",
-            \"apiNetwork\": \"hoodi\",  
-            \"api\": \"https://api.hoodi.ssv.network/api\",
-            \"explorerUrl\": \"https://explorer.hoodi.ssv.network/\",
-            \"insufficientBalanceUrl\": \"https://faucet.ssv.network\",
-            \"googleTagSecret\": \"${{ secrets.STAGE_GOOGLE_TAG_SECRET }}\",
-            \"tokenAddress\": \"0x9F5d4Ec84fC4785788aB44F9de973cF34F7A038e\",
-            \"setterContractAddress\": \"0x58410Bef803ECd7E63B23664C586A6DB72DAf59c\",
-            \"getterContractAddress\": \"0x5AdDb3f1529C5ec70D77400499eE4bbF328368fe\"
-           }
+          }
         ]
 
     steps:
@@ -112,6 +103,7 @@ jobs:
         if: github.ref == 'refs/heads/stage'
         run: pnpm check-abi:dev
 
+
       - name: Run stage webapp build
         if: github.ref == 'refs/heads/stage'
         run: >
@@ -144,7 +136,7 @@ jobs:
       # </app.stage.ssv.network>
       # <app.ssv.network>
       - name: Run prod webapp build
-        if: github.ref == 'refs/heads/temporary-hoodi-deploy'
+        if: github.ref == 'refs/heads/main'
         run: >
           GAS_PRICE="${{ env.GAS_PRICE }}"
           GAS_LIMIT="${{ env.GAS_LIMIT }}"
@@ -157,6 +149,8 @@ jobs:
           VITE_IPGEO_API_KEY="${{ secrets.VITE_IPGEO_API_KEY }}"
           VITE_IPREGISTRY_KEY="${{ secrets.VITE_IPREGISTRY_KEY }}"
           VITE_BIGDATACLOUD_KEY="${{ secrets.VITE_BIGDATACLOUD_KEY }}"
+          VITE_SUPABASE_URL="https://tetvioknzhvbjgnaotrk.supabase.co"
+          VITE_SUPABASE_PUBLISHABLE_KEY="sb_publishable_DIupdY-BESliwf5DWppq4Q_MlZUMbNX"
           pnpm build
         env:
           GAS_PRICE: ${{ secrets.GAS_PRICE }}
@@ -169,9 +163,9 @@ jobs:
           VITE_BIGDATACLOUD_KEY: ${{ secrets.VITE_BIGDATACLOUD_KEY }}
 
       - name: Upload files to S3
-        if: github.ref == 'refs/heads/temporary-hoodi-deploy'
+        if: github.ref == 'refs/heads/main'
         run: |
-          aws s3 cp ./build s3://${{ secrets.SSV_WEB_PROD_HOODI_AWS_S3_BUCKET }} --recursive
+          aws s3 cp ./build s3://${{ secrets.SSV_WEB_MAIN_AWS_S3_BUCKET }} --recursive
       # </app.ssv.network>
       # <preview.app.ssv.network>
       - name: Run preview webapp build

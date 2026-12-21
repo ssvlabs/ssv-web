@@ -35,9 +35,7 @@ export const DistributeOffline: FC = () => {
   });
 
   const hasIssuedOperator =
-    (health.hasOutdatedOperators
-      ? health.hasUnhealthyOperators || !health.areAllOperatorsOutdated
-      : health.hasUnhealthyOperators) || health.hasVersionMismatch;
+    health.isError || (health.isSuccess && !health.canUseAddresses);
 
   return (
     <Container
@@ -82,7 +80,6 @@ export const DistributeOffline: FC = () => {
             <UnhealthyOperatorsList
               operators={operators.data ?? []}
               health={health.data ?? []}
-              hasVersionMismatch={health.hasVersionMismatch}
             />
             {!inCluster && (
               <Button
@@ -97,7 +94,7 @@ export const DistributeOffline: FC = () => {
             )}
           </>
         )}
-        {selectedOption === "new" && !hasIssuedOperator && health.isSuccess && (
+        {isNew && health.canUseAddresses && (
           <DockerInstructions operators={operators.data ?? []} />
         )}
         {selectedOption === "existing" && (

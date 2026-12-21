@@ -8,7 +8,11 @@ import { getChainId } from "@wagmi/core";
 import { config } from "@/wagmi/config";
 import { getOSName, isWindows } from "@/lib/utils/os";
 import clsx from "clsx";
-import { isVersionLTE, normalizeVersion } from "@/lib/utils/version";
+import {
+  isVersionGTE,
+  isVersionLTE,
+  normalizeVersion,
+} from "@/lib/utils/version";
 export enum KeysharesValidationErrors {
   OPERATOR_NOT_EXIST_ID,
   OPERATOR_NOT_MATCHING_ID,
@@ -23,9 +27,22 @@ export enum KeysharesValidationErrors {
 
 export const DKG_VERSIONS = {
   OLD: "2.1.0",
-  NEW: "3.0.3",
+  // Image tag the ceremony command tells the initiator to pull. Kept in step
+  // with MIN_VERSION_FOR_ADDRESS so the initiator never runs an older client
+  // than the operators it is talking to.
+  NEW: "3.1.1",
+  // TEMPORARY: an operator's DKG endpoint is only usable once its node runs at
+  // least this version. Below it the address must not reach the user or be
+  // embedded in a ceremony command. Remove once every operator has upgraded.
+  MIN_VERSION_FOR_ADDRESS: "3.1.1",
   COMPOUNDING_MIN: "3.1.0",
 };
+
+// Both routes gate all endpoints before mounting the ceremony UI.
+export const supportsCompounding = isVersionGTE(
+  DKG_VERSIONS.NEW,
+  DKG_VERSIONS.COMPOUNDING_MIN,
+);
 
 export class KeysharesValidationError extends Error {
   constructor(public code: KeysharesValidationErrors) {
@@ -162,7 +179,7 @@ export const generateSSVKeysDockerCMD = ({
   chainId = getChainId(config),
   validatorsCount = 1,
   os = getOSName(),
-  version = DKG_VERSIONS.COMPOUNDING_MIN,
+  version = DKG_VERSIONS.NEW,
   newOperators,
   isReshare,
   signatures,

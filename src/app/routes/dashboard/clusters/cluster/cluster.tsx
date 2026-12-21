@@ -36,6 +36,7 @@ export const Cluster: FC = () => {
   const balance = useClusterBalance(clusterHash!, { watch: true });
 
   const isMigrated = cluster.data?.migrated;
+  const hasNoValidators = cluster.data?.validatorCount === 0;
 
   const operatorsUsability = useOperatorsUsability({
     account: account.address!,
@@ -82,7 +83,10 @@ export const Cluster: FC = () => {
           ))}
         </div>
         <div className="flex flex-1 items-start gap-6 w-full">
-          <Card data-testid="dashboard-cluster-balance-card" className="flex-[1]">
+          <Card
+            data-testid="dashboard-cluster-balance-card"
+            className="flex-[1]"
+          >
             <div className="flex flex-col gap-2 ">
               <div className="flex gap-2 items-center">
                 <Text
@@ -143,6 +147,7 @@ export const Cluster: FC = () => {
                   to={`/switch-wizard/${clusterHash}`}
                   state={{ from }}
                   size="xl"
+                  disabled={hasNoValidators}
                 >
                   Switch to ETH
                 </Button>
@@ -179,6 +184,7 @@ export const Cluster: FC = () => {
                     state={{ from }}
                     size="xl"
                     variant="default"
+                    disabled={hasNoValidators}
                   >
                     Switch to ETH
                   </Button>

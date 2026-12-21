@@ -111,9 +111,9 @@ describe("util:keyshares - generateSSVKeysDockerCMD compounding flag", () => {
     expect(cmd).not.toContain("--amount");
   });
 
-  it("uses bumped DKG image tag v3.1.0 by default", () => {
+  it("uses bumped DKG image tag v3.1.1 by default", () => {
     const cmd = generateSSVKeysDockerCMD(baseParams);
-    expect(cmd).toContain("ssvlabs/ssv-dkg:v3.1.0");
+    expect(cmd).toContain("ssvlabs/ssv-dkg:v3.1.1");
   });
 
   it("scope: --compounding IS added on resign branch when flag is true", () => {
@@ -308,7 +308,7 @@ describe("util:keyshares - generateSSVKeysDockerCMD init branch (old vs new vers
     expect(cmd).not.toContain("--tlsInsecure");
   });
 
-  it("new version (3.1.0): mounts /ssv-dkg/data, includes --tlsInsecure, ./data log paths", () => {
+  it("new version (3.1.1): mounts /ssv-dkg/data, includes --tlsInsecure, ./data log paths", () => {
     const cmd = generateSSVKeysDockerCMD(baseParams);
     expect(cmd).toContain("$(pwd):/ssv-dkg/data");
     expect(cmd).toContain("--logFilePath ./data/debug.log");

@@ -1,3 +1,4 @@
+import { uniqBy } from "lodash-es";
 import ReshareDkg from "@/app/routes/reshare-dkg/reshare-dkg.tsx";
 import { UnhealthyOperatorsList } from "@/components/offline-generation/unhealthy-operators-list.tsx";
 import { Button } from "@/components/ui/button.tsx";
@@ -15,24 +16,19 @@ import { useClusterPageParams } from "@/hooks/cluster/use-cluster-page-params.ts
 
 const Reshare = () => {
   const context = useBulkActionContext();
-  const operators = context.dkgReshareState.newOperators.length
-    ? context.dkgReshareState.newOperators
-    : context.dkgReshareState.operators;
+  // The command includes both sets of endpoints, even when only some IDs change.
+  const { operators: previous, newOperators } = context.dkgReshareState;
+  const operators = uniqBy([...previous, ...newOperators], "id");
   const health = useOperatorsDKGHealth(operators);
-
-  const operatorsHealthy =
-    !health.hasVersionMismatch &&
-    (isContractWallet()
-      ? health.data?.every(
-          ({ isHealthy, isEthClientConnected, isOutdated, isMismatchId }) =>
-            isHealthy && isEthClientConnected && !isOutdated && !isMismatchId,
-        )
-      : health.data?.every(
-          ({ isHealthy, isMismatchId, isOutdated }) =>
-            isHealthy && !isMismatchId && !isOutdated,
-        ));
-
-  const reshareAccepted = operatorsHealthy && Boolean(health.cliVersion);
+  const reshareAccepted =
+    health.canUseAddresses &&
+    newOperators.every((op) =>
+      operators.some(
+        ({ id, dkg_address }) => id === op.id && dkg_address === op.dkg_address,
+      ),
+    ) &&
+    (!isContractWallet() ||
+      health.data?.every(({ isEthClientConnected }) => isEthClientConnected));
 
   const { clusterHash } = useClusterPageParams();
 

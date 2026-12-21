@@ -9,28 +9,32 @@ import type { BadgeVariants } from "@/components/ui/badge";
 import { Badge } from "@/components/ui/badge";
 import type { EnrichedOperatorDKGHealthResponse } from "@/hooks/operator/use-operator-dkg-health";
 
-const withVersion = (text: string, version?: string) =>
-  version ? `${text} (${version})` : text;
+type Props = {
+  operators: OperatorDetailsProps["operator"][];
+  health: EnrichedOperatorDKGHealthResponse[];
+  isMultiSigFlow?: boolean;
+};
 
-export const getBadgeInfo = (
+const getBadgeInfo = (
   healthData: EnrichedOperatorDKGHealthResponse,
-  isMultiSigFlow: boolean | undefined,
-  showVersion: boolean,
+  isMultiSigFlow?: boolean,
 ): { variant: BadgeVariants["variant"]; text: string } => {
-  const versionSuffix = showVersion
-    ? `${healthData.version || `N/A`}`
-    : undefined;
-
   if (healthData.isMismatchId) {
     return {
       variant: "error" as BadgeVariants["variant"],
       text: "ID/IP Mismatch",
     };
   }
-  if (healthData.isOutdated || healthData.isMismatchVersion) {
+  // `isOutdated`: ssv-api couldn't decode the node's answer, taken to mean it
+  // is too old to speak the health-check protocol. TEMPORARY: a node below
+  // `MIN_VERSION_FOR_ADDRESS` gets the same badge, or "DKG Version Unknown" if
+  // it answered without a usable version.
+  if (healthData.isOutdated || healthData.isBelowMinVersionForAddress) {
     return {
       variant: "warning" as BadgeVariants["variant"],
-      text: withVersion("DKG Outdated", versionSuffix),
+      text: healthData.isVersionUnknown
+        ? "DKG Version Unknown"
+        : "DKG Outdated",
     };
   }
   if (isMultiSigFlow) {
@@ -43,7 +47,7 @@ export const getBadgeInfo = (
     if (healthData.isHealthy) {
       return {
         variant: "success" as BadgeVariants["variant"],
-        text: withVersion("DKG Enabled", versionSuffix),
+        text: "DKG Enabled",
       };
     }
     return {
@@ -53,26 +57,13 @@ export const getBadgeInfo = (
   }
 
   return healthData.isHealthy
-    ? { variant: "success", text: withVersion("DKG Enabled", versionSuffix) }
+    ? { variant: "success", text: "DKG Enabled" }
     : { variant: "error", text: "DKG Disabled" };
-};
-type Props = {
-  operators: OperatorDetailsProps["operator"][];
-  health: EnrichedOperatorDKGHealthResponse[];
-  hasVersionMismatch?: boolean;
-  isMultiSigFlow?: boolean;
 };
 
 export const UnhealthyOperatorsList: FC<
   ComponentPropsWithRef<"div"> & Props
-> = ({
-  className,
-  operators,
-  health,
-  hasVersionMismatch = false,
-  isMultiSigFlow,
-  ...props
-}) => {
+> = ({ className, operators, health, isMultiSigFlow, ...props }) => {
   return (
     <div className={cn("flex flex-col gap-2", className)} {...props}>
       <Alert variant="error">
@@ -90,7 +81,6 @@ export const UnhealthyOperatorsList: FC<
           const { variant: badgeVariant, text: badgeText } = getBadgeInfo(
             healthData || ({} as EnrichedOperatorDKGHealthResponse),
             isMultiSigFlow,
-            hasVersionMismatch,
           );
 
           return (

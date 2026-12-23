@@ -255,7 +255,10 @@ export interface ContextInputs {
   isConnected: boolean;
   /** Highest observed chain state, see `mergeObservation`. */
   observation: ChainObservation | undefined;
-  /** The latest chain read failed or returned inconsistent data. */
+  /**
+   * The chain data cannot be used: the latest read returned inconsistent
+   * data, or a read failed and no earlier observation exists.
+   */
   chainReadFailed: boolean;
   /** Host clock in seconds, used only to detect a stalled head. */
   hostNow: number;

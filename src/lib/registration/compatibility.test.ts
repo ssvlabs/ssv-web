@@ -1203,6 +1203,15 @@ class ReferenceModel {
     this.failed = false;
   }
 
+  /**
+   * A read that got no answer: the last good observation stays in use, and
+   * its age alone decides when it no longer counts. Only a session that has
+   * never observed the chain is blocked by it.
+   */
+  readFailed() {
+    if (this.clockChain === undefined) this.failed = true;
+  }
+
   /** "blocked" or "<deployment>|<owner>|<mode>" */
   identity(): string {
     const entry = variantEntry(this.target, this.variant);
@@ -1449,7 +1458,7 @@ describe("registration session", () => {
           });
           break;
         case "chain-failed":
-          ref.failed = true;
+          ref.readFailed();
           state = session.sessionReducer(state, { type: "chain-failed" });
           break;
         case "clock":
@@ -1660,6 +1669,79 @@ describe("registration session", () => {
     });
   const modeOf = (state: Session) =>
     state.result.ok ? state.result.context.mode : state.result.reason;
+
+  it("keeps the context and the account read through failed chain reads, until the last observation is too old", () => {
+    for (const [name, entry] of SESSION_TARGETS) {
+      const seen = observation(ACTIVATION + 800, ACTIVATION);
+      const ready = read(sessionAt(entry, seen), 1, 7);
+      const key = keyOf(ready);
+      const failAt = (state: Session, age: number) =>
+        session.sessionReducer(state, {
+          type: "chain-failed",
+          hostNow: seen.headTimestamp + age,
+        });
+
+      // failed polls within the allowed age change nothing
+      let state = ready;
+      for (const age of [12, 24, 60, MAX_HEAD_AGE]) {
+        state = failAt(state, age);
+        expect(keyOf(state), `${name} ${age}`).toBe(key);
+        expect(session.sessionReady(state)?.nonce, `${name} ${age}`).toBe(7);
+        expect(state.inputs.observation, `${name} ${age}`).toEqual(seen);
+      }
+
+      // once the observation is too old the context is blocked as stalled
+      const stale = failAt(state, MAX_HEAD_AGE + 1);
+      expect(modeOf(stale), name).toBe("stalled-head");
+      expect(session.sessionReady(stale), name).toBeNull();
+
+      // and the next good read brings the same context back
+      const next = observation(ACTIVATION + 800 + 144, ACTIVATION);
+      expect(keyOf(observe(stale, next)), name).toBe(key);
+    }
+  });
+
+  it("blocks on a failed chain read when the chain was never observed, and on inconsistent data even after a good read", () => {
+    for (const [name, entry] of SESSION_TARGETS) {
+      const fresh = session.initialSession({
+        entry,
+        walletChainId: entry.networkId,
+        owner: OWNER_A,
+        isConnected: true,
+        observation: undefined,
+        chainReadFailed: false,
+        hostNow: ACTIVATION + 800,
+      });
+      expect(modeOf(fresh), name).toBe("no-chain-data");
+      const failed = session.sessionReducer(fresh, { type: "chain-failed" });
+      expect(modeOf(failed), name).toBe("chain-data-invalid");
+
+      const seen = observation(ACTIVATION + 800, ACTIVATION);
+      const good = sessionAt(entry, seen);
+      // finality ahead of the head
+      const inconsistent = observe(
+        good,
+        observation(ACTIVATION + 812, ACTIVATION + 824),
+      );
+      expect(modeOf(inconsistent), name).toBe("chain-data-invalid");
+      // a failed read after it does not clear the block
+      expect(
+        modeOf(
+          session.sessionReducer(inconsistent, {
+            type: "chain-failed",
+            hostNow: ACTIVATION + 824,
+          }),
+        ),
+        name,
+      ).toBe("chain-data-invalid");
+      expect(
+        modeOf(
+          observe(inconsistent, observation(ACTIVATION + 824, ACTIVATION)),
+        ),
+        name,
+      ).toBe("pop");
+    }
+  });
 
   it("needs a fresh account read after a lower head, lower finality or another block at a seen height", () => {
     const starts = [

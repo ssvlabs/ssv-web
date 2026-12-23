@@ -25,6 +25,12 @@ import type { AccountReadFailure, AccountReadResult } from "./context-account";
  * each chain, so it never moves back. Likewise an account reply whose nonce
  * is below one already read for the same owner and deployment is lagging and
  * is not used.
+ *
+ * A chain read that fails (the poll gets no answer) does not block the
+ * session by itself: the last good observation stays in use until it is too
+ * old (`MAX_HEAD_AGE_SECONDS`). A read that answers with inconsistent data
+ * does block it, until the next good read. A registration reads the chain
+ * again when it is sent, and that read fails closed.
  */
 
 export type AccountState =
@@ -164,9 +170,14 @@ export const sessionReducer = (
         : next;
     }
     case "chain-failed":
+      // A failed read says nothing new about the chain, so the last good
+      // observation stays in use and only the clock moves: the context is
+      // blocked as "stalled-head" once that observation is too old. Without
+      // any observation there is nothing to go on.
       return withInputs(state, {
         ...state.inputs,
-        chainReadFailed: true,
+        chainReadFailed:
+          state.inputs.chainReadFailed || !state.inputs.observation,
         hostNow: event.hostNow ?? state.inputs.hostNow,
       });
     case "account-requested":

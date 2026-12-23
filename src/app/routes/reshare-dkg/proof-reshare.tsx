@@ -89,7 +89,7 @@ import {
 } from "@/lib/utils/dkg.ts";
 import {
   checkPopDkgOperators,
-  DKG_VERSIONS,
+  DKG_POP_VERSIONS,
   type FurtherCheckResult,
   type PopDkgOperatorIssue,
 } from "@/lib/utils/keyshares.ts";
@@ -114,7 +114,7 @@ import type { Operator } from "@/types/api.ts";
 type Registration = ReturnType<typeof useRegistrationContext>;
 
 type OperatorsCheck =
-  | { ok: true }
+  | { ok: true; version: string }
   | {
       ok: false;
       reason: "health-unavailable" | "health-malformed" | "health-partial";
@@ -143,10 +143,12 @@ const checkCeremonyOperators = (
       issues[Number(row.id)] = "eth-client";
     }
   }
-  return Object.keys(issues).length
+  return Object.keys(issues).length || !check.ok
     ? { ok: false, reason: "operator-issue", issues }
-    : { ok: true };
+    : { ok: true, version: check.version };
 };
+
+const POP_VERSIONS_TEXT = DKG_POP_VERSIONS.join(" or ");
 
 const ISSUE_TEXT: Record<PopDkgOperatorIssue | "eth-client", string> = {
   "no-address": "has no DKG endpoint",
@@ -154,8 +156,9 @@ const ISSUE_TEXT: Record<PopDkgOperatorIssue | "eth-client", string> = {
   unhealthy: "is not reachable",
   outdated: "runs an outdated DKG node",
   "version-missing": "did not report its DKG version",
-  "version-old": `runs a DKG version older than ${DKG_VERSIONS.HOODI_POP}`,
-  "version-other-release": `does not run ${DKG_VERSIONS.HOODI_POP}`,
+  "version-old": `runs a DKG version older than ${DKG_POP_VERSIONS[0]}`,
+  "version-other-release": `does not run a supported ssv-dkg release (${POP_VERSIONS_TEXT})`,
+  "version-mixed": "runs an older ssv-dkg release than the other operators",
   "eth-client": "has no connected Ethereum client",
 };
 
@@ -193,7 +196,7 @@ const NOTICE = {
       ? "We could not check the operators' DKG nodes, so nothing was copied. Try again in a moment."
       : "We could not check the operators' DKG nodes, so you cannot continue yet. Try again in a moment.",
   operators: (issues: Record<number, string>, at?: "copy" | "next") =>
-    `The proof DKG method is unavailable: ${issueList(issues)}. Every operator of the old and the new cluster must run ssv-dkg ${DKG_VERSIONS.HOODI_POP}${at === "copy" ? ", so nothing was copied" : at === "next" ? ", so you cannot continue yet" : ""}.`,
+    `The proof DKG method is unavailable: ${issueList(issues)}. Every operator of the old and the new cluster must run the same ssv-dkg release (${POP_VERSIONS_TEXT})${at === "copy" ? ", so nothing was copied" : at === "next" ? ", so you cannot continue yet" : ""}.`,
   changedDuring: (at: "copy" | "next") =>
     at === "copy"
       ? "The command changed while it was being copied, so nothing was copied. Copy the command shown now."
@@ -518,6 +521,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
           message: signed.message,
           signature: signed.signature,
           signer: signed.signer,
+          dkgVersion: gate.version,
         },
         os,
       );
@@ -526,9 +530,13 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     }
   }
   const shownRef = useRef<string | null>(null);
+  // the release whose image the shown command runs
+  const shownVersionRef = useRef<string | null>(null);
+  const gateVersion = gate?.ok ? gate.version : null;
   useLayoutEffect(() => {
     shownRef.current = command;
-  }, [command]);
+    shownVersionRef.current = command === null ? null : gateVersion;
+  }, [command, gateVersion]);
 
   // ----- checks made when the owner signs or pastes a signature
   const isMounted = useMountedState();
@@ -868,7 +876,8 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         ? checkCeremonyOperators(allOperators, fresh.reply)
         : { ok: false, reason: "health-unavailable" };
       const checked: FurtherCheckResult = {
-        passed: operators.ok,
+        // the operators must still be on the release the shown command runs
+        passed: operators.ok && operators.version === shownVersionRef.current,
         receivedAt: fresh.ok ? fresh.receivedAt : performance.now(),
       };
       // The credentials of a manual entry are asked for last, so nothing takes

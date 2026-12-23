@@ -78,6 +78,7 @@ describe.each(["hoodi", "hoodi-stage"] as const)(
     };
     const init = (effectiveBalanceGwei?: bigint) =>
       dkgInitCommandFor(target, {
+        dkgVersion: "4.0.0-hoodi.0",
         operators: baseParams.operators.map((op) => ({
           ...op,
           public_key: `key${op.id}`,

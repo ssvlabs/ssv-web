@@ -96,6 +96,12 @@ const REGISTRY = {
 } as const;
 type Network = keyof typeof REGISTRY;
 const DKG_POP_IMAGE = "ssvlabs/ssv-dkg:v4.0.0-hoodi.0";
+const DKG_POP_VERSION = "4.0.0-hoodi.0";
+/** The command for operators that all reported the proof release. */
+const commandFor = (
+  signed: Omit<Parameters<DkgModule["ceremonyCommandFor"]>[0], "dkgVersion">,
+  os: Parameters<DkgModule["ceremonyCommandFor"]>[1],
+) => dkg.ceremonyCommandFor({ ...signed, dkgVersion: DKG_POP_VERSION }, os);
 const MAX_UINT64 = 2n ** 64n - 1n;
 const DEFAULT_AMOUNT = 32_000_000_000n;
 const SYSTEMS: OsName[] = ["windows", "mac", "linux"];
@@ -2258,7 +2264,7 @@ describe("ceremony command", () => {
       const signed = await signedFor(id);
       const { c } = signed;
       for (const os of SYSTEMS) {
-        const command = dkg.ceremonyCommandFor(signed, os);
+        const command = commandFor(signed, os);
         const mount = os === "windows" ? "%cd%" : '"$(pwd)"';
         const all = [...new Set([...c.oldIds, ...(c.newIds ?? [])])];
         expect(command).toBe(
@@ -2287,7 +2293,7 @@ describe("ceremony command", () => {
 
   it("never names the other deployment, today's image or a rounded nonce", async () => {
     const signed = await signedFor("resign-stage-4-bulk-above-safe");
-    const command = dkg.ceremonyCommandFor(signed, "linux");
+    const command = commandFor(signed, "linux");
     expect(command).toContain("--nonce 9007199254740993 ");
     expect(command).toContain("--network hoodi-stage ");
     expect(words(command)).not.toMatch(/--network hoodi /);
@@ -2299,10 +2305,7 @@ describe("ceremony command", () => {
     for (const signature of ["", "0x", "0x12", `0x${"zz".repeat(65)}`]) {
       expect(
         refusal(() =>
-          dkg.ceremonyCommandFor(
-            { ...signed, signature: signature as Hex },
-            "mac",
-          ),
+          commandFor({ ...signed, signature: signature as Hex }, "mac"),
         ),
       ).toBe("signature");
     }
@@ -2318,17 +2321,28 @@ describe("ceremony command", () => {
           i === 2 ? { ...o, dkg_address } : o,
         ),
       });
-      expect(
-        refusal(() => dkg.ceremonyCommandFor({ ...signed, request }, "mac")),
-      ).toBe("operator-address");
+      expect(refusal(() => commandFor({ ...signed, request }, "mac"))).toBe(
+        "operator-address",
+      );
     }
     // the command must be the request that was signed
     const other = dkg.buildCeremonyRequest({ ...inputOf(signed.c), nonce: 1n });
     expect(
-      refusal(() =>
-        dkg.ceremonyCommandFor({ ...signed, request: other }, "mac"),
-      ),
+      refusal(() => commandFor({ ...signed, request: other }, "mac")),
     ).toBe("message");
+    // it runs only the image of a reviewed proof release
+    for (const dkgVersion of [
+      "",
+      "3.1.1",
+      "4.0.0",
+      "4.0.0-hoodi.1",
+      `v${DKG_POP_VERSION}`,
+    ]) {
+      expect(
+        refusal(() => dkg.ceremonyCommandFor({ ...signed, dkgVersion }, "mac")),
+        dkgVersion,
+      ).toBe("dkg-version");
+    }
   });
 });
 
@@ -2662,10 +2676,7 @@ describe("copy and Next of the signed command", () => {
     });
     const id = (state.step as { id: number }).id;
     state = dkg.ceremonyReducer(state, { type: "signature", id, signature });
-    const command = dkg.ceremonyCommandFor(
-      { request, message, signature },
-      "mac",
-    );
+    const command = commandFor({ request, message, signature }, "mac");
     return { request, state, id, command, inputs };
   };
   const account = (nonce: number, contextKey = CONTEXT) => ({
@@ -2796,7 +2807,7 @@ describe("copy and Next of the signed command", () => {
     });
     expect(
       refusal(() =>
-        dkg.ceremonyCommandFor(
+        commandFor(
           {
             request: other,
             message: dkg.ceremonySigningMessage(request),
@@ -2997,11 +3008,11 @@ describe("a contract owner's signature of another length", () => {
       expect((state.step as { signature: Hex }).signature).toBe(signature);
       expect((state.step as { signer?: string }).signer).toBe("contract");
       for (const os of SYSTEMS) {
-        const reference = dkg.ceremonyCommandFor(
+        const reference = commandFor(
           { request, message, signature: full, signer: "contract" },
           os,
         );
-        const command = dkg.ceremonyCommandFor(
+        const command = commandFor(
           { request, message, signature, signer: "contract" },
           os,
         );
@@ -3041,19 +3052,13 @@ describe("a contract owner's signature of another length", () => {
       for (const signer of ["eoa", undefined] as const) {
         expect(
           refusal(() =>
-            dkg.ceremonyCommandFor(
-              { request, message, signature, signer },
-              "mac",
-            ),
+            commandFor({ request, message, signature, signer }, "mac"),
           ),
         ).toBe("signature");
       }
     }
     expect(
-      dkg.ceremonyCommandFor(
-        { request, message, signature: own, signer: "eoa" },
-        "mac",
-      ),
+      commandFor({ request, message, signature: own, signer: "eoa" }, "mac"),
     ).toContain(`--signatures ${own.slice(2)} `);
   });
 
@@ -3100,7 +3105,7 @@ describe("a contract owner's signature of another length", () => {
       expect(wallet.asked).toEqual([]);
       expect(
         refusal(() =>
-          dkg.ceremonyCommandFor(
+          commandFor(
             {
               request,
               message,
@@ -3128,7 +3133,7 @@ describe("a contract owner's signature of another length", () => {
     ).resolves.toEqual({ ok: false, reason: "wrong-signer" });
     expect(
       refusal(() =>
-        dkg.ceremonyCommandFor(
+        commandFor(
           { request: other, message, signature, signer: "contract" },
           "mac",
         ),
@@ -3185,10 +3190,7 @@ describe("a copy whose clipboard write takes effect later", () => {
     });
     const id = (state.step as { id: number }).id;
     state = dkg.ceremonyReducer(state, { type: "signature", id, signature });
-    const command = dkg.ceremonyCommandFor(
-      { request, message, signature },
-      "mac",
-    );
+    const command = commandFor({ request, message, signature }, "mac");
     return { state, id, command };
   };
   const account = {
@@ -3820,10 +3822,7 @@ describe("two copy clicks whose writes overlap", () => {
     });
     const id = (state.step as { id: number }).id;
     state = dkg.ceremonyReducer(state, { type: "signature", id, signature });
-    const command = dkg.ceremonyCommandFor(
-      { request, message, signature },
-      "mac",
-    );
+    const command = commandFor({ request, message, signature }, "mac");
     return { state, id, command };
   };
   const deferred = () => {

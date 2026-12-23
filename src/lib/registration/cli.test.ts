@@ -962,6 +962,7 @@ describe("ceremony command", () => {
             const operators = operatorsFor(count, SEED - count - nonce);
             expect(
               k.dkgInitCommandFor(target, {
+                dkgVersion: "4.0.0-hoodi.0",
                 operators,
                 withdrawalAddress: WITHDRAWAL,
                 validatorsCount: 2,
@@ -984,6 +985,7 @@ describe("ceremony command", () => {
         const read = readDkgCommand(
           os,
           k.dkgInitCommandFor(target, {
+            dkgVersion: "4.0.0-hoodi.0",
             operators,
             withdrawalAddress: WITHDRAWAL,
             validatorsCount: 9,
@@ -1024,6 +1026,7 @@ describe("ceremony command", () => {
         const read = readDkgCommand(
           "mac",
           k.dkgInitCommandFor(target, {
+            dkgVersion: "4.0.0-hoodi.0",
             operators,
             withdrawalAddress: WITHDRAWAL,
             validatorsCount: count,
@@ -1037,6 +1040,7 @@ describe("ceremony command", () => {
       expect(
         errorReason(() =>
           k.dkgInitCommandFor(target, {
+            dkgVersion: "4.0.0-hoodi.0",
             operators: OPERATORS.slice(0, 4),
             withdrawalAddress: WITHDRAWAL,
             validatorsCount: count,
@@ -1058,6 +1062,7 @@ describe("ceremony command", () => {
     ) =>
       errorReason(() =>
         k.dkgInitCommandFor(target, {
+          dkgVersion: "4.0.0-hoodi.0",
           operators,
           withdrawalAddress: withdrawalAddress as Address,
           validatorsCount: 1,
@@ -1094,6 +1099,29 @@ describe("ceremony command", () => {
       run([four[0], four[1], four[2], { ...four[3], public_key: "" }]),
     ).toBe("operator-key");
     expect(run(four, "0x1234")).toBe("withdrawal-address");
+    // a proof command runs only the image of a reviewed proof release, the
+    // one the operators reported
+    for (const dkgVersion of [
+      undefined,
+      "",
+      "3.1.1",
+      "4.0.0",
+      "4.0.0-hoodi.1",
+      `v${DKG_POP_VERSION}`,
+    ]) {
+      expect(
+        errorReason(() =>
+          k.dkgInitCommandFor(target, {
+            dkgVersion,
+            operators: four,
+            withdrawalAddress: WITHDRAWAL,
+            validatorsCount: 1,
+            os: "mac",
+          }),
+        ),
+        String(dkgVersion),
+      ).toBe("dkg-version");
+    }
     expect(
       errorReason(() =>
         k.dkgInitCommandFor(
@@ -1123,6 +1151,7 @@ describe("ceremony command", () => {
           const operators = operatorsFor(7, "reversed");
           expect(
             k.dkgInitCommandFor(target, {
+              dkgVersion: "4.0.0-hoodi.0",
               operators,
               withdrawalAddress: WITHDRAWAL,
               validatorsCount: 5,
@@ -1175,15 +1204,70 @@ describe("ceremony operators", () => {
   });
 
   it("accepts operators that all run exactly the pre-release, with or without the v prefix", () => {
-    expect(keyshares.checkPopDkgOperators(four(), allHealthy())).toEqual({
-      ok: true,
-    });
+    const ok = { ok: true, version: DKG_POP_VERSION };
+    expect(keyshares.checkPopDkgOperators(four(), allHealthy())).toEqual(ok);
     const bare = four().map((o) => health(o.id, { version: DKG_POP_VERSION }));
-    expect(keyshares.checkPopDkgOperators(four(), bare)).toEqual({ ok: true });
+    expect(keyshares.checkPopDkgOperators(four(), bare)).toEqual(ok);
     // order of the reply does not matter
     expect(
       keyshares.checkPopDkgOperators(four(), [...allHealthy()].reverse()),
-    ).toEqual({ ok: true });
+    ).toEqual(ok);
+  });
+
+  it("needs every operator on the same reviewed release, and names the ones behind the newest", () => {
+    const next = "4.0.0-hoodi.1";
+    const reviewed = [DKG_POP_VERSION, next];
+    const on = (versions: string[]) =>
+      four().map((o, i) => health(o.id, { version: versions[i] }));
+    // all on the newer reviewed release: that is the release of the ceremony
+    expect(
+      keyshares.checkPopDkgOperators(
+        four(),
+        on([next, `v${next}`, next, next]),
+        reviewed,
+      ),
+    ).toEqual({ ok: true, version: next });
+    // all on the older one
+    expect(
+      keyshares.checkPopDkgOperators(four(), allHealthy(), reviewed),
+    ).toEqual({ ok: true, version: DKG_POP_VERSION });
+    // mixed: a v4 operator refuses an initiator of another version, so no
+    // single image can run this ceremony
+    const [a, , c] = four();
+    expect(
+      keyshares.checkPopDkgOperators(
+        four(),
+        on([DKG_POP_VERSION, next, DKG_POP_VERSION, next]),
+        reviewed,
+      ),
+    ).toEqual({
+      ok: false,
+      reason: "operator-issue",
+      issues: { [a.id]: "version-mixed", [c.id]: "version-mixed" },
+    });
+    // a release that is not reviewed stays refused, also next to reviewed ones
+    expect(
+      keyshares.checkPopDkgOperators(
+        four(),
+        on([next, next, next, "4.0.0-hoodi.2"]),
+        reviewed,
+      ),
+    ).toEqual({
+      ok: false,
+      reason: "operator-issue",
+      issues: { [four()[3].id]: "version-other-release" },
+    });
+    // the app's own list has only the release it was reviewed against
+    expect(keyshares.DKG_POP_VERSIONS).toEqual([DKG_POP_VERSION]);
+    expect(
+      keyshares.checkPopDkgOperators(four(), on([next, next, next, next])),
+    ).toEqual({
+      ok: false,
+      reason: "operator-issue",
+      issues: Object.fromEntries(
+        four().map((o) => [o.id, "version-other-release"]),
+      ),
+    });
   });
 
   it("refuses an operator for each version that is not the pre-release, whatever the image version", () => {
@@ -1317,6 +1401,7 @@ describe("command copy", () => {
     const result = okContext(STAGE_HOODI, "pop");
     const target = targetOf(result, ready(result, 65535));
     const command = keyshares.dkgInitCommandFor(target, {
+      dkgVersion: "4.0.0-hoodi.0",
       operators: OPERATORS.slice(0, 4),
       withdrawalAddress: WITHDRAWAL,
       validatorsCount: 1,
@@ -1566,6 +1651,7 @@ class PageDriver {
     return this.t.tool === "ssv-keys"
       ? keyshares.ssvKeysCommandFor(resolved.target, this.operators, "mac")
       : keyshares.dkgInitCommandFor(resolved.target, {
+          dkgVersion: "4.0.0-hoodi.0",
           operators: this.operators,
           withdrawalAddress: WITHDRAWAL,
           validatorsCount: 3,
@@ -1894,6 +1980,7 @@ describe("copy and Next after their fresh checks", () => {
     const result = okContext(STAGE_HOODI, "pop");
     const target = targetOf(result, ready(result, 65536));
     const command = keyshares.dkgInitCommandFor(target, {
+      dkgVersion: "4.0.0-hoodi.0",
       operators: OPERATORS.slice(0, count),
       withdrawalAddress: WITHDRAWAL,
       validatorsCount: 1,
@@ -2038,6 +2125,7 @@ describe("a further check by the time its click takes effect", () => {
     const result = okContext(STAGE_HOODI, "pop");
     const target = targetOf(result, ready(result, 65536));
     const command = keyshares.dkgInitCommandFor(target, {
+      dkgVersion: "4.0.0-hoodi.0",
       operators: OPERATORS.slice(0, 4),
       withdrawalAddress: WITHDRAWAL,
       validatorsCount: 1,
@@ -2235,6 +2323,7 @@ describe("a copy judged when the browser's write takes effect", () => {
     const commandFor = (os: OsName, ops = operators) =>
       shape.tool === "dkg"
         ? keyshares.dkgInitCommandFor(target, {
+            dkgVersion: "4.0.0-hoodi.0",
             operators: ops,
             withdrawalAddress: WITHDRAWAL,
             validatorsCount: 1,
@@ -2405,6 +2494,9 @@ describe("a copy judged when the browser's write takes effect", () => {
       command,
       tool: shape.tool,
       operators,
+      ...(shape.tool === "dkg" && shape.mode === "pop"
+        ? { dkgVersion: DKG_POP_VERSION }
+        : {}),
     });
     const view = () => copier.view(operators);
     const go = () =>
@@ -2548,6 +2640,18 @@ describe("a copy judged when the browser's write takes effect", () => {
       expect(q.m.writes).toEqual([]);
       expect(q.view().health).toBeNull();
       expect(q.view().copiedKey).toBeNull();
+      // healthy operators on a release other than the one the shown command
+      // runs (or a command that names none): nothing is copied
+      for (const dkgVersion of [undefined, "4.0.0-hoodi.1"]) {
+        const r = page({ tool: "dkg", mode: "pop" }, "item");
+        await Promise.all([
+          r.copier.copy({ ...r.request(), dkgVersion }),
+          pass(20_000),
+        ]);
+        expect(r.m.writes, String(dkgVersion)).toEqual([]);
+        expect(r.m.clipboard).toBe("clipboard-sentinel");
+        expect(r.view().copiedKey).toBeNull();
+      }
     });
   });
 
@@ -3208,7 +3312,7 @@ describe("the DKG health check against the replies the deployment API gives", ()
         byId([40, 41]),
         health().filter((h) => (h as { id: string }).id !== "44"),
       ),
-    ).toEqual({ ok: true });
+    ).toEqual({ ok: true, version: DKG_POP_VERSION });
     expect(
       keyshares.checkPopDkgOperators(byId([40, 41, 44]), health()),
     ).toEqual({

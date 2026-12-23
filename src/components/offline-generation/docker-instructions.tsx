@@ -198,6 +198,8 @@ interface DockerInstructionsProps {
   /** Null while the account is read; `pending` is shown in its place. */
   target: OfflineCommandTarget | null;
   pending: ReactNode;
+  /** For a proof ceremony: the release every operator reported. */
+  dkgVersion?: string;
 }
 
 export const DockerInstructions: FC<DockerInstructionsProps> = ({
@@ -205,6 +207,7 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
   offline,
   target,
   pending,
+  dkgVersion,
 }) => {
   const navigate = useNavigate();
 
@@ -225,6 +228,7 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
           validatorsCount: validators,
           os: dkgCeremonyState.selectedOs,
           effectiveBalanceGwei: isCompounding ? effectiveBalance : undefined,
+          dkgVersion,
         }),
       };
     } catch (error) {
@@ -258,7 +262,16 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
     if (target.kind !== "pop") return go();
     setCheckingNext(true);
     await offline
-      .next({ target, command: built.command, tool: "dkg", operators }, go)
+      .next(
+        {
+          target,
+          command: built.command,
+          tool: "dkg",
+          operators,
+          dkgVersion,
+        },
+        go,
+      )
       .finally(() => setCheckingNext(false));
   });
 
@@ -277,6 +290,7 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
             command: built.command,
             tool: "dkg",
             operators,
+            dkgVersion,
           });
         }
       }}

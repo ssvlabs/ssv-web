@@ -37,6 +37,8 @@ const popBadgeInfo = (
       return { variant: "warning", text: "DKG Version Unknown" };
     case "version-other-release":
       return { variant: "warning", text: "DKG Version Not Supported" };
+    case "version-mixed":
+      return { variant: "warning", text: "DKG Version Differs" };
   }
 };
 

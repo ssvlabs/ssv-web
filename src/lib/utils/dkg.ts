@@ -26,6 +26,8 @@ import {
 import type { AccountReadResult } from "@/lib/registration/context-account";
 import {
   DKG_VERSIONS,
+  dkgPopImage,
+  isDkgPopVersion,
   isFurtherCheckCurrent,
   type FurtherCheckResult,
 } from "@/lib/utils/keyshares";
@@ -398,7 +400,8 @@ export type CeremonyRequestError = Error & {
     | "proof-format"
     | "signature"
     | "operator-address"
-    | "message";
+    | "message"
+    | "dkg-version";
 };
 
 const refuseCeremony = (
@@ -851,9 +854,6 @@ export const checkCeremonySignature = async (
     : { ok: false, reason: "wrong-signer" };
 };
 
-/** The pre-release image every proof ceremony runs. */
-export const DKG_POP_IMAGE = `ssvlabs/ssv-dkg:v${DKG_VERSIONS.HOODI_POP}`;
-
 /**
  * The resign or reshare command for a signed request. It is given out only
  * for the request that was signed (the same message), with a well-formed
@@ -861,6 +861,8 @@ export const DKG_POP_IMAGE = `ssvlabs/ssv-dkg:v${DKG_VERSIONS.HOODI_POP}`;
  * signature of any length the request can carry; an account's unless the
  * signer is given as a contract) and usable endpoints for every operator it
  * names. The signature goes to the tool as the same bytes, in plain hex.
+ * It runs the initiator image of `dkgVersion`, the reviewed proof release
+ * every operator reported: a v4 operator refuses any other initiator version.
  */
 export const ceremonyCommandFor = (
   {
@@ -868,11 +870,13 @@ export const ceremonyCommandFor = (
     message,
     signature,
     signer,
+    dkgVersion,
   }: {
     request: CeremonyRequest;
     message: string;
     signature: Hex;
     signer?: "eoa" | "contract";
+    dkgVersion: string;
   },
   os: ReturnType<typeof getOSName>,
 ) => {
@@ -886,6 +890,13 @@ export const ceremonyCommandFor = (
   if (ceremonySigningMessage(request) !== message) {
     refuseCeremony("message", "The command is not for the signed request");
   }
+  if (!isDkgPopVersion(dkgVersion)) {
+    refuseCeremony(
+      "dkg-version",
+      "The DKG version is not a reviewed proof release",
+    );
+  }
+  const image = dkgPopImage(dkgVersion);
   const all = new Map<number, CeremonyOperator>();
   for (const operator of [
     ...request.operators,
@@ -915,7 +926,7 @@ export const ceremonyCommandFor = (
     operators.map((o) => o.id).join(",");
   const mount = os === "windows" ? "%cd%" : '"$(pwd)"';
   return [
-    `docker pull ${DKG_POP_IMAGE} && docker run --rm -v ${mount}:/ssv-dkg/data -it "${DKG_POP_IMAGE}" ${request.kind}`,
+    `docker pull ${image} && docker run --rm -v ${mount}:/ssv-dkg/data -it "${image}" ${request.kind}`,
     `--operatorIDs ${ids(request.operators)}`,
     ...(request.newOperators
       ? [`--newOperatorIDs ${ids(request.newOperators)}`]

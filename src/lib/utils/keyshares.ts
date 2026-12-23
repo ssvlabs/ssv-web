@@ -48,10 +48,34 @@ export const DKG_VERSIONS = {
   // embedded in a ceremony command. Remove once every operator has upgraded.
   MIN_VERSION_FOR_ADDRESS: "3.1.1",
   COMPOUNDING_MIN: "3.1.0",
-  // The Hoodi pre-release that makes one share proof per operator. Used only
-  // for Hoodi registrations with share proofs; every operator of such a
-  // ceremony must run exactly this version.
+  // The Hoodi pre-release that makes one share proof per operator: the first
+  // entry of DKG_POP_VERSIONS, and the version the texts name.
   HOODI_POP: "4.0.0-hoodi.0",
+};
+
+/**
+ * The reviewed ssv-dkg releases that make share proofs, oldest first. A proof
+ * ceremony (init, resign, reshare) needs every operator on the same one of
+ * these, and its command runs the initiator image of that same version: a v4
+ * operator refuses an initiator of any other version.
+ *
+ * Add a release here only after checking that the commands this app builds
+ * and the keyshares it reads are the ones that release expects.
+ */
+export const DKG_POP_VERSIONS: readonly string[] = Object.freeze([
+  DKG_VERSIONS.HOODI_POP,
+]);
+
+/** Whether the version is one of the reviewed proof releases. */
+export const isDkgPopVersion = (version: unknown): version is string =>
+  typeof version === "string" && DKG_POP_VERSIONS.includes(version);
+
+/** The initiator image of a reviewed proof release. */
+export const dkgPopImage = (version: string) => {
+  if (!isDkgPopVersion(version)) {
+    refuse("dkg-version", "The DKG version is not a reviewed proof release");
+  }
+  return `ssvlabs/ssv-dkg:v${version}`;
 };
 
 export const SSV_KEYS_VERSIONS = {
@@ -372,7 +396,8 @@ export type OfflineCommandError = Error & {
     | "operator-address"
     | "effective-balance"
     | "withdrawal-address"
-    | "validators-count";
+    | "validators-count"
+    | "dkg-version";
 };
 
 const refuse = (
@@ -484,6 +509,7 @@ export const dkgInitCommandFor = (
     os,
     outdated = false,
     effectiveBalanceGwei,
+    dkgVersion,
   }: {
     operators: Operator[];
     withdrawalAddress: Address;
@@ -492,6 +518,11 @@ export const dkgInitCommandFor = (
     outdated?: boolean;
     /** A balance selects 0x02 credentials, including at the 32 ETH minimum. */
     effectiveBalanceGwei?: bigint;
+    /**
+     * For a proof target: the reviewed release every operator reported
+     * (`checkPopDkgOperators`). The command runs its initiator image.
+     */
+    dkgVersion?: string;
   },
 ) => {
   const compounding = effectiveBalanceGwei !== undefined;
@@ -525,6 +556,9 @@ export const dkgInitCommandFor = (
   }
   checkProofTarget(target);
   checkProofOperators(operators);
+  if (!isDkgPopVersion(dkgVersion)) {
+    refuse("dkg-version", "The DKG version is not a reviewed proof release");
+  }
   for (const { dkg_address } of operators) {
     if (
       typeof dkg_address !== "string" ||
@@ -557,7 +591,7 @@ export const dkgInitCommandFor = (
     os,
     compounding,
     effectiveBalanceGwei,
-    version: DKG_VERSIONS.HOODI_POP,
+    version: dkgVersion,
   });
 };
 
@@ -568,10 +602,12 @@ export type PopDkgOperatorIssue =
   | "outdated"
   | "version-missing"
   | "version-old"
-  | "version-other-release";
+  | "version-other-release"
+  | "version-mixed";
 
 export type PopDkgOperatorsCheck =
-  | { ok: true }
+  /** `version`: the reviewed release every operator reported. */
+  | { ok: true; version: string }
   | { ok: false; reason: "health-unavailable" }
   | { ok: false; reason: "health-malformed" }
   | { ok: false; reason: "health-partial" }
@@ -603,14 +639,17 @@ const isHealthReply = (value: unknown): value is HealthReply => {
   );
 };
 
-const versionIssue = (version: unknown): PopDkgOperatorIssue | null => {
+const versionIssue = (
+  version: unknown,
+  reviewed: readonly string[],
+): PopDkgOperatorIssue | null => {
   if (typeof version !== "string" || version === "") return "version-missing";
   const bare = version.replace(/^v/, "");
-  if (bare === DKG_VERSIONS.HOODI_POP) return null;
+  if (reviewed.includes(bare)) return null;
   const triple = /^([0-9]+)\.([0-9]+)\.([0-9]+)/.exec(bare);
   if (triple) {
     const [major, minor, patch] = triple.slice(1).map(Number);
-    const [x, y, z] = DKG_VERSIONS.HOODI_POP.split(/[.-]/).map(Number);
+    const [x, y, z] = reviewed[0].split(/[.-]/).map(Number);
     const older = major !== x ? major < x : minor !== y ? minor < y : patch < z;
     if (older) return "version-old";
   }
@@ -620,11 +659,15 @@ const versionIssue = (version: unknown): PopDkgOperatorIssue | null => {
 /**
  * Whether every selected operator can join a proof ceremony: a complete,
  * well-formed health reply for exactly the selection, and each operator
- * healthy, with its own ID, an endpoint and exactly the pre-release.
+ * healthy, with its own ID, an endpoint and a reviewed proof release, the
+ * same one on all of them. When they report different reviewed releases, the
+ * operators behind the newest of those are the ones named.
  */
 export const checkPopDkgOperators = (
   operators: Operator[],
   health: unknown,
+  /** The reviewed proof releases, oldest first. */
+  reviewed: readonly string[] = DKG_POP_VERSIONS,
 ): PopDkgOperatorsCheck => {
   if (health === undefined || health === null) {
     return { ok: false, reason: "health-unavailable" };
@@ -654,12 +697,25 @@ export const checkPopDkgOperators = (
           ? "unhealthy"
           : reply.isOutdated
             ? "outdated"
-            : versionIssue(reply.version);
+            : versionIssue(reply.version, reviewed);
     if (issue) issues[operator.id] = issue;
+  }
+  if (Object.keys(issues).length) {
+    return { ok: false, reason: "operator-issue", issues };
+  }
+  const versionOf = (operator: Operator) =>
+    (byId.get(String(operator.id))!.version as string).replace(/^v/, "");
+  const newest = Math.max(
+    ...operators.map((o) => reviewed.indexOf(versionOf(o))),
+  );
+  const version = reviewed[newest];
+  if (version === undefined) return { ok: false, reason: "health-partial" };
+  for (const operator of operators) {
+    if (versionOf(operator) !== version) issues[operator.id] = "version-mixed";
   }
   return Object.keys(issues).length
     ? { ok: false, reason: "operator-issue", issues }
-    : { ok: true };
+    : { ok: true, version };
 };
 
 /** Identity of a shown command: a copy counts only while this is unchanged. */
@@ -1253,6 +1309,8 @@ export type OfflineCopyRequest = {
   tool: "ssv-keys" | "dkg";
   /** The operators the command names. */
   operators: Operator[];
+  /** For a proof ceremony: the release whose image the command runs. */
+  dkgVersion?: string;
 };
 
 export type OfflineCopier = {
@@ -1338,14 +1396,21 @@ export const createOfflineCopier = (
     return { read, result };
   };
 
-  const readHealth = async (operators: Operator[]) => {
+  const readHealth = async (
+    operators: Operator[],
+    dkgVersion: string | undefined,
+  ) => {
     const fresh = await sources
       .readHealth(operators)
       .catch((): OfflineHealthRead => ({ ok: false }));
     const now = performance.now();
+    // the operators must still be on the release the shown command runs
+    const check = fresh.ok
+      ? checkPopDkgOperators(operators, fresh.reply)
+      : null;
     return fresh.ok
       ? {
-          passed: checkPopDkgOperators(operators, fresh.reply).ok,
+          passed: check !== null && check.ok && check.version === dkgVersion,
           receivedAt: Math.min(fresh.receivedAt ?? now, now),
           reached: true,
         }
@@ -1355,7 +1420,7 @@ export const createOfflineCopier = (
   /** The checks for one click, and a decision that can be made again. */
   const decideClick = async (
     effect: "copy" | "next",
-    { target, command, tool, operators }: OfflineCopyRequest,
+    { target, command, tool, operators, dkgVersion }: OfflineCopyRequest,
   ) => {
     const own = await readAccount(target);
     const decide = (ready: boolean | FurtherCheckResult) =>
@@ -1381,7 +1446,7 @@ export const createOfflineCopier = (
         healthReached: true,
       };
     }
-    const checked = await readHealth(operators);
+    const checked = await readHealth(operators, dkgVersion);
     return {
       decision: decide(checked),
       atEffect: () => decide(checked),

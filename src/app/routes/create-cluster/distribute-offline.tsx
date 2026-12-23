@@ -291,8 +291,8 @@ const ContextDistributeOffline: FC = () => {
     readHealth: health.readFresh,
   });
   const isPop = offline.kind === "pop";
-  // A proof ceremony needs every operator on exactly the pre-release, and a
-  // complete health reply for the selection.
+  // A proof ceremony needs every operator on the same reviewed proof release,
+  // and a complete health reply for the selection.
   const popCheck = isPop
     ? checkPopDkgOperators(
         operators.data ?? [],
@@ -392,6 +392,7 @@ const ContextDistributeOffline: FC = () => {
       <DockerInstructions
         operators={shownOperators}
         offline={offline}
+        dkgVersion={popCheck?.ok ? popCheck.version : undefined}
         target={held ? null : dkgTarget}
         pending={
           !held ? (

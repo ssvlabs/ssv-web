@@ -208,10 +208,53 @@ export const OfflineCommandNotice: FC<{ state: OfflineCommandState }> = ({
       </Alert>
     );
   }
+  if (resolved.reason === "no-chain-data") {
+    return (
+      <Text variant="body-2-medium">
+        Reading the network&apos;s latest block before the command can be shown…
+      </Text>
+    );
+  }
+  if (resolved.reason === "stalled-head") {
+    return (
+      <Alert variant="warning">
+        <AlertDescription>
+          The latest block of the network looks too old to tell which command
+          the network accepts now. The command is shown once the network&apos;s
+          blocks are current. If this does not pass, check that this
+          device&apos;s clock is right.
+        </AlertDescription>
+      </Alert>
+    );
+  }
+  if (
+    resolved.reason === "chain-data-invalid" ||
+    resolved.reason === "chain-data-other-chain"
+  ) {
+    return (
+      <Alert variant="warning">
+        <AlertDescription>
+          The network&apos;s latest blocks could not be read, so the command
+          cannot be shown now. This page keeps trying. If this does not pass,
+          check your wallet&apos;s connection to the network.
+        </AlertDescription>
+      </Alert>
+    );
+  }
+  if (resolved.reason === "disconnected" || resolved.reason === "wrong-chain") {
+    return (
+      <Alert variant="error">
+        <AlertDescription>
+          Connect your wallet to the network of this app to get the command.
+        </AlertDescription>
+      </Alert>
+    );
+  }
   return (
     <Alert variant="error">
       <AlertDescription>
-        Connect your wallet to the network of this app to get the command.
+        This network&apos;s details could not be confirmed, so the command is
+        not available now.
       </AlertDescription>
     </Alert>
   );

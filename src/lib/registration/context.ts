@@ -89,6 +89,11 @@ export const MAX_HEAD_AGE_SECONDS = 120;
  * Reviewed Hoodi deployments, from the deployment workflow and the node
  * configuration. The API is pinned by digest so that the stage endpoint does
  * not appear in the shipped code.
+ *
+ * These repeat what `.github/workflows/build_deploy.yml` builds each network
+ * entry from. A redeployed contract or a moved API has to be changed there
+ * and here together, or every flow on that deployment is blocked; the
+ * "registration deployment" tests, which CI runs, compare the two.
  */
 export const REVIEWED_DEPLOYMENTS: readonly ReviewedDeployment[] =
   Object.freeze([

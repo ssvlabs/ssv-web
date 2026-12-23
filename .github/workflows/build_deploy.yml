@@ -17,6 +17,10 @@ jobs:
     runs-on: ubuntu-latest
 
     env:
+      # The Hoodi deployments (registry, views and API) are also pinned in
+      # REVIEWED_DEPLOYMENTS in src/lib/registration/context.ts. Change both
+      # together: the app refuses a Hoodi build whose addresses or API differ
+      # from that list, and the "Run tests" step fails when they do.
       STAGE_SETTER_CONTRACT_ADDRESS: "0xA1563c18f5d95E82c5BA0512416722EA8243Ae27"
       STAGE_GETTER_CONTRACT_ADDRESS: "0xC3FB0e84883C0634E5B34186880F697a969DF58D"
       PROD_SSV_NETWORKS: >
@@ -74,8 +78,11 @@ jobs:
       - name: Run lint
         run: pnpm lint
 
-      # - name: Run tests
-      #   run: pnpm run test:run
+      # The tests need a network config to load the app's modules. They read
+      # the stage and production configs to check from this file itself.
+      - name: Run tests
+        run: |
+          VITE_SSV_NETWORKS="${{ env.PROD_SSV_NETWORKS }}" pnpm run test:run
 
       # - name: Run semantic-release
       #   if: github.event_name == 'push' && (github.ref == 'refs/heads/stage' || github.ref == 'refs/heads/main')

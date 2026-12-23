@@ -4,9 +4,6 @@
  * wallet and the operators are stand-ins; the page, its handlers, the form
  * and the lookup are the real ones.
  */
-import Module, { createRequire } from "node:module";
-import { pathToFileURL } from "node:url";
-import { populateGlobal } from "vitest/environments";
 import {
   afterAll,
   afterEach,
@@ -18,6 +15,7 @@ import {
   vi,
 } from "vitest";
 import { createClusterHash } from "@/lib/utils/cluster";
+import { installDom } from "@/test/dom";
 
 const owner = "0x1111111111111111111111111111111111111111";
 const address = "0x4444444444444444444444444444444444444444";
@@ -117,52 +115,6 @@ vi.mock("@/components/ui/container.tsx", () => ({
   Container: ({ children }: { children: unknown }) => children,
 }));
 
-/** jsdom, whose ES modules older Node versions do not `require`. */
-const loadDom = async () => {
-  const require = createRequire(import.meta.url);
-  const loader = Module as unknown as {
-    _load: (request: string, ...rest: unknown[]) => unknown;
-    _resolveFilename: (request: string, parent: unknown) => string;
-  };
-  const load = loader._load;
-  const modules = new Map<string, unknown>();
-  loader._load = (request, ...rest) => {
-    try {
-      return load(request, ...rest);
-    } catch (error) {
-      const { code, file: known } = error as { code?: string; file?: string };
-      // a module already named by the failed `require` inside this one
-      if (code !== "ERR_REQUIRE_ESM" || known) throw error;
-      const file = loader._resolveFilename(request, rest[0]);
-      if (modules.has(file)) return modules.get(file);
-      throw Object.assign(error as Error, { file });
-    }
-  };
-  try {
-    for (;;) {
-      try {
-        const { JSDOM } = require("jsdom") as {
-          JSDOM: new (html: string, options: object) => { window: Window };
-        };
-        return new JSDOM("<!doctype html>", {
-          url: "http://localhost/",
-          pretendToBeVisual: true,
-        }).window;
-      } catch (error) {
-        const { file } = error as { file?: string };
-        if (!file || modules.has(file)) throw error;
-        modules.set(file, await import(pathToFileURL(file).href));
-        // start again without the modules left half loaded
-        for (const key of Object.keys(require.cache)) {
-          if (/[\\/]jsdom[\\/]lib[\\/]/.test(key)) delete require.cache[key];
-        }
-      }
-    }
-  } finally {
-    loader._load = load;
-  }
-};
-
 const loadPage = async () => {
   vi.resetModules();
   const { createElement, StrictMode } = await import("react");
@@ -238,31 +190,12 @@ const ENDS: [string, () => void][] = [
 describe("signing with credentials entered by hand", () => {
   let page: Awaited<ReturnType<typeof loadPage>>;
   let restore: () => void;
-  const writes: string[] = [];
+  let writes: string[] = [];
 
   beforeAll(async () => {
-    vi.unstubAllGlobals();
-    const { originals, keys } = populateGlobal(globalThis, await loadDom(), {
-      bindFunctions: true,
-    });
-    restore = () => {
-      keys.forEach((key) => delete globalThis[key as never]);
-      originals.forEach((value, key) => {
-        Object.defineProperty(globalThis, key, { value, configurable: true });
-      });
-    };
-    vi.stubGlobal(
-      "ResizeObserver",
-      class {
-        observe() {}
-        unobserve() {}
-        disconnect() {}
-      },
-    );
-    Object.defineProperty(navigator, "clipboard", {
-      value: { writeText: async (text: string) => void writes.push(text) },
-      configurable: true,
-    });
+    const dom = await installDom();
+    restore = dom.restore;
+    writes = dom.clipboardWrites;
     page = await loadPage();
   }, 30_000);
 

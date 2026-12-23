@@ -221,7 +221,7 @@ export const generateSSVKeysDockerCMD = ({
     (chainId === 1 ? "mainnet" : getChainName(chainId)?.toLowerCase());
   const sortedOperators = sortOperators(operators);
   const operatorIds = sortedOperators.map((op) => op.id).join(",");
-  const dynamicFullPath = os === "windows" ? "%cd%" : "$(pwd)";
+  const dynamicFullPath = os === "windows" ? "%cd%" : '"$(pwd)"';
 
   const compoundingFlags = clsx([
     "--compounding",

@@ -356,7 +356,7 @@ describe("util:keyshares - generateSSVKeysDockerCMD init branch (old vs new vers
       ...baseParams,
       version: "2.1.0",
     });
-    expect(cmd).toContain("$(pwd):/data ");
+    expect(cmd).toContain('"$(pwd)":/data ');
     expect(cmd).not.toContain("/ssv-dkg/data");
     expect(cmd).toContain("--logFilePath /data/debug.log");
     expect(cmd).toContain("--outputPath /data");
@@ -365,7 +365,7 @@ describe("util:keyshares - generateSSVKeysDockerCMD init branch (old vs new vers
 
   it("new version (3.1.1): mounts /ssv-dkg/data, includes --tlsInsecure, ./data log paths", () => {
     const cmd = generateSSVKeysDockerCMD(baseParams);
-    expect(cmd).toContain("$(pwd):/ssv-dkg/data");
+    expect(cmd).toContain('"$(pwd)":/ssv-dkg/data');
     expect(cmd).toContain("--logFilePath ./data/debug.log");
     expect(cmd).toContain("--outputPath ./data");
     expect(cmd).toContain("--tlsInsecure");

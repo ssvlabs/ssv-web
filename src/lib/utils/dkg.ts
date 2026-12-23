@@ -913,7 +913,7 @@ export const ceremonyCommandFor = (
   );
   const ids = (operators: readonly CeremonyOperator[]) =>
     operators.map((o) => o.id).join(",");
-  const mount = os === "windows" ? "%cd%" : "$(pwd)";
+  const mount = os === "windows" ? "%cd%" : '"$(pwd)"';
   return [
     `docker pull ${DKG_POP_IMAGE} && docker run --rm -v ${mount}:/ssv-dkg/data -it "${DKG_POP_IMAGE}" ${request.kind}`,
     `--operatorIDs ${ids(request.operators)}`,

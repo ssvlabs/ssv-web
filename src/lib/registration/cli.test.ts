@@ -297,7 +297,7 @@ const legacyDkg = (
   nonce: number,
   validators: number,
 ) => {
-  const dir = os === "windows" ? "%cd%" : "$(pwd)";
+  const dir = os === "windows" ? "%cd%" : '"$(pwd)"';
   const ids = sortedPairs(operators)
     .map((o) => o.id)
     .join(",");
@@ -317,7 +317,7 @@ const popDkg = (
   nonce: number,
   validators: number,
 ) => {
-  const dir = os === "windows" ? "%cd%" : "$(pwd)";
+  const dir = os === "windows" ? "%cd%" : '"$(pwd)"';
   const ids = sortedPairs(operators)
     .map((o) => o.id)
     .join(",");
@@ -370,6 +370,11 @@ const posixWords = (line: string) => {
         let j = i + 1;
         while (line[j] !== '"') {
           if (j >= line.length) throw new Error("unclosed double quote");
+          if (line.startsWith("$(pwd)", j)) {
+            word += "<cwd>";
+            j += "$(pwd)".length;
+            continue;
+          }
           if (line[j] === "\\" && ['"', "\\", "$", "`"].includes(line[j + 1]))
             j += 1;
           word += line[j];

@@ -1520,7 +1520,7 @@ describe("today's request", () => {
         })),
       );
     expect(resign).toBe(
-      `docker pull ssvlabs/ssv-dkg:v3.1.1 && docker run --rm -v $(pwd):/ssv-dkg/data -it "ssvlabs/ssv-dkg:v3.1.1" resign --withdrawAddress 0x4444444444444444444444444444444444444444 --owner 0x1111111111111111111111111111111111111111 --nonce 7 --network hoodi --operatorIDs 11,25,37,42 --operatorsInfo '${info([11, 25, 37, 42])}' --proofsFilePath ./data/proofs.json --signatures abcd --outputPath ./data --logLevel info --logFormat json --logLevelFormat capitalColor --logFilePath ./data/debug.log --tlsInsecure`,
+      `docker pull ssvlabs/ssv-dkg:v3.1.1 && docker run --rm -v "$(pwd)":/ssv-dkg/data -it "ssvlabs/ssv-dkg:v3.1.1" resign --withdrawAddress 0x4444444444444444444444444444444444444444 --owner 0x1111111111111111111111111111111111111111 --nonce 7 --network hoodi --operatorIDs 11,25,37,42 --operatorsInfo '${info([11, 25, 37, 42])}' --proofsFilePath ./data/proofs.json --signatures abcd --outputPath ./data --logLevel info --logFormat json --logLevelFormat capitalColor --logFilePath ./data/debug.log --tlsInsecure`,
     );
     const reshare = cmd({
       operators: ops,
@@ -2259,7 +2259,7 @@ describe("ceremony command", () => {
       const { c } = signed;
       for (const os of SYSTEMS) {
         const command = dkg.ceremonyCommandFor(signed, os);
-        const mount = os === "windows" ? "%cd%" : "$(pwd)";
+        const mount = os === "windows" ? "%cd%" : '"$(pwd)"';
         const all = [...new Set([...c.oldIds, ...(c.newIds ?? [])])];
         expect(command).toBe(
           [

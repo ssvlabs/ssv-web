@@ -24,8 +24,8 @@ type OperatorVersions = { version?: string | null }[] | undefined;
 export type Withdrawal = NonNullable<
   ReturnType<typeof parseCeremonyWithdrawal>
 >;
-export type WithdrawalQuery = UseQueryResult<
-  Awaited<ReturnType<typeof getSharedWithdrawal>>
+export type WithdrawalQuery<Extra = never> = UseQueryResult<
+  Awaited<ReturnType<typeof getSharedWithdrawal>> | Extra
 >;
 
 export const sameWithdrawal = (a: Withdrawal | null, b: Withdrawal) =>
@@ -55,6 +55,17 @@ export const getSharedWithdrawal = async (
   return shared;
 };
 
+/** Every read is new: nothing kept from before is taken for an answer. */
+export const withdrawalQuerySettings = {
+  retry: false,
+  staleTime: 0,
+  gcTime: 0,
+  refetchOnWindowFocus: false,
+  refetchOnReconnect: true,
+  // Let an offline click fail instead of resuming it later on reconnect.
+  networkMode: "always",
+} as const;
+
 export const withdrawalQuery = (
   publicKeys: string[],
   scope: QueryKey = ["legacy-withdraw-credentials"],
@@ -64,23 +75,17 @@ export const withdrawalQuery = (
     queryKey: [...scope, publicKeys],
     queryFn: ({ signal }) => getSharedWithdrawal(publicKeys, signal),
     enabled: enabled && publicKeys.length > 0,
-    retry: false,
-    staleTime: 0,
-    gcTime: 0,
-    refetchOnWindowFocus: false,
-    refetchOnReconnect: true,
-    // Let an offline click fail instead of resuming it later on reconnect.
-    networkMode: "always",
+    ...withdrawalQuerySettings,
   });
 
 // Keep the form and prepared request stable during a refetch. A failed
 // refetch can retain old data, so only a successful result identifies inputs.
-export const withdrawalForInputs = (query: WithdrawalQuery) =>
-  query.isSuccess && query.data !== "mixed" ? query.data : null;
+export const withdrawalForInputs = (query: WithdrawalQuery<"empty">) =>
+  query.isSuccess && typeof query.data === "object" ? query.data : null;
 
 export const confirmWithdrawal = async (
   shown: Withdrawal | null,
-  query: WithdrawalQuery,
+  query: WithdrawalQuery<"empty">,
 ) => {
   if (!shown || query.fetchStatus !== "idle") return false;
   // Cancellation must also stop the click, even if the cache rolls back.

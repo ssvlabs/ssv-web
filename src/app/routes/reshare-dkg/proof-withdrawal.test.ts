@@ -1,6 +1,9 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getValidatorsWithdrawCredentials } from "@/api/validators";
+import {
+  getAllValidators,
+  getValidatorsWithdrawCredentials,
+} from "@/api/validators";
 import {
   confirmWithdrawal,
   withdrawalErrors,
@@ -9,16 +12,20 @@ import {
 import { ceremonyReducer, initialCeremonyState } from "@/lib/utils/dkg";
 import {
   checkProofWithdrawal,
+  confirmEmptyWithdrawal,
+  isEmptyWithdrawal,
   proofWithdrawalKey,
   proofWithdrawalQuery,
 } from "./proof-withdrawal";
 
 vi.mock("@/api/validators", () => ({
+  getAllValidators: vi.fn(),
   getValidatorsWithdrawCredentials: vi.fn(),
 }));
 vi.mock("@/hooks/use-reshare-dkg", () => ({}));
 
 const lookup = vi.mocked(getValidatorsWithdrawCredentials);
+const members = vi.mocked(getAllValidators);
 const address = "0xABaBaBaBABabABabAbAbABAbABabababaBaBABaB";
 const regular = `0x01${"00".repeat(11)}${"ab".repeat(20)}` as const;
 const compound = `0x02${regular.slice(4)}` as const;
@@ -179,4 +186,134 @@ describe("proof resign and reshare withdrawal credentials", () => {
       expect(lookup.mock.calls).toEqual([[["only"]]]);
     },
   );
+});
+
+describe("the lookup where a manual entry may be offered", () => {
+  const publicKey = `0x${"ab".repeat(48)}`;
+  const scope = { key: "scope", clusterHash: "0xc1", publicKey };
+  const stage = { mode: "pop", deployment: "hoodi-stage" } as const;
+  const options = proofWithdrawalQuery(stage, [publicKey], scope);
+  const reply = (value: unknown) => value as { withdraw_credentials: "0x" };
+  const empty = reply({ withdraw_credentials: "" });
+  const cluster = (...data: string[]) => ({ type: "validators", data });
+  // subscribed, as on the page: only a mounted read may count
+  const mount = async (client = new QueryClient()) => {
+    const query = new QueryObserver(client, options);
+    const stop = query.subscribe(() => undefined);
+    await vi.waitFor(() =>
+      expect(query.getCurrentResult().isFetching).toBe(false),
+    );
+    return { query, stop, client };
+  };
+
+  beforeEach(() => {
+    lookup.mockReset().mockResolvedValue(empty);
+    members.mockReset().mockResolvedValue(cluster(publicKey.toUpperCase()));
+  });
+
+  it("tells the exact empty reply for a cluster member", async () => {
+    const { query } = await mount();
+    const result = query.getCurrentResult();
+    expect(isEmptyWithdrawal(result)).toBe(true);
+    expect(checkProofWithdrawal(result)).toEqual({
+      withdrawal: null,
+      error: null,
+    });
+    // never as credentials
+    expect(withdrawalForInputs(result)).toBeNull();
+    expect(await confirmWithdrawal(null, result)).toBe(false);
+    expect(lookup.mock.calls).toEqual([[[publicKey]]]);
+    expect(members.mock.calls).toEqual([["0xc1"]]);
+    expect(await confirmEmptyWithdrawal(result)).toBe(true);
+    expect(members).toHaveBeenCalledTimes(2);
+  });
+
+  it.each<[string, unknown]>([
+    ["no field", {}],
+    ["null", { withdraw_credentials: null }],
+    ["whitespace", { withdraw_credentials: " " }],
+    ["0x", { withdraw_credentials: "0x" }],
+    ["a BLS credential", { withdraw_credentials: `0x00${regular.slice(4)}` }],
+    ["another type", { withdraw_credentials: `0x03${regular.slice(4)}` }],
+    ["another field too", { withdraw_credentials: "", error: "partial" }],
+    ["no body", undefined],
+    ["null body", null],
+    ["text", ""],
+    ["a list", [{ withdraw_credentials: "" }]],
+  ])("does not take %s for the empty reply", async (_, body) => {
+    lookup.mockResolvedValue(reply(body));
+    const result = (await mount()).query.getCurrentResult();
+    expect(isEmptyWithdrawal(result)).toBe(false);
+    expect(checkProofWithdrawal(result)).toEqual({
+      withdrawal: null,
+      error: withdrawalErrors.unavailable,
+    });
+    expect(members).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, () => void]>([
+    ["a failed lookup", () => lookup.mockRejectedValue(new Error("404"))],
+    ["a failed membership", () => members.mockRejectedValue(new Error("500"))],
+    [
+      "another member only",
+      () => members.mockResolvedValue(cluster(`0x${"cd".repeat(48)}`)),
+    ],
+    ["no member", () => members.mockResolvedValue(cluster())],
+    [
+      "a malformed membership",
+      () => members.mockResolvedValue({ type: "", data: publicKey } as never),
+    ],
+  ])("blocks on %s, also after an empty reply", async (_, change) => {
+    const { query } = await mount();
+    const shown = query.getCurrentResult();
+    change();
+    expect(await confirmEmptyWithdrawal(shown)).toBe(false);
+    const result = query.getCurrentResult();
+    expect(isEmptyWithdrawal(result)).toBe(false);
+    expect(checkProofWithdrawal(result).error).toBe(
+      withdrawalErrors.unavailable,
+    );
+  });
+
+  it("ends when credentials appear, and gives them as the API's", async () => {
+    const { query } = await mount();
+    lookup.mockResolvedValue({ withdraw_credentials: compound });
+    expect(await confirmEmptyWithdrawal(query.getCurrentResult())).toBe(false);
+    expect(checkProofWithdrawal(query.getCurrentResult())).toEqual({
+      withdrawal: { address, compounding: true },
+      error: null,
+    });
+  });
+
+  it("does not take a cancelled read for a confirmation", async () => {
+    const { query, client } = await mount();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    lookup.mockReturnValue(new Promise(() => undefined));
+    const confirmed = confirmEmptyWithdrawal(query.getCurrentResult());
+    await client.cancelQueries();
+    expect(await confirmed).toBe(false);
+  });
+
+  it("does not take an empty reply kept from before for an answer", async () => {
+    const client = new QueryClient();
+    client.setQueryData(options.queryKey, "empty");
+    lookup.mockReturnValue(new Promise(() => undefined));
+    const query = new QueryObserver(client, options);
+    const stop = query.subscribe(() => undefined);
+    expect(query.getCurrentResult().data).toBe("empty");
+    expect(isEmptyWithdrawal(query.getCurrentResult())).toBe(false);
+    stop();
+  });
+
+  it("shares no result with the strict lookup, which takes empty for none", async () => {
+    const strict = proofWithdrawalQuery(stage, [publicKey]);
+    expect(strict.queryKey[0]).not.toBe(options.queryKey[0]);
+    const query = new QueryObserver(new QueryClient(), strict);
+    const result = await query.refetch();
+    expect(result.data).toBeNull();
+    expect(checkProofWithdrawal(result).error).toBe(
+      withdrawalErrors.unavailable,
+    );
+    expect(members).not.toHaveBeenCalled();
+  });
 });

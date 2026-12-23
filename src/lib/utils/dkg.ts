@@ -970,6 +970,8 @@ type PreparedRequest = {
   contextKey: string;
   request: CeremonyRequest;
   message: string;
+  /** The withdrawal credentials were entered by hand (Hoodi stage QA only). */
+  manual?: true;
 };
 
 export type CeremonyStep =
@@ -998,6 +1000,7 @@ export type CeremonyEvent =
       contextKey: string;
       request: CeremonyRequest;
       message: string;
+      manual?: true;
     }
   | { type: "request"; id: number }
   | {
@@ -1043,6 +1046,7 @@ export const ceremonyReducer = (
           contextKey: event.contextKey,
           request: event.request,
           message: event.message,
+          ...(event.manual ? { manual: true } : {}),
         },
         nextId: state.nextId + 1,
       };

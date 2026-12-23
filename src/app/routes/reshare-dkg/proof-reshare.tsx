@@ -49,9 +49,21 @@ import { readRegistrationAccount } from "@/lib/registration/context-account";
 import type { AccountReadResult } from "@/lib/registration/context-account";
 import {
   checkProofWithdrawal,
+  confirmEmptyWithdrawal,
+  isEmptyWithdrawal,
   proofWithdrawalKey,
   proofWithdrawalQuery,
 } from "./proof-withdrawal";
+import {
+  blankManualDraft,
+  manualDraftKey,
+  manualWithdrawal,
+  manualWithdrawalScope,
+} from "./manual-withdrawal";
+import {
+  ManualWithdrawalForm,
+  ManualWithdrawalValues,
+} from "./manual-withdrawal-form";
 import {
   buildCeremonyRequest,
   ceremonyClearResult,
@@ -156,6 +168,12 @@ const NOTICE = {
   hold: "Resign and reshare are paused while this network moves to share proofs. Come back once the upgrade is active.",
   changedAfterSign:
     "The request changed after it was signed, so that signature no longer applies. Sign the request shown now.",
+  manualEnded:
+    "The withdrawal credentials entered here could not be confirmed again, so any signature made for them was discarded. Review what is shown now before you sign. If you already copied a command for them, do not run it.",
+  nonceChanged:
+    "Your account nonce changed while this request was being checked, so nothing was signed for it. Sign the request again.",
+  walletPending:
+    "Your wallet still has an earlier request open. Answer or reject it there, then sign again.",
   walletRefused:
     "The signature was not given in your wallet, so nothing was signed. Sign again when you are ready.",
   signatureWrong:
@@ -309,14 +327,6 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
 
   // ----- the withdrawal credentials the validators have, as the API gives them
   const publicKeys = (proofs.data?.validators ?? []).map((v) => v.publicKey);
-  const credentials = useQuery(proofWithdrawalQuery(context, publicKeys));
-  const { withdrawal, error: withdrawalError } =
-    checkProofWithdrawal(credentials);
-  const withdrawalAddress = withdrawal?.address;
-  const compounding = withdrawal?.compounding ?? false;
-  const inputWithdrawal = withdrawalForInputs(credentials);
-
-  // ----- what the signed request depends on
   const proofsKey = useMemo(
     () =>
       proofs.data
@@ -324,10 +334,60 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         : "none",
     [proofs.data],
   );
+  const manualScopeFor = useCallback(
+    (ctx: typeof context) =>
+      manualWithdrawalScope({
+        context: ctx,
+        clusterHash,
+        operatorIds: oldOperators.map((o) => o.id),
+        newOperatorIds: newOperators.map((o) => o.id),
+        proofs: proofs.isSuccess ? proofs.data : undefined,
+        proofsKey,
+      }),
+    [
+      clusterHash,
+      oldOperators,
+      newOperators,
+      proofs.isSuccess,
+      proofs.data,
+      proofsKey,
+    ],
+  );
+  const manualScope = manualScopeFor(context);
+  const credentials = useQuery(
+    proofWithdrawalQuery(context, publicKeys, manualScope),
+  );
+  const checked = checkProofWithdrawal(credentials);
+  const withdrawalError = checked.error;
+  const inputWithdrawal = withdrawalForInputs(credentials);
+
+  // ----- Hoodi stage QA only: credentials entered by hand while the API
+  // explicitly has none. Whatever ends that (credentials appear, a lookup
+  // fails, the scope changes) discards the entry while rendering, and it is
+  // never brought back.
+  const manual = isEmptyWithdrawal(credentials) ? manualScope : null;
+  const manualKey = manual?.key ?? null;
+  const [savedDraft, setDraft] = useState(() => blankManualDraft(manualKey));
+  const draftEnded = savedDraft.scope !== manualKey;
+  const draft = draftEnded ? blankManualDraft(manualKey) : savedDraft;
+  if (draftEnded) setDraft(draft);
+  const manualValues = manualWithdrawal(draft, manual);
+
+  const withdrawal = !manual
+    ? checked.withdrawal
+    : credentials.isFetching
+      ? null
+      : manualValues;
+  const withdrawalAddress = withdrawal?.address;
+  const compounding = withdrawal?.compounding ?? false;
+
+  // ----- what the signed request depends on
   const inputsKey = ceremonyInputsKey({
     contextKey: context?.key ?? null,
     owner: String(values.ownerAddress ?? ""),
-    withdrawal: proofWithdrawalKey(inputWithdrawal),
+    withdrawal: manual
+      ? manualDraftKey(draft)
+      : proofWithdrawalKey(inputWithdrawal),
     operators: oldOperators.map((o) => o.id),
     newOperators: newOperators.map((o) => o.id),
     proofs: proofsKey,
@@ -378,20 +438,31 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const [pasteOpen, setPasteOpen] = useState(false);
   const [pasted, setPasted] = useState("");
   const signed = state.step.status === "signed" ? state.step : null;
+  // Once a manual request's ceremony was started, its validator is removed
+  // from the cluster as the page asks, which ends the entry but not the steps
+  // left. Credentials the API gives now do, whatever they are.
   const withdrawalChanged =
     signed &&
-    !sameWithdrawal(inputWithdrawal, {
-      address: signed.request.withdrawalAddress,
-      compounding: signed.request.compounding,
-    });
+    (signed.manual
+      ? inputWithdrawal !== null
+      : !sameWithdrawal(inputWithdrawal, {
+          address: signed.request.withdrawalAddress,
+          compounding: signed.request.compounding,
+        }));
 
   // A change of any input discards what was prepared or signed (applied while
-  // rendering, so no render shows a command for other inputs).
+  // rendering, so no render shows a command for other inputs). React may
+  // discard such a render and the state it set, but not the ref, so both are
+  // compared.
+  const steps = [stateRef.current, state];
+  const account = registration.account;
+  const accountRef = useRef(account);
+  accountRef.current = account;
   if (
     (progress === "ceremony" || withdrawalChanged) &&
-    stateRef.current.inputs !== inputsKey
+    steps.some((s) => s.inputs !== inputsKey)
   ) {
-    const wasSigned = stateRef.current.step.status === "signed";
+    const wasSigned = steps.some((s) => s.step.status === "signed");
     send({ type: "inputs", inputs: inputsKey });
     setProgress("ceremony");
     setPasteOpen(false);
@@ -401,18 +472,22 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       setCopiedState(null);
       copiedRef.current = null;
     }
+    if (draftEnded && (savedDraft.address || savedDraft.type)) {
+      setNoticeState({ text: NOTICE.manualEnded });
+    }
   }
   // An account read for this context with another nonce than the one signed
   // (the owner registered meanwhile) discards the signature as well.
-  const account = registration.account;
-  const step = stateRef.current.step;
-  if (
+  else if (
     progress === "ceremony" &&
-    step.status === "signed" &&
     account.status === "ready" &&
-    account.contextKey === step.contextKey &&
-    (!Number.isSafeInteger(account.nonce) ||
-      BigInt(account.nonce) !== step.request.nonce)
+    steps.some(
+      ({ step }) =>
+        step.status === "signed" &&
+        account.contextKey === step.contextKey &&
+        (!Number.isSafeInteger(account.nonce) ||
+          BigInt(account.nonce) !== step.request.nonce),
+    )
   ) {
     send({ type: "reset" });
     setNoticeState({ text: NOTICE.changedAfterSign });
@@ -434,7 +509,8 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   // ----- the command for the signed request
   let command: string | null = null;
   let commandError: string | null = null;
-  if (signed && gate?.ok) {
+  // a manual request's command is not offered once its ceremony was started
+  if (signed && gate?.ok && !(signed.manual && progress !== "ceremony")) {
     try {
       command = ceremonyCommandFor(
         {
@@ -458,10 +534,12 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const isMounted = useMountedState();
   const confirmInputs = useCallback(
     async () =>
-      (await confirmWithdrawal(withdrawal, credentials)) &&
+      (await (manual
+        ? manualValues !== null && confirmEmptyWithdrawal(credentials)
+        : confirmWithdrawal(withdrawal, credentials))) &&
       isMounted() &&
       inputsKeyRef.current === inputsKey,
-    [withdrawal, credentials, isMounted, inputsKey],
+    [manual, manualValues, withdrawal, credentials, isMounted, inputsKey],
   );
 
   /** Reads the account and prepares the request for the inputs shown now. */
@@ -480,6 +558,8 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       return null;
     }
     if (!withdrawalAddress || !proofs.data || !allOperators.length) return null;
+    // decided again from the context, whatever the page offered
+    if (manual && manualScopeFor(ctx)?.key !== manual.key) return null;
     const account: AccountReadResult = await readRegistrationAccount(ctx, {
       isCurrent: (c) => contextRef.current?.key === c.key,
     }).catch(() => ({ ok: false, reason: "unavailable" }) as const);
@@ -529,6 +609,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       contextKey: ctx.key,
       request,
       message,
+      ...(manual ? { manual: true } : {}),
     });
     if (next.step.status !== "prepared") return null;
     return { id: next.step.id, request, message };
@@ -536,6 +617,8 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     form,
     isMounted,
     isReshare,
+    manual,
+    manualScopeFor,
     withdrawalAddress,
     compounding,
     allOperators,
@@ -547,12 +630,62 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     setNotice,
   ]);
 
+  /** Whether this request still waits for its signature. */
+  const isOpen = useCallback((id: number) => {
+    const { step } = stateRef.current;
+    return (
+      (step.status === "prepared" || step.status === "awaiting") &&
+      step.id === id
+    );
+  }, []);
+
+  /**
+   * For a manual entry, the last thing before the wallet is asked and before
+   * a signature counts: the API still has no credentials, and the account has
+   * the nonce of the request. Says what is wrong, if anything.
+   */
+  const checkManual = useCallback(
+    async (request: CeremonyRequest) => {
+      const ctx = contextRef.current;
+      const known = accountRef.current;
+      const [confirmed, account] = await Promise.all([
+        confirmInputs(),
+        ctx
+          ? readRegistrationAccount(ctx, {
+              isCurrent: (c) => contextRef.current?.key === c.key,
+            }).catch(() => null)
+          : null,
+      ]);
+      if (!confirmed) return NOTICE.manualEnded;
+      if (!account?.ok) {
+        void requestAccount();
+        return NOTICE.account("sign");
+      }
+      // the page may have read the account once more meanwhile
+      const now = accountRef.current;
+      const nonces = [
+        account.nonce,
+        ...(now !== known &&
+        now.status === "ready" &&
+        now.contextKey === account.contextKey
+          ? [now.nonce]
+          : []),
+      ];
+      if (nonces.every((nonce) => nonce === Number(request.nonce))) return null;
+      void requestAccount();
+      return NOTICE.nonceChanged;
+    },
+    [confirmInputs, requestAccount],
+  );
+
   /** Checks a signature for a prepared request and keeps it if it matches. */
   const accept = useCallback(
     async (
       prepared: { id: number; request: CeremonyRequest; message: string },
       signature: Hex,
     ) => {
+      // a late answer for a manual entry that was changed or has ended
+      if (manual && !isOpen(prepared.id)) return false;
       const check = await ceremonySignature.checkSignature({
         message: prepared.message,
         owner: prepared.request.owner,
@@ -568,6 +701,14 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         });
         return false;
       }
+      const problem = manual && (await checkManual(prepared.request));
+      if (problem) {
+        if (isOpen(prepared.id)) {
+          setNotice({ text: problem });
+          send({ type: "reset" });
+        }
+        return false;
+      }
       const next = send({
         type: "signature",
         id: prepared.id,
@@ -581,22 +722,47 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       setCopied(null);
       return true;
     },
-    [ceremonySignature, send, setNotice, setCopied],
+    [
+      manual,
+      isOpen,
+      checkManual,
+      ceremonySignature,
+      send,
+      setNotice,
+      setCopied,
+    ],
   );
 
   const signing = useRef(false);
+  const walletPending = useRef(false);
   const sign = useCallback(async () => {
-    if (signing.current) return;
+    if (signing.current) {
+      if (manual && walletPending.current) {
+        setNotice({ text: NOTICE.walletPending });
+      }
+      return;
+    }
     signing.current = true;
     try {
       setNotice(null);
-      if (!(await confirmInputs())) return;
+      if (!manual && !(await confirmInputs())) return;
       const prepared = await prepare();
       if (!prepared) return;
+      const problem = manual && (await checkManual(prepared.request));
+      if (problem) {
+        if (isOpen(prepared.id)) {
+          setNotice({ text: problem });
+          send({ type: "reset" });
+        }
+        return;
+      }
       send({ type: "request", id: prepared.id });
       let signature: Hex;
       try {
-        signature = await ceremonySignature.requestSignature(prepared.message);
+        walletPending.current = true;
+        signature = await ceremonySignature
+          .requestSignature(prepared.message)
+          .finally(() => (walletPending.current = false));
       } catch {
         if (
           stateRef.current.step.status === "awaiting" &&
@@ -611,7 +777,17 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     } finally {
       signing.current = false;
     }
-  }, [confirmInputs, prepare, send, ceremonySignature, accept, setNotice]);
+  }, [
+    manual,
+    isOpen,
+    confirmInputs,
+    checkManual,
+    prepare,
+    send,
+    ceremonySignature,
+    accept,
+    setNotice,
+  ]);
 
   // ----- a signature the owners made elsewhere (a multisig)
   const openSignatureModal = async () => {
@@ -626,7 +802,8 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       return;
     }
     setNotice(null);
-    if (!(await confirmInputs())) return;
+    // for a manual entry, confirmed when the signature is accepted
+    if (!manual && !(await confirmInputs())) return;
     const s = stateRef.current;
     const current =
       (s.step.status === "prepared" || s.step.status === "awaiting") &&
@@ -639,7 +816,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         : await prepare();
     if (!current) return;
     await accept(current, signature);
-  }, [pasted, confirmInputs, prepare, accept, setNotice]);
+  }, [manual, pasted, confirmInputs, prepare, accept, setNotice]);
 
   // ----- copy and Next: decided on what is still current when they act
   const decideClick = useCallback(
@@ -688,13 +865,24 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         passed: operators.ok,
         receivedAt: fresh.ok ? fresh.receivedAt : performance.now(),
       };
+      // The credentials of a manual entry are asked for last, so nothing takes
+      // effect after they appeared. Without a clear answer the signature goes.
+      if (manual && !(await confirmInputs())) {
+        const { step } = stateRef.current;
+        if (step.status === "signed" && step.id === started.id) {
+          send({ type: "reset" });
+          setCopied(null);
+        }
+        const ended = { action: "hold", reason: "inputs-changed" } as const;
+        return { decision: ended, atEffect: () => ended, operators };
+      }
       return {
         decision: decide(checked, performance.now()),
         atEffect: () => decide(checked, performance.now()),
         operators,
       };
     },
-    [health, allOperators],
+    [health, allOperators, manual, confirmInputs, send, setCopied],
   );
 
   const holdNotice = useCallback(
@@ -708,6 +896,9 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
           return { text: NOTICE.account(at) };
         case "not-signed":
         case "inputs-changed":
+          return {
+            text: manual ? NOTICE.manualEnded : NOTICE.changedAfterSign,
+          };
         case "context-changed":
         case "nonce-changed":
           return { text: NOTICE.changedAfterSign };
@@ -723,7 +914,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
           return { text: NOTICE.changedDuring(at) };
       }
     },
-    [health],
+    [health, manual],
   );
 
   /** A hold on the account means the signed nonce may be stale: sign again. */
@@ -919,39 +1110,49 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     );
   } else {
     signArea = (
-      <div className="flex flex-row justify-between gap-1.5 w-full">
-        <Button
-          type="button"
-          size="xl"
-          className="w-full"
-          onClick={() => void sign()}
-          disabled={
-            !ownerLocked ||
-            !withdrawalAddress ||
-            !proofs.data ||
-            (!isMultiSign && awaiting)
-          }
-          isLoading={
-            credentials.isFetching ||
-            credentials.isPending ||
-            (!isMultiSign && awaiting)
-          }
-        >
-          {!isMultiSign && awaiting ? "Waiting for Confirmation..." : "Sign"}
-        </Button>
-        {isMultiSign && (
+      <>
+        {manual && (
+          <ManualWithdrawalForm
+            publicKey={manual.publicKey}
+            draft={draft}
+            onChange={setDraft}
+            disabled={credentials.isFetching}
+          />
+        )}
+        <div className="flex flex-row justify-between gap-1.5 w-full">
           <Button
             type="button"
-            onClick={openSignatureModal}
-            className="w-full"
             size="xl"
-            variant="secondary"
-            disabled={!ownerLocked || !withdrawalAddress || !proofs.data}
+            className="w-full"
+            onClick={() => void sign()}
+            disabled={
+              !ownerLocked ||
+              !withdrawalAddress ||
+              !proofs.data ||
+              (!isMultiSign && awaiting)
+            }
+            isLoading={
+              credentials.isFetching ||
+              credentials.isPending ||
+              (!isMultiSign && awaiting)
+            }
           >
-            I Already Have Signatures
+            {!isMultiSign && awaiting ? "Waiting for Confirmation..." : "Sign"}
           </Button>
-        )}
-      </div>
+          {isMultiSign && (
+            <Button
+              type="button"
+              onClick={openSignatureModal}
+              className="w-full"
+              size="xl"
+              variant="secondary"
+              disabled={!ownerLocked || !withdrawalAddress || !proofs.data}
+            >
+              I Already Have Signatures
+            </Button>
+          )}
+        </div>
+      </>
     );
   }
 
@@ -1024,7 +1225,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
                 />
               )}
               <NoticeBox notice={shownNotice} />
-              {withdrawal && gate?.ok && context?.mode === "pop" && (
+              {!manual && withdrawal && gate?.ok && context?.mode === "pop" && (
                 <div className="flex flex-col gap-1">
                   <Text variant="body-3-medium">
                     {withdrawal.compounding
@@ -1084,6 +1285,15 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
                         <NoticeBox notice={{ text: commandError }} />
                       )}
                     </div>
+                  )}
+                  {command && signed?.manual && (
+                    <ManualWithdrawalValues
+                      withdrawal={{
+                        address: signed.request.withdrawalAddress,
+                        compounding: signed.request.compounding,
+                      }}
+                      publicKey={signed.request.validators[0].publicKey}
+                    />
                   )}
                   {command && (
                     <div>

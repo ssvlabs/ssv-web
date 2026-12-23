@@ -407,7 +407,7 @@ export const bindingMatches = (binding: ShareBinding, payload: SharePayload) =>
 const MESSAGES: Record<ShareGenerationRefusal, string> = {
   hold: "Validator registration is paused while the network switches to the new key share format. Please try again in a few minutes.",
   "not-ready":
-    "Your account details are still loading. Please try again in a moment.",
+    "Your account or this network's latest data has not been read yet. Please try again in a moment.",
   "context-changed":
     "Your wallet account or network changed while the key shares were being generated. Please generate them again.",
   "invalid-operators":

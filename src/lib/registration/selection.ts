@@ -208,7 +208,7 @@ const BLOCK_TEXT: Record<string, string> = {
   "wrong-chain":
     "Switch your wallet to this network to upload a keyshares file.",
   "stalled-head":
-    "The latest block of the network is too old to tell which keyshares the network accepts now. Uploads continue once the network's blocks are current.",
+    "The latest block of the network looks too old to tell which keyshares the network accepts now. Uploads continue once the network's blocks are current. If this does not pass, check that this device's clock is right.",
   "no-chain-data":
     "Reading the network's latest block to tell which keyshares the network accepts now.",
 };

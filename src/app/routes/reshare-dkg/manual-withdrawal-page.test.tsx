@@ -444,6 +444,176 @@ describe("signing with credentials entered by hand", () => {
     expect(shown()).toContain("--nonce 8");
   });
 
+  /**
+   * What the page asks for right before the wallet, or before a signature
+   * counts, with one of the two reads answered last: the account, or the
+   * credentials. `during` runs while that read is still out.
+   */
+  const whileChecking = async (
+    last: "account" | "credentials",
+    start: () => void,
+    during: () => unknown,
+  ) => {
+    const answer = deferred<void>();
+    if (last === "account") {
+      // the first account read is the one the request is prepared with
+      const reply = { ok: true, contextKey: "context", nonce: 7 };
+      api.account
+        .mockResolvedValueOnce(reply)
+        .mockImplementationOnce(() => answer.promise.then(() => reply));
+    } else {
+      api.credentials.mockImplementationOnce(() =>
+        answer.promise.then(() => empty),
+      );
+    }
+    const read = api[last];
+    const before = read.mock.calls.length;
+    start();
+    await page.waitFor(() =>
+      expect(read.mock.calls.length - before).toBe(last === "account" ? 2 : 1),
+    );
+    await quiet();
+    expect(api.requestSignature).not.toHaveBeenCalled();
+    await during();
+    await quiet();
+    expect(api.requestSignature).not.toHaveBeenCalled();
+    answer.resolve();
+    await quiet();
+  };
+  const edit = (to: string) =>
+    page.fireEvent.change(
+      page.screen.getByTestId("manual-withdrawal-address"),
+      { target: { value: to } },
+    );
+  type View = ReturnType<typeof page.open>;
+  /** The page's own lookup again, as on a reconnect. */
+  const lookUp = (view: View) =>
+    page.act(() => view.client.refetchQueries({}, { cancelRefetch: false }));
+
+  it.each(["account", "credentials"] as const)(
+    "asks the wallet once both checks are in, the %s last",
+    async (last) => {
+      page.open();
+      await enter();
+      await whileChecking(
+        last,
+        () => click(/^Sign$/),
+        () => undefined,
+      );
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+      expect(shown()).toContain("docker pull");
+    },
+  );
+
+  /** Each way an entry can end while only the account is still being read. */
+  const DURING: [string, (view: View) => unknown][] = [
+    ["the address is edited", () => edit(owner)],
+    [
+      "the address is edited and entered again",
+      async () => {
+        edit(owner);
+        await enter();
+      },
+    ],
+    [
+      "the same credentials appear",
+      async (view) => {
+        api.credentials.mockResolvedValue(credential("0x02"));
+        await lookUp(view);
+      },
+    ],
+    [
+      "the lookup fails",
+      async (view) => {
+        api.credentials.mockRejectedValue(new Error("500"));
+        await lookUp(view);
+      },
+    ],
+    [
+      "credentials appear and a lookup is still running",
+      (view) => {
+        api.credentials
+          .mockReturnValueOnce(new Promise(() => undefined))
+          .mockResolvedValue(credential("0x02"));
+        // not waited for: it is still running when the account is read
+        page.act(() => void view.client.refetchQueries());
+      },
+    ],
+    ["the page is left", (view) => view.unmount()],
+  ];
+
+  it.each(DURING)(
+    "does not ask the wallet when %s before the account is read",
+    async (_, during) => {
+      const view = page.open();
+      await enter();
+      await whileChecking(
+        "account",
+        () => click(/^Sign$/),
+        () => during(view),
+      );
+      expect(api.requestSignature).not.toHaveBeenCalled();
+      expect(shown()).not.toContain("docker pull");
+    },
+  );
+
+  it.each(DURING)(
+    "refuses a pasted signature when %s before the account is read",
+    async (_, during) => {
+      api.contractWallet = true;
+      const view = page.open();
+      await enter();
+      await paste();
+      await whileChecking(
+        "account",
+        () => click(/^Submit$/),
+        () => during(view),
+      );
+      expect(shown()).not.toContain("docker pull");
+      expect(api.requestSignature).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["account", "credentials"] as const)(
+    "does not ask the wallet when the owner is edited and restored, the %s last",
+    async (last) => {
+      page.open();
+      await enter();
+      await whileChecking(
+        last,
+        () => click(/^Sign$/),
+        () => {
+          click(/^Change$/);
+          const field = page.screen.getByDisplayValue(owner);
+          page.fireEvent.change(field, { target: { value: address } });
+          page.fireEvent.change(field, { target: { value: owner } });
+          click(/^Save$/);
+        },
+      );
+      expect(api.requestSignature).not.toHaveBeenCalled();
+      expect(shown()).not.toContain("docker pull");
+      // the same entry can still be signed, with a new click
+      await signed();
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("keeps the notice of an entry that ended over a late wrong signature", async () => {
+    const view = page.open();
+    await enter();
+    const check = deferred<object>();
+    api.checkSignature.mockReturnValue(check.promise);
+    click(/^Sign$/);
+    await page.waitFor(() => expect(api.checkSignature).toHaveBeenCalled());
+    api.credentials.mockResolvedValue(credential("0x02"));
+    await lookUp(view);
+    await page.waitFor(() => expect(shown()).toMatch(ENDED));
+    check.resolve({ ok: false, reason: "mismatch" });
+    await quiet();
+    expect(shown()).toMatch(ENDED);
+    expect(shown()).not.toContain("docker pull");
+  });
+
   it("signs the API's own credentials with a new request, once they appear", async () => {
     page.open();
     await enter();

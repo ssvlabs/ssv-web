@@ -641,26 +641,27 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
 
   /**
    * For a manual entry, the last thing before the wallet is asked and before
-   * a signature counts: the API still has no credentials, and the account has
-   * the nonce of the request. Says what is wrong, if anything.
+   * a signature counts: the account has the nonce of the request, and the API
+   * still has no credentials. The credentials are asked for last, so nothing
+   * that ended the entry during either read is missed. Says what is wrong, if
+   * anything.
    */
   const checkManual = useCallback(
-    async (request: CeremonyRequest) => {
+    async ({ id, request }: { id: number; request: CeremonyRequest }) => {
       const ctx = contextRef.current;
       const known = accountRef.current;
-      const [confirmed, account] = await Promise.all([
-        confirmInputs(),
-        ctx
-          ? readRegistrationAccount(ctx, {
-              isCurrent: (c) => contextRef.current?.key === c.key,
-            }).catch(() => null)
-          : null,
-      ]);
-      if (!confirmed) return NOTICE.manualEnded;
+      const account = ctx
+        ? await readRegistrationAccount(ctx, {
+            isCurrent: (c) => contextRef.current?.key === c.key,
+          }).catch(() => null)
+        : null;
+      // changed or ended meanwhile: nothing left to ask the API about
+      if (!isOpen(id)) return NOTICE.manualEnded;
       if (!account?.ok) {
         void requestAccount();
         return NOTICE.account("sign");
       }
+      if (!(await confirmInputs())) return NOTICE.manualEnded;
       // the page may have read the account once more meanwhile
       const now = accountRef.current;
       const nonces = [
@@ -675,7 +676,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       void requestAccount();
       return NOTICE.nonceChanged;
     },
-    [confirmInputs, requestAccount],
+    [isOpen, confirmInputs, requestAccount],
   );
 
   /** Checks a signature for a prepared request and keeps it if it matches. */
@@ -692,6 +693,8 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         signature,
       });
       if (!check.ok) {
+        // as above, for one that ended while the signature was checked
+        if (manual && !isOpen(prepared.id)) return false;
         send({ type: "failed", id: prepared.id });
         setNotice({
           text:
@@ -701,7 +704,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         });
         return false;
       }
-      const problem = manual && (await checkManual(prepared.request));
+      const problem = manual && (await checkManual(prepared));
       if (problem) {
         if (isOpen(prepared.id)) {
           setNotice({ text: problem });
@@ -748,7 +751,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       if (!manual && !(await confirmInputs())) return;
       const prepared = await prepare();
       if (!prepared) return;
-      const problem = manual && (await checkManual(prepared.request));
+      const problem = manual && (await checkManual(prepared));
       if (problem) {
         if (isOpen(prepared.id)) {
           setNotice({ text: problem });
@@ -756,7 +759,10 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         }
         return;
       }
-      send({ type: "request", id: prepared.id });
+      // The wallet is asked only for a request that is still open: one that
+      // was discarded while it was checked does not become awaited.
+      const { step } = send({ type: "request", id: prepared.id });
+      if (step.status !== "awaiting" || step.id !== prepared.id) return;
       let signature: Hex;
       try {
         walletPending.current = true;

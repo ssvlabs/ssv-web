@@ -686,14 +686,27 @@ export interface ImportRunServices {
   ) => Promise<RegistrationLookup>;
 }
 
-/** The run the page's model needs that has not been started yet. */
+/**
+ * The run the page's model needs that has not been started yet.
+ *
+ * A run that stopped with "context-changed" was cut short because the page
+ * stopped needing it for a moment (a blocked context, a wallet that reported
+ * another network). It decided nothing about the file, so when the page
+ * needs the same run again it is started again.
+ */
 export const importRunToStart = (
   model: ProofImportModel,
   state: ImportState,
 ) => {
   const run = model.run;
   if (!run || state.file.status !== "read") return null;
-  if (state.run.status !== "idle" && state.run.key === run.key) return null;
+  if (state.run.status !== "idle" && state.run.key === run.key) {
+    const cutShort =
+      state.run.status === "done" &&
+      !state.run.outcome.ok &&
+      state.run.outcome.reason === "context-changed";
+    if (!cutShort) return null;
+  }
   return { run, bytes: state.file.bytes };
 };
 

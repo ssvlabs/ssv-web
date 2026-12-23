@@ -3000,6 +3000,75 @@ describe("the page's wiring, held by the functions the page calls", () => {
     expect(calls.length).toBe(3);
   });
 
+  it("a run cut short while the context was blocked starts again when the same context comes back", async () => {
+    const bytes = utf8("blip file");
+    let state = readState(bytes);
+    const cluster = idsFor(4);
+    const calls: {
+      services: ImportExports.ImportServices;
+      finish: (o: ImportExports.ImportOutcome) => void;
+    }[] = [];
+    const runner = sel.createImportRunner(
+      (e) => {
+        state = imp.importReducer(state, e);
+      },
+      {
+        run: (_b, _target, services) =>
+          new Promise((finish) => calls.push({ services, finish })),
+      },
+    );
+    const blocked = () =>
+      sel.proofImportModel({
+        registration: {
+          result: { ok: false, reason: "stalled-head" },
+          account: { status: "idle" },
+          ready: null,
+        },
+        operatorIds: cluster,
+        state,
+        capacity: capacityOk(1000),
+      });
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+
+    const first = modelOf(state, cluster);
+    runner.sync(first, state);
+    expect(calls.length).toBe(1);
+
+    // the context is blocked for a moment: the page needs no run
+    expect(blocked().run).toBeNull();
+    runner.sync(blocked(), state);
+    expect(calls[0].services.isCurrent()).toBe(false);
+    calls[0].finish({ ok: false, reason: "context-changed" });
+    await settle();
+    expect(state.run.status).toBe("done");
+
+    // still blocked: nothing starts
+    runner.sync(blocked(), state);
+    expect(calls.length).toBe(1);
+
+    // the same context is back: the page shows the check and it runs again
+    const back = modelOf(state, cluster);
+    expect(back.run?.key).toBe(first.run!.key);
+    expect(back.phase).toBe("refused");
+    runner.sync(back, state);
+    expect(calls.length).toBe(2);
+    expect(state.run.status).toBe("running");
+    expect(modelOf(state, cluster).phase).toBe("waiting");
+    // while it runs, the same page starts nothing more
+    runner.sync(modelOf(state, cluster), state);
+    expect(calls.length).toBe(2);
+
+    // its own verdict is kept and is not run again by itself
+    calls[1].finish({ ok: false, reason: "metadata" });
+    await settle();
+    runner.sync(modelOf(state, cluster), state);
+    expect(calls.length).toBe(2);
+    expect(state.run.status === "done" && state.run.outcome).toEqual({
+      ok: false,
+      reason: "metadata",
+    });
+  });
+
   it("with the real import, the run refuses a file made for other operators than the cluster's and holds on a thrown lookup", async () => {
     const file = await multiFile("wiring", "hoodi", 4, 65535, 2);
     const bytes = bytesOf(file);

@@ -3497,13 +3497,16 @@ describe("the page's wiring, held by the functions the page calls", () => {
  * Replies the deployment APIs gave, byte for byte (public on-chain data, read
  * on 2026-12-17). A registered key gets its validator record at the top
  * level; an unknown key and a malformed key both get the same 500; a route
- * the API does not serve gets a 404.
+ * the API does not serve gets a 404. From ssv-api#671 on, an unknown key gets
+ * a 404 of its own instead.
  */
 const RECORDED_LOOKUP = {
   registeredHoodi: `{"ownerAddress":"0xAAA8ef3449d58c6848a6FE477D79fb4E345B08F8","publicKey":"0x81a554d2ae46c92f59050e0c288be56a485e066f8fdfacb93e736fa56bd20515f43ee95b2ecb66f53ada995cf43e7260","isDeleted":false,"network":"hoodi","version":"v4","addedAtBlockNumber":"4191771","addedAtLogIndex":"1","addedAtTransactionIndex":"1","blockNumber":"4191771","cluster":"0x3134f276766ecb6745139f30c4b90ab07137c75c7f916650447948d49f6f6f3f","createdAt":"2026-12-11T13:14:36.000Z","ignoreOnSync":false,"isLiquidated":false,"isOperatorsValid":true,"isPublicKeyValid":true,"isSharesValid":true,"isValid":true,"logIndex":"1","operators":["5","6","7","8"],"transactionIndex":"1","updatedAt":"2026-12-11T13:14:36.000Z"}`,
   registeredMainnet: `{"ownerAddress":"0x3187a42658417a4d60866163A4534Ce00D40C0C8","publicKey":"0x849d44839ba6dcb18d351c3a9e3c66cabef2f7132c7854785b3f14472c1f8cfe4e7337fe6cd7edf254acc7025ffd8f2a","isDeleted":false,"network":"mainnet","version":"v4","addedAtBlockNumber":"17508204","addedAtLogIndex":"124","addedAtTransactionIndex":"82","blockNumber":"23274369","cluster":"0xe9a5b0fb62ec5a4a0b4614bf7a6313a65e3713d487657749c816123b07222fba","createdAt":"2023-06-18T17:39:59.000Z","ignoreOnSync":false,"isLiquidated":false,"isOperatorsValid":true,"isPublicKeyValid":true,"isSharesValid":true,"isValid":true,"logIndex":"124","operators":["1","2","3","4"],"transactionIndex":"82","updatedAt":"2025-09-02T08:56:35.000Z"}`,
   registeredStage: `{"ownerAddress":"0x693e99e1345896830fE3a4b701e7680858B9EbF5","publicKey":"0x8356f22e5e0756cbf9a4dac1997a79ca29ae9f17063b6b18fdddbf9d5369164ef34988f73237cd3669d8f49de60dd71b","isDeleted":false,"network":"hoodi","version":"v4","addedAtBlockNumber":"4187553","addedAtLogIndex":"23","addedAtTransactionIndex":"42","blockNumber":"4187553","cluster":"0x92757514cb8a857c930b4f7400b773187cbc04f8db39ab0bdb97704bfc5371d1","createdAt":"2026-12-10T21:42:24.000Z","ignoreOnSync":false,"isLiquidated":false,"isOperatorsValid":true,"isPublicKeyValid":true,"isSharesValid":true,"isValid":true,"logIndex":"23","operators":["1","2","3","4"],"transactionIndex":"42","updatedAt":"2026-12-10T21:42:24.000Z"}`,
   notRegistered: `{"statusCode":500,"message":{"status":500,"message":"Failed to fetch validator by public key"}}`,
+  // The reply from ssv-api#671 on, as its exception filter writes it.
+  notRegistered404: `{"statusCode":404,"message":{"status":404,"message":"validator not found"}}`,
   routeMissing: `{"statusCode":404,"message":{"message":"Cannot GET /api/v4/hoodi/","error":"Not Found","statusCode":404}}`,
   postRouteMissing: `{"statusCode":404,"message":{"message":"Cannot POST /api/v4/hoodi/validators/registeredByPublicKeys","error":"Not Found","statusCode":404}}`,
 };
@@ -3576,6 +3579,54 @@ describe("the registered lookup against the replies the deployment APIs give", (
       ).toBe("unavailable");
   });
 
+  it("counts the API's 404 for an unknown key as not registered, for a well-formed key only", async () => {
+    for (const network of ["hoodi", "hoodi-stage", "mainnet"] as const) {
+      for (const key of [RECORDED_KEY.unknown, RECORDED_KEY.unknown.slice(2)])
+        expect(
+          verdict(
+            await lookup(network, key, 404, RECORDED_LOOKUP.notRegistered404),
+          ),
+          network,
+        ).toBe("not registered");
+    }
+    for (const key of ["0x1234", "", `${RECORDED_KEY.unknown}00`])
+      expect(
+        verdict(
+          await lookup("hoodi", key, 404, RECORDED_LOOKUP.notRegistered404),
+        ),
+        key,
+      ).toBe("unavailable");
+  });
+
+  it("does not count either not-registered body under the other's status", async () => {
+    const cases: [number, string][] = [
+      [500, RECORDED_LOOKUP.notRegistered404],
+      [404, RECORDED_LOOKUP.notRegistered],
+      [500, RECORDED_LOOKUP.notRegistered404.replace(/404/g, "500")],
+      [
+        404,
+        RECORDED_LOOKUP.notRegistered404.replace(
+          '"status":404',
+          '"status":500',
+        ),
+      ],
+      [404, RECORDED_LOOKUP.notRegistered404.replace("validator", "Validator")],
+      [
+        404,
+        RECORDED_LOOKUP.notRegistered404.replace(
+          '"statusCode":404',
+          '"statusCode":404,"extra":1',
+        ),
+      ],
+      [404, '{"statusCode":404,"message":"validator not found"}'],
+    ];
+    for (const [status, body] of cases)
+      expect(
+        verdict(await lookup("hoodi", RECORDED_KEY.unknown, status, body)),
+        `${status} ${body}`,
+      ).toBe("unavailable");
+  });
+
   it("never counts a missing route or any other 404 as not registered", async () => {
     for (const body of [
       RECORDED_LOOKUP.routeMissing,
@@ -3614,7 +3665,7 @@ describe("the registered lookup against the replies the deployment APIs give", (
         verdict(await lookup("hoodi", RECORDED_KEY.unknown, 500, body)),
         body,
       ).toBe("unavailable");
-    for (const status of [200, 400, 502, 503])
+    for (const status of [200, 400, 404, 502, 503])
       expect(
         verdict(
           await lookup(

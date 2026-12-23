@@ -600,16 +600,28 @@ const strip0x = (value: string) => value.replace(/^0x/i, "").toLowerCase();
 const WELL_FORMED_KEY = /^(0x)?[0-9a-fA-F]{96}$/;
 
 /**
- * The API's answer for a key it has no validator for. It gives the same
- * answer for a malformed key, so it counts only for a well-formed one.
+ * The API's answers for a key it has no validator for. Both have the same
+ * shape and differ in status and text.
+ *
+ * - 404 "validator not found": the API from ssv-api#671 on.
+ * - 500 "Failed to fetch validator by public key": the API before it. It
+ *   gives the same answer for a malformed key, so it counts only for a
+ *   well-formed one.
+ *
+ * Both are accepted, so the app works on either side of the API's release.
+ * The 500 can go once every deployment's API answers 404.
  */
-const NOT_REGISTERED_MESSAGE = "Failed to fetch validator by public key";
+const NOT_REGISTERED_REPLIES: Record<number, string> = {
+  404: "validator not found",
+  500: "Failed to fetch validator by public key",
+};
 
 const sameKeys = (value: Record<string, unknown>, keys: string[]) =>
   Object.keys(value).sort().join() === [...keys].sort().join();
 
 const isNotRegisteredReply = (status: number, text: string) => {
-  if (status !== 500) return false;
+  if (!Object.prototype.hasOwnProperty.call(NOT_REGISTERED_REPLIES, status))
+    return false;
   let body: unknown;
   try {
     body = JSON.parse(text);
@@ -619,11 +631,11 @@ const isNotRegisteredReply = (status: number, text: string) => {
   return (
     isRecord(body) &&
     sameKeys(body, ["statusCode", "message"]) &&
-    body.statusCode === 500 &&
+    body.statusCode === status &&
     isRecord(body.message) &&
     sameKeys(body.message, ["status", "message"]) &&
-    body.message.status === 500 &&
-    body.message.message === NOT_REGISTERED_MESSAGE
+    body.message.status === status &&
+    body.message.message === NOT_REGISTERED_REPLIES[status]
   );
 };
 
@@ -632,13 +644,14 @@ const isNotRegisteredReply = (status: number, text: string) => {
  *
  * A 2xx with the validator's record (at the top level, for this key and this
  * network) is "registered", whether or not the record says it was removed.
- * Exactly the API's 500 for an unknown key is "not registered", and only for
- * a well-formed key. Every other status (a 404 included: the route is not
- * served), body, timeout or network failure is reported as a failure.
+ * Exactly one of the API's two replies for an unknown key (see
+ * NOT_REGISTERED_REPLIES) is "not registered", and only for a well-formed
+ * key. Every other status, body (any other 404 included: the route is not
+ * served), timeout or network failure is reported as a failure.
  *
- * The API gives that same 500 when its own indexer fails, so an indexer
- * outage reads as "not registered"; the registry then refuses a key that is
- * already registered.
+ * The API that answers 500 for an unknown key gives that same 500 when its
+ * own indexer fails, so there an indexer outage reads as "not registered";
+ * the registry then refuses a key that is already registered.
  */
 export const readValidatorRegistration = async (
   context: RegistrationContext,

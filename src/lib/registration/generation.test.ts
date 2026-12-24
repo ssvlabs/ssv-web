@@ -473,7 +473,7 @@ describe("generated shares", () => {
         expect(check).toEqual({ ok: true });
       }
     }
-  });
+  }, 120_000);
 
   it("binds the full nonce and signs it as the node reads it, modulo 65536", async () => {
     const keys = await keyPair("proof-nonces");

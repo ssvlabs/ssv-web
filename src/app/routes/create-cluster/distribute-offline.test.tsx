@@ -445,6 +445,105 @@ describe("the offline command for a Hoodi registration", () => {
     expect(api.account).toHaveBeenCalledTimes(1);
   });
 
+  describe("while the account is read again for the page", () => {
+    const loading = {
+      status: "loading",
+      requestId: 2,
+      contextKey: context.key,
+    };
+    /** The owner returns to the window, which starts an account read. */
+    const returnToWindow = () => {
+      const reads = api.requestAccount.mock.calls.length;
+      page.act(() => void window.dispatchEvent(new Event("focus")));
+      expect(api.requestAccount.mock.calls.length).toBeGreaterThan(reads);
+      report({ account: loading });
+    };
+
+    it("keeps the command and its copy, and the first Next click goes on after its own account read", async () => {
+      const text = await withCommand();
+      await copied();
+      returnToWindow();
+      expect(command()).toBe(text);
+      expect(button(/^Copied$/)).toBeTruthy();
+      expect(button(/^Next$/)).toHaveProperty("disabled", false);
+      const account = deferred<object>();
+      api.account.mockReturnValueOnce(account.promise);
+      click(/^Next$/);
+      // the click reads the account itself and waits for that read
+      await page.waitFor(() => expect(api.account).toHaveBeenCalledTimes(2));
+      await quiet();
+      expect(shown()).not.toContain("the ceremony summary page");
+      account.resolve(accountRead());
+      await page.waitFor(() =>
+        expect(shown()).toContain("the ceremony summary page"),
+      );
+      expect(writes).toEqual([text]);
+    });
+
+    it("copies at the first click, after the click's own account read", async () => {
+      const text = await withCommand();
+      returnToWindow();
+      expect(command()).toBe(text);
+      await copied();
+      expect(api.account).toHaveBeenCalledTimes(1);
+      expect(writes).toEqual([text]);
+    });
+
+    it("copies nothing when the click's own read finds another nonce", async () => {
+      const text = await withCommand();
+      returnToWindow();
+      api.account.mockResolvedValue(accountRead(8));
+      click(/^Copy$/);
+      await page.waitFor(() =>
+        expect(shown()).toContain("Your account nonce changed"),
+      );
+      expect(writes).toEqual([]);
+      expect(button(/^Copied$/)).toBeNull();
+      // and the page's read brings the command for the new nonce
+      report({
+        account: { status: "ready", contextKey: context.key, nonce: 8 },
+      });
+      expect(command()).toBe(text.replace("--nonce 7 ", "--nonce 8 "));
+    });
+
+    it("shows the new nonce's command, not copied, once the read is in", async () => {
+      const text = await withCommand();
+      await copied();
+      returnToWindow();
+      report({
+        account: { status: "ready", contextKey: context.key, nonce: 8 },
+      });
+      expect(command()).toBe(text.replace("--nonce 7 ", "--nonce 8 "));
+      expect(button(/^Copied$/)).toBeNull();
+      expect(button(/^Next$/)).toHaveProperty("disabled", true);
+    });
+
+    it.each([
+      [
+        "fails",
+        { status: "failed", contextKey: context.key, reason: "unavailable" },
+        /could not read your account nonce/,
+      ],
+      [
+        "is for another context",
+        { status: "loading", requestId: 3, contextKey: "another context" },
+        /Loading your account nonce/,
+      ],
+      ["is discarded", idle, /Loading your account nonce/],
+    ])("shows no command when the read %s", async (_, account, notice) => {
+      await withCommand();
+      await copied();
+      returnToWindow();
+      report({ account });
+      expect(command()).toBeUndefined();
+      expect(shown()).toMatch(notice);
+      expect(button(/^Next$/)).toHaveProperty("disabled", true);
+      // a later read does not bring the old account back
+      report({ account: loading });
+      expect(command()).toBeUndefined();
+    });
+  });
+
   it.each(NOT_CURRENT)(
     "copies nothing and says why when %s at the click",
     async (_, change, why) => {

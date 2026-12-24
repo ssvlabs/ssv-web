@@ -1546,7 +1546,7 @@ describe("today's request", () => {
       ] as never[],
     });
     expect(reshare).toBe(
-      `docker pull ssvlabs/ssv-dkg:v3.1.1 && docker run --rm -v %cd%:/ssv-dkg/data -it "ssvlabs/ssv-dkg:v3.1.1" reshare --withdrawAddress 0x4444444444444444444444444444444444444444 --owner 0x1111111111111111111111111111111111111111 --nonce 7 --network mainnet --operatorIDs 11,25,37,42 --operatorsInfo "${info([11, 25, 37, 42, 58]).replace(/"/g, '\\"')}" --newOperatorIDs 58 --proofsFilePath ./data/proofs.json --signatures abcd --outputPath ./data --logLevel info --logFormat json --logLevelFormat capitalColor --logFilePath ./data/debug.log --tlsInsecure`,
+      `docker pull ssvlabs/ssv-dkg:v3.1.1 && docker run --rm -v "%cd%:/ssv-dkg/data" -it "ssvlabs/ssv-dkg:v3.1.1" reshare --withdrawAddress 0x4444444444444444444444444444444444444444 --owner 0x1111111111111111111111111111111111111111 --nonce 7 --network mainnet --operatorIDs 11,25,37,42 --operatorsInfo "${info([11, 25, 37, 42, 58]).replace(/"/g, '\\"')}" --newOperatorIDs 58 --proofsFilePath ./data/proofs.json --signatures abcd --outputPath ./data --logLevel info --logFormat json --logLevelFormat capitalColor --logFilePath ./data/debug.log --tlsInsecure`,
     );
   });
 });
@@ -2265,11 +2265,12 @@ describe("ceremony command", () => {
       const { c } = signed;
       for (const os of SYSTEMS) {
         const command = commandFor(signed, os);
-        const mount = os === "windows" ? "%cd%" : '"$(pwd)"';
+        const mount =
+          os === "windows" ? '"%cd%:/ssv-dkg/data"' : '"$(pwd)":/ssv-dkg/data';
         const all = [...new Set([...c.oldIds, ...(c.newIds ?? [])])];
         expect(command).toBe(
           [
-            `docker pull ${DKG_POP_IMAGE} && docker run --rm -v ${mount}:/ssv-dkg/data -it "${DKG_POP_IMAGE}" ${c.kind}`,
+            `docker pull ${DKG_POP_IMAGE} && docker run --rm -v ${mount} -it "${DKG_POP_IMAGE}" ${c.kind}`,
             `--operatorIDs ${[...c.oldIds].sort((a, b) => a - b).join(",")}`,
             ...(c.newIds
               ? [

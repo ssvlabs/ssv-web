@@ -287,6 +287,10 @@ const operatorsInfo = (os: OsName, operators: Operator[]) => {
   return os === "windows" ? `"${json.replace(/"/g, '\\"')}"` : `'${json}'`;
 };
 
+/** The folder the command is run in, mounted at `path`, quoted for the system's shell. */
+const mountOf = (os: OsName, path: string) =>
+  os === "windows" ? `"%cd%:${path}"` : `"$(pwd)":${path}`;
+
 /** The ceremony command the page shows today, new and outdated client. */
 const legacyDkg = (
   os: OsName,
@@ -297,16 +301,15 @@ const legacyDkg = (
   nonce: number,
   validators: number,
 ) => {
-  const dir = os === "windows" ? "%cd%" : '"$(pwd)"';
   const ids = sortedPairs(operators)
     .map((o) => o.id)
     .join(",");
-  const mount = version === "3.1.1" ? "/ssv-dkg/data" : "/data";
+  const mount = mountOf(os, version === "3.1.1" ? "/ssv-dkg/data" : "/data");
   const tail =
     version === "3.1.1"
       ? "--logFilePath ./data/debug.log --outputPath ./data --tlsInsecure"
       : "--logFilePath /data/debug.log --outputPath /data";
-  return `docker pull ssvlabs/ssv-dkg:v${version} && docker run --rm -v ${dir}:${mount} -it "ssvlabs/ssv-dkg:v${version}" init --owner ${owner} --nonce ${nonce} --withdrawAddress ${WITHDRAWAL} --operatorIDs ${ids} --operatorsInfo ${operatorsInfo(os, operators)} --network ${chain} --validators ${validators} ${tail}`;
+  return `docker pull ssvlabs/ssv-dkg:v${version} && docker run --rm -v ${mount} -it "ssvlabs/ssv-dkg:v${version}" init --owner ${owner} --nonce ${nonce} --withdrawAddress ${WITHDRAWAL} --operatorIDs ${ids} --operatorsInfo ${operatorsInfo(os, operators)} --network ${chain} --validators ${validators} ${tail}`;
 };
 
 const popDkg = (
@@ -317,11 +320,10 @@ const popDkg = (
   nonce: number,
   validators: number,
 ) => {
-  const dir = os === "windows" ? "%cd%" : '"$(pwd)"';
   const ids = sortedPairs(operators)
     .map((o) => o.id)
     .join(",");
-  return `docker pull ${DKG_POP_IMAGE} && docker run --rm -v ${dir}:/ssv-dkg/data -it "${DKG_POP_IMAGE}" init --owner ${owner} --nonce ${nonce} --withdrawAddress ${WITHDRAWAL} --operatorIDs ${ids} --operatorsInfo ${operatorsInfo(os, operators)} --network ${network} --validators ${validators} --logFilePath ./data/debug.log --outputPath ./data --tlsInsecure`;
+  return `docker pull ${DKG_POP_IMAGE} && docker run --rm -v ${mountOf(os, "/ssv-dkg/data")} -it "${DKG_POP_IMAGE}" init --owner ${owner} --nonce ${nonce} --withdrawAddress ${WITHDRAWAL} --operatorIDs ${ids} --operatorsInfo ${operatorsInfo(os, operators)} --network ${network} --validators ${validators} --logFilePath ./data/debug.log --outputPath ./data --tlsInsecure`;
 };
 
 // ----- reading a command the way the tools read it ----------------------------
@@ -1014,6 +1016,29 @@ describe("ceremony command", () => {
           tlsInsecure: true,
         });
       }
+    }
+  });
+
+  it("mounts a folder with a space, and a drive root, as one argument on Windows", async () => {
+    const k = await loadFor("windows");
+    const result = okContext(STAGE_HOODI, "pop");
+    const command = k.dkgInitCommandFor(targetOf(result, ready(result, 7)), {
+      dkgVersion: "4.0.0-hoodi.0",
+      operators: OPERATORS.slice(0, 4),
+      withdrawalAddress: WITHDRAWAL,
+      validatorsCount: 1,
+      os: "windows",
+    });
+    const plain = readDkgCommand("windows", command);
+    // `cmd` puts the folder in place of %cd% before docker splits the line
+    for (const folder of ["C:\\Users\\Jo Doe\\my keys", "C:\\", "D:\\keys"]) {
+      const read = readDkgCommand(
+        "windows",
+        command.replace("%cd%", () => folder),
+      );
+      expect(read.volume).toBe(`${folder}:/ssv-dkg/data`);
+      expect(read.image).toBe(plain.image);
+      expect(read.options).toEqual(plain.options);
     }
   });
 

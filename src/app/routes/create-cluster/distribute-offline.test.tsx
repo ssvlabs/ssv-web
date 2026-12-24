@@ -445,6 +445,68 @@ describe("the offline command for a Hoodi registration", () => {
     expect(api.account).toHaveBeenCalledTimes(1);
   });
 
+  describe("the values the owner entered", () => {
+    /** The command's validator count and withdrawal type, as written. */
+    const tail = (text: string) =>
+      text.slice(text.indexOf("--validators ")).split(" --logFilePath")[0];
+
+    it("makes a compounding command with the count and the amount entered", async () => {
+      page.open();
+      await page.waitFor(() => expect(input("validators")).toBeTruthy());
+      expect(selected(/^Compounding$/)).toBe(true);
+      page.fireEvent.input(input("validators")!, { target: { value: "5" } });
+      page.fireEvent.input(input("effectiveBalance")!, {
+        target: { value: "100" },
+      });
+      await enter();
+      const text = await page.waitFor(() => {
+        expect(command()).toBeTruthy();
+        return command()!;
+      });
+      // 100 ETH in Gwei
+      expect(tail(text)).toBe(
+        "--validators 5 --compounding --amount 100000000000",
+      );
+      expect(text).toContain(`--withdrawAddress ${withdrawal} `);
+      // and the copy is that command
+      await copied();
+      expect(writes).toEqual([text]);
+    });
+
+    it("makes a regular command with the count entered, and no amount", async () => {
+      page.open();
+      await page.waitFor(() => expect(input("validators")).toBeTruthy());
+      // an amount entered on the other tab is not used
+      page.fireEvent.input(input("effectiveBalance")!, {
+        target: { value: "100" },
+      });
+      selectTab(/^Regular Withdrawals$/);
+      await page.waitFor(() =>
+        expect(selected(/^Regular Withdrawals$/)).toBe(true),
+      );
+      expect(input("effectiveBalance")).toBeNull();
+      page.fireEvent.input(input("validators")!, { target: { value: "12" } });
+      await enter();
+      const text = await page.waitFor(() => {
+        expect(command()).toBeTruthy();
+        return command()!;
+      });
+      expect(tail(text)).toBe("--validators 12");
+      expect(text).not.toContain("--compounding");
+      expect(text).not.toContain("--amount");
+      await copied();
+      expect(writes).toEqual([text]);
+      // back on the first tab, the command is the compounding one again
+      selectTab(/^Compounding$/);
+      await page.waitFor(() =>
+        expect(command() && tail(command()!)).toBe(
+          "--validators 12 --compounding --amount 100000000000",
+        ),
+      );
+      expect(button(/^Copied$/)).toBeNull();
+    });
+  });
+
   describe("while the account is read again for the page", () => {
     const loading = {
       status: "loading",

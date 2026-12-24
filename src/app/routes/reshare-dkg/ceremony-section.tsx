@@ -1,3 +1,4 @@
+import { WindowsCommandLengthNotice } from "@/components/offline-generation/windows-command-length-notice";
 import { Card, CardHeader } from "@/components/ui/card.tsx";
 import { Text } from "@/components/ui/text.tsx";
 import { Button } from "@/components/ui/button.tsx";
@@ -226,6 +227,10 @@ const CeremonySection = ({
                       </Button>
                     </div>
                   </div>
+                  <WindowsCommandLengthNotice
+                    command={cmd.data}
+                    os={selectedOs}
+                  />
                   <div className="flex bg-gray-700 text-gray-50 text-sm p-4 py-2 pr-2 rounded-lg items-center gap-4 w-full overflow-hidden">
                     <Text className="flex-1 overflow-hidden text-ellipsis whitespace-nowrap max-w-full">
                       {cmd.isLoading ? <Spinner /> : cmd.data}

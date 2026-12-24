@@ -1042,6 +1042,40 @@ describe("ceremony command", () => {
     }
   });
 
+  it("says when a Windows command is too long for Command Prompt, and only then", async () => {
+    const k = await loadFor("windows");
+    const result = okContext(STAGE_HOODI, "pop");
+    // operator keys of the real length: base64 of an RSA-2048 public key PEM
+    const realistic = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        ...OPERATORS[i % OPERATORS.length],
+        id: i + 1,
+        public_key: String(i).padStart(2, "0") + "A".repeat(610),
+      }));
+    const commandFor = (count: number, os: "windows" | "linux") =>
+      k.dkgInitCommandFor(targetOf(result, ready(result, 7)), {
+        dkgVersion: "4.0.0-hoodi.0",
+        operators: realistic(count),
+        withdrawalAddress: WITHDRAWAL,
+        validatorsCount: 1,
+        os,
+      });
+    expect(k.CMD_MAX_COMMAND_LENGTH).toBe(8191);
+    for (const count of [4, 7, 10]) {
+      expect(k.exceedsCmdLimit(commandFor(count, "windows"), "windows")).toBe(
+        false,
+      );
+    }
+    const long = commandFor(13, "windows");
+    expect(long.length).toBeGreaterThan(8191);
+    expect(k.exceedsCmdLimit(long, "windows")).toBe(true);
+    // the limit is Command Prompt's: the other systems' commands are not held to it
+    expect(k.exceedsCmdLimit(commandFor(13, "linux"), "linux")).toBe(false);
+    expect(k.exceedsCmdLimit("x".repeat(8191), "windows")).toBe(false);
+    expect(k.exceedsCmdLimit("x".repeat(8192), "windows")).toBe(true);
+    expect(k.exceedsCmdLimit(undefined, "windows")).toBe(false);
+  });
+
   it("counts validators per ceremony from 1 to 100, separately from registration transaction limits", async () => {
     const k = await loadFor("mac");
     const result = okContext(STAGE_HOODI, "pop");

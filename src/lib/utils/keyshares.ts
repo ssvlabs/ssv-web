@@ -202,6 +202,18 @@ export const generateSSVKeysCMD = ({
   ]);
 };
 
+/** The longest command line Windows Command Prompt (cmd.exe) accepts. */
+export const CMD_MAX_COMMAND_LENGTH = 8191;
+
+/** Whether the command for the selected system is too long for cmd.exe. */
+export const exceedsCmdLimit = (
+  command: string | null | undefined,
+  os: string,
+): boolean =>
+  os === "windows" &&
+  typeof command === "string" &&
+  command.length > CMD_MAX_COMMAND_LENGTH;
+
 /**
  * The `docker run -v` argument that mounts the folder the command is run in,
  * quoted so that a folder with a space stays one argument. On Windows (`cmd`)

@@ -198,7 +198,7 @@ const loadPage = async () => {
   const { createElement, StrictMode } = await import("react");
   const testing = await import("@testing-library/react");
   const { MemoryRouter } = await import("react-router-dom");
-  const { QueryClient, QueryClientProvider } = await import(
+  const { QueryClient, QueryClientProvider, onlineManager } = await import(
     "@tanstack/react-query"
   );
   const dkg = await import("@/lib/utils/dkg.ts");
@@ -213,6 +213,11 @@ const loadPage = async () => {
   return {
     ...testing,
     dkg,
+    /** The connection drops and comes back, which reads the credentials again. */
+    reconnect: () => {
+      onlineManager.setOnline(false);
+      onlineManager.setOnline(true);
+    },
     /** Opens the entry page for a context, or for a result without one. */
     open: (change: object = {}, result?: Result) => {
       const given = result ?? { ok: true, context: { ...context, ...change } };
@@ -237,6 +242,11 @@ const loadPage = async () => {
             { ok: true, context: { ...context, ...change, ...next.context } },
             next.account ?? { status: "idle" },
           );
+          view.rerender(tree());
+        },
+        /** The hook has no context for a moment: the page is blocked. */
+        lose: (reason: string) => {
+          give({ ok: false, reason }, { status: "idle" });
           view.rerender(tree());
         },
       };
@@ -861,6 +871,122 @@ describe("resign and reshare with credentials from the API", () => {
       // the signed command stays, to try again
       expect(command()).toBe(text);
       expect(button(/^DKG Ceremony Initiated$/)).toBeTruthy();
+    });
+  });
+
+  describe("after the ceremony started", () => {
+    /** Signs, copies and goes on to the "remove" or the "register" step. */
+    const startedAt = async (step: "remove" | "register") => {
+      const text = await signed();
+      await copied();
+      click(/^DKG Ceremony Initiated$/);
+      await page.waitFor(() =>
+        expect(button(/^Validators Removed$/)).toBeTruthy(),
+      );
+      if (step === "register") {
+        click(/^Validators Removed$/);
+        await page.screen.findByRole("link", { name: /Register Validator/ });
+      }
+      return text;
+    };
+    const atStep = (step: "remove" | "register") =>
+      step === "remove"
+        ? button(/^Validators Removed$/)
+        : page.screen.queryByRole("link", { name: /Register Validator/ });
+    /** A click on the copy button, whatever it says, and what it wrote. */
+    const copyAgain = async () => {
+      const before = writes.length;
+      click(/^(Copy|Copied)$/);
+      await quiet();
+      return writes.slice(before).filter(Boolean);
+    };
+    const STEPS = ["remove", "register"] as const;
+    const BLOCKS = ["wrong-chain", "no-chain-data", "stalled-head"];
+
+    describe.each(STEPS)("in the %s step", (step) => {
+      it.each(BLOCKS)(
+        "keeps the step when the context is lost for a moment (%s), and copies nothing meanwhile",
+        async (reason) => {
+          const view = page.open();
+          const text = await startedAt(step);
+          view.lose(reason);
+          await quiet();
+          expect(atStep(step)).toBeTruthy();
+          expect(button(/^Sign$/)).toBeNull();
+          // nothing that needs the context acts without it
+          expect(await copyAgain()).toEqual([]);
+          expect(api.requestSignature).toHaveBeenCalledTimes(1);
+          // the same context comes back
+          view.learn({});
+          await quiet();
+          expect(atStep(step)).toBeTruthy();
+          expect(button(/^Sign$/)).toBeNull();
+          expect(shown()).not.toMatch(CHANGED);
+          expect(command()).toBe(text);
+          expect(await copyAgain()).toEqual([text]);
+          expect(api.requestSignature).toHaveBeenCalledTimes(1);
+        },
+      );
+
+      it("keeps the step after one failed credentials read, and copies nothing until a good one", async () => {
+        page.open();
+        const text = await startedAt(step);
+        const lookups = api.credentials.mock.calls.length;
+        api.credentials.mockRejectedValue(new Error("offline"));
+        page.reconnect();
+        await page.waitFor(() =>
+          expect(api.credentials.mock.calls.length).toBeGreaterThan(lookups),
+        );
+        await quiet();
+        expect(atStep(step)).toBeTruthy();
+        expect(button(/^Sign$/)).toBeNull();
+        expect(await copyAgain()).toEqual([]);
+        api.credentials.mockResolvedValue(credential("0x02"));
+        page.reconnect();
+        await quiet();
+        expect(atStep(step)).toBeTruthy();
+        expect(shown()).not.toMatch(CHANGED);
+        expect(command()).toBe(text);
+        expect(await copyAgain()).toEqual([text]);
+        expect(api.requestSignature).toHaveBeenCalledTimes(1);
+      });
+
+      it("goes back to signing for another context", async () => {
+        const view = page.open();
+        await startedAt(step);
+        view.lose("wrong-chain");
+        await quiet();
+        expect(atStep(step)).toBeTruthy();
+        // another owner, network or mode
+        view.learn({ context: { key: "another" } });
+        await page.waitFor(() => expect(shown()).toMatch(CHANGED));
+        expect(atStep(step)).toBeNull();
+        expect(command()).toBeNull();
+        expect(button(/^Sign$/)).toBeTruthy();
+      });
+
+      it.each([
+        ["another type", credential("0x01")],
+        ["another address", credential("0x02", owner)],
+        ["none", { withdraw_credentials: `0x00${"11".repeat(31)}` }],
+      ])(
+        "goes back to signing when a good read gives other credentials (%s)",
+        async (_, other) => {
+          page.open();
+          await startedAt(step);
+          // a failed read first: it alone changes nothing
+          api.credentials.mockRejectedValue(new Error("offline"));
+          page.reconnect();
+          await quiet();
+          expect(atStep(step)).toBeTruthy();
+          api.credentials.mockResolvedValue(other);
+          page.reconnect();
+          await page.waitFor(() => expect(atStep(step)).toBeNull());
+          await quiet();
+          expect(command()).toBeNull();
+          expect(button(/^(Copy|Copied)$/)).toBeNull();
+        },
+      );
     });
   });
 });

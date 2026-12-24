@@ -444,25 +444,37 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   // Once a manual request's ceremony was started, its validator is removed
   // from the cluster as the page asks, which ends the entry but not the steps
   // left. Credentials the API gives now do, whatever they are.
+  // For the others, only a good read that gives something else does: a read
+  // that failed, or none while the context is away, says nothing about them.
   const withdrawalChanged =
     signed &&
     (signed.manual
       ? inputWithdrawal !== null
-      : !sameWithdrawal(inputWithdrawal, {
+      : credentials.isSuccess &&
+        !sameWithdrawal(inputWithdrawal, {
           address: signed.request.withdrawalAddress,
           compounding: signed.request.compounding,
         }));
+  // Another owner, network or mode; not a moment without any context.
+  const contextChanged =
+    signed && context !== null && context.key !== signed.contextKey;
 
   // A change of any input discards what was prepared or signed (applied while
   // rendering, so no render shows a command for other inputs). React may
   // discard such a render and the state it set, but not the ref, so both are
   // compared.
+  // Once the ceremony was started, the owner is sent back to sign only for
+  // another context or other credentials: a wallet that disconnects for a
+  // moment, a stalled head or one failed credentials read keeps the step.
+  // The inputs then stay different from the signed ones until they are back,
+  // so a Copy meanwhile writes nothing (its own account read, and
+  // `decideCeremonyStep`).
   const steps = [stateRef.current, state];
   const account = registration.account;
   const accountRef = useRef(account);
   accountRef.current = account;
   if (
-    (progress === "ceremony" || withdrawalChanged) &&
+    (progress === "ceremony" || withdrawalChanged || contextChanged) &&
     steps.some((s) => s.inputs !== inputsKey)
   ) {
     const wasSigned = steps.some((s) => s.step.status === "signed");

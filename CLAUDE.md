@@ -164,7 +164,11 @@ Three deployment environments, each triggered by a specific branch:
 | `main-preview` | Preview | preview.app.ssv.network |
 | `temporary-hoodi-deploy` | Production (Hoodi) | app.ssv.network |
 
-**Stage contract addresses** are defined once as job-level env vars (`STAGE_SETTER_CONTRACT_ADDRESS`, `STAGE_GETTER_CONTRACT_ADDRESS`) and referenced in both the `Set stage SSV networks config` step and `Check ABI compatibility` step.
+**Stage contract addresses** are job-level env vars (`STAGE_SETTER_CONTRACT_ADDRESS`, `STAGE_GETTER_CONTRACT_ADDRESS`), referenced in both the `Set stage SSV networks config` step and `Check ABI compatibility` step.
+
+**The Hoodi deployments are pinned a second time** in `REVIEWED_DEPLOYMENTS` (`src/lib/registration/context.ts`): registry, views contract and a digest of the API base (`sha256` of `<api>/<apiVersion>/<apiNetwork>`), for Hoodi production and Hoodi stage. The app refuses a Hoodi build whose network entry differs from that list, so a redeployed contract or a moved API has to be changed in the workflow and in that list together. The `Run tests` step catches a mismatch (`registration deployment` tests in `src/lib/registration/compatibility.test.ts`).
+
+The `Run tests` step runs `pnpm run test:run` on every push, with the production network config as `VITE_SSV_NETWORKS`.
 
 The `Check ABI compatibility` step runs on every `stage` push and verifies local ABI files match the deployed contracts via `scripts/check-abi.js`.
 

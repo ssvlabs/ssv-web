@@ -9,6 +9,11 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import type { Address } from "abitype";
 import { useChainId } from "wagmi";
 import { useLocalStorage } from "react-use";
+import {
+  importCapacityFrom,
+  importCapacityIds,
+  type Capacity,
+} from "@/lib/registration/selection";
 
 type Props = {
   account: Address;
@@ -110,4 +115,39 @@ export const useOperatorsUsability = (
     ...options,
     enabled: Boolean(operators.data && enabled),
   });
+};
+
+/**
+ * The capacity the import with proofs is bounded by, for the operators of the
+ * imported file. It is read fresh, and never taken as zero or unlimited while
+ * a read is missing or failed.
+ */
+export const useImportCapacity = ({
+  account,
+  operatorIds,
+  enabled,
+}: {
+  account: Address | undefined;
+  operatorIds: readonly number[];
+  enabled: boolean;
+}): Capacity => {
+  const ids = importCapacityIds(operatorIds);
+  const on = enabled && ids.length > 0 && Boolean(account);
+  const limit = useGetValidatorsPerOperatorLimit({ enabled: on });
+  const operators = useOperators(ids, { enabled: on, staleTime: 0 });
+  const chainId = useChainId();
+  const permitted = useQuery({
+    queryKey: ["import-operators-permitted", account, operators.data, chainId],
+    queryFn: () =>
+      Promise.all(
+        operators.data!.map((operator) =>
+          canAccountUseOperator(account!, operator),
+        ),
+      ),
+    enabled: on && Boolean(operators.data),
+    staleTime: 0,
+    gcTime: 0,
+  });
+  if (!on) return { status: "loading" };
+  return importCapacityFrom({ operatorIds, limit, operators, permitted });
 };

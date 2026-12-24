@@ -1,5 +1,4 @@
-import type { ControllerRenderProps } from "react-hook-form";
-import type { Address } from "abitype";
+import type { ComponentPropsWithRef } from "react";
 import { Button } from "@/components/ui/button.tsx";
 import { Input } from "@/components/ui/input.tsx";
 
@@ -12,15 +11,13 @@ export const DkgAddressInput = ({
   acceptedButtonLabel,
   "data-testid": testId,
 }: {
-  field: ControllerRenderProps<
-    {
-      ownerAddress: Address | string;
-      withdrawAddress: Address | string;
-      signature: string;
-      effectiveBalance: bigint;
-    },
-    "ownerAddress" | "withdrawAddress" | "signature"
-  >;
+  field: Pick<
+    ComponentPropsWithRef<typeof Input>,
+    "onChange" | "onBlur" | "ref"
+  > & {
+    name: "ownerAddress" | "withdrawAddress";
+    value: string;
+  };
   isInputDisabled: boolean;
   isAcceptedButtonDisabled: boolean;
   value: string;

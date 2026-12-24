@@ -19,10 +19,7 @@ export const Launchpad: FC = () => {
         by="history"
       />
       <Card className="w-full">
-        <Text
-          data-testid="create-cluster-launchpad-title"
-          variant="headline4"
-        >
+        <Text data-testid="create-cluster-launchpad-title" variant="headline4">
           Visit Ethereum Launchpad
         </Text>
         <div className="space-y-2">

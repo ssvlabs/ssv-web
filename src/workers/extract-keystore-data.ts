@@ -1,11 +1,11 @@
 import { Buffer } from "buffer";
 import type { SSVKeys as SSVKeysType } from "@ssv-labs/ssv-sdk/keys";
+import { describeGenerationError } from "@/lib/registration/generate";
 self.Buffer = Buffer;
 
 type ExtractedKeys = Awaited<ReturnType<SSVKeysType["extractKeys"]>>;
 
-const { SSVKeys } = await import("@ssv-labs/ssv-sdk/keys");
-const ssvKeys = new SSVKeys();
+const { extractKeys } = await import("@/hooks/use-extract-keystore-data");
 
 export type KeystoreDataMessage = MessageEvent<{
   file: File;
@@ -14,7 +14,8 @@ export type KeystoreDataMessage = MessageEvent<{
 
 export type KeystoreResponseMessage = MessageEvent<
   | {
-      error: Error;
+      /** A message for the person; never the password or the reader's error. */
+      error: string;
       data: null;
     }
   | {
@@ -24,17 +25,13 @@ export type KeystoreResponseMessage = MessageEvent<
 >;
 
 self.onmessage = async function (e: KeystoreDataMessage) {
+  const { file, password } = e.data;
   try {
-    const { file, password } = e.data;
-    const text = await file.text();
-    const result = await ssvKeys.extractKeys(text, password);
-    self.postMessage({
-      error: null,
-      data: result,
-    });
+    const data = await extractKeys({ file, password });
+    self.postMessage({ error: null, data });
   } catch (error) {
     self.postMessage({
-      error,
+      error: describeGenerationError(error),
       data: null,
     });
   }

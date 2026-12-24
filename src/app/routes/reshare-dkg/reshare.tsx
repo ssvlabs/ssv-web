@@ -4,6 +4,10 @@ import { UnhealthyOperatorsList } from "@/components/offline-generation/unhealth
 import { Button } from "@/components/ui/button.tsx";
 import { Link } from "react-router-dom";
 import { useOperatorsDKGHealth } from "@/hooks/operator/use-operator-dkg-health.ts";
+import {
+  withdrawalErrors,
+  useGetWithdrawCredentials,
+} from "@/hooks/operator/useGetWithdrawCredentials";
 import { Container } from "@/components/ui/container";
 import { Card } from "@/components/ui/card";
 import { Text } from "@/components/ui/text.tsx";
@@ -13,13 +17,20 @@ import { motion } from "framer-motion";
 import { cn } from "@/lib/utils/tw.ts";
 import { isContractWallet } from "@/hooks/account/use-account.ts";
 import { useClusterPageParams } from "@/hooks/cluster/use-cluster-page-params.ts";
+import { useRegistrationContext } from "@/hooks/use-registration-context";
+import { ceremonyKindFor } from "@/lib/utils/dkg.ts";
+import ProofReshare from "@/app/routes/reshare-dkg/proof-reshare.tsx";
+import { useSSVNetworkDetails } from "@/hooks/use-ssv-network-details";
+import { usesUnboundPath } from "@/lib/registration/generate";
 
-const Reshare = () => {
+/** Today's resign and reshare (mainnet, and Hoodi before share proofs). */
+const LegacyReshare = () => {
   const context = useBulkActionContext();
   // The command includes both sets of endpoints, even when only some IDs change.
   const { operators: previous, newOperators } = context.dkgReshareState;
   const operators = uniqBy([...previous, ...newOperators], "id");
   const health = useOperatorsDKGHealth(operators);
+  const credentials = useGetWithdrawCredentials(health.data);
   const reshareAccepted =
     health.canUseAddresses &&
     newOperators.every((op) =>
@@ -49,7 +60,7 @@ const Reshare = () => {
   }
 
   return reshareAccepted ? (
-    <ReshareDkg />
+    <ReshareDkg key={credentials.key} credentials={credentials} />
   ) : (
     <Container
       data-testid="reshare-unhealthy-operators-page"
@@ -66,6 +77,9 @@ const Reshare = () => {
         >
           Pick the cluster of network operators to run your validator
         </Text>
+        {credentials.error === "unsupported" && !!health.data?.length && (
+          <Text>{withdrawalErrors.unsupported}</Text>
+        )}
         <UnhealthyOperatorsList
           isMultiSigFlow={isContractWallet()}
           operators={operators ?? []}
@@ -83,6 +97,29 @@ const Reshare = () => {
         </Button>
       </Card>
     </Container>
+  );
+};
+
+/**
+ * Resign and reshare on Hoodi follow the registration context: today's flow
+ * before the pause; with share proofs once a deployment requires them, paused
+ * around the switch, and not offered while the network, wallet or registry
+ * cannot be confirmed.
+ */
+const ContextReshare = () => {
+  const registration = useRegistrationContext();
+  const kind = ceremonyKindFor(registration.result);
+  if (kind === "legacy") return <LegacyReshare />;
+  return <ProofReshare registration={registration} />;
+};
+
+/** Mainnet keeps today's flow whatever the registration context says. */
+const Reshare = () => {
+  const network = useSSVNetworkDetails();
+  return usesUnboundPath(network?.networkId) ? (
+    <LegacyReshare />
+  ) : (
+    <ContextReshare />
   );
 };
 

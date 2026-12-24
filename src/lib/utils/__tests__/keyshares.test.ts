@@ -7,7 +7,12 @@ vi.mock("@/wagmi/config", () => ({
   config: {},
 }));
 
-import { generateSSVKeysDockerCMD } from "@/lib/utils/keyshares";
+import {
+  dkgInitCommandFor,
+  generateSSVKeysDockerCMD,
+  offlineCommandKey,
+  type OfflineCommandTarget,
+} from "@/lib/utils/keyshares";
 import type { Operator } from "@/types/api";
 import { parseGwei } from "viem";
 
@@ -59,6 +64,57 @@ const baseParams = {
   validatorsCount: 1,
   os: "linux" as const,
 };
+
+describe.each(["hoodi", "hoodi-stage"] as const)(
+  "proof init on %s",
+  (network) => {
+    const target: OfflineCommandTarget = {
+      kind: "pop",
+      network,
+      chainId: 560048,
+      owner: baseParams.account,
+      nonce: 65536,
+      contextKey: network,
+    };
+    const init = (effectiveBalanceGwei?: bigint) =>
+      dkgInitCommandFor(target, {
+        dkgVersion: "4.0.0-hoodi.0",
+        operators: baseParams.operators.map((op) => ({
+          ...op,
+          public_key: `key${op.id}`,
+          dkg_address: `https://op-${op.id}.example`,
+        })),
+        withdrawalAddress: baseParams.withdrawalAddress,
+        validatorsCount: 2,
+        os: "linux",
+        effectiveBalanceGwei,
+      });
+
+    it.each([32n, 64n, 2048n])("uses Gwei per validator at %s ETH", (eth) => {
+      const command = init(eth * 1_000_000_000n);
+      expect(command).toContain('"ssvlabs/ssv-dkg:v4.0.0-hoodi.0" init');
+      expect(command).toContain("--nonce 65536 ");
+      expect(command).toContain(
+        `--network ${network} --validators 2 --compounding --amount ${eth}000000000 `,
+      );
+      expect(command.match(/--amount /g)).toHaveLength(1);
+    });
+
+    it("binds copy to the amount and credential type, including at 32 ETH", () => {
+      const standard = init();
+      expect(standard).not.toMatch(/--compounding|--amount/);
+      const keys = [standard, init(32_000_000_000n), init(64_000_000_000n)].map(
+        (command) => offlineCommandKey(target, command),
+      );
+      expect(new Set(keys).size).toBe(3);
+    });
+
+    it.each([32n, 31_999_999_999n, 2_048_000_000_001n])(
+      "refuses an out-of-range amount of %s Gwei",
+      (amount) => expect(() => init(amount)).toThrow(/32 to 2048 ETH/),
+    );
+  },
+);
 
 describe("util:keyshares - generateSSVKeysDockerCMD compounding flag", () => {
   it("does NOT include --compounding when flag omitted", () => {
@@ -301,7 +357,7 @@ describe("util:keyshares - generateSSVKeysDockerCMD init branch (old vs new vers
       ...baseParams,
       version: "2.1.0",
     });
-    expect(cmd).toContain("$(pwd):/data ");
+    expect(cmd).toContain('"$(pwd)":/data ');
     expect(cmd).not.toContain("/ssv-dkg/data");
     expect(cmd).toContain("--logFilePath /data/debug.log");
     expect(cmd).toContain("--outputPath /data");
@@ -310,7 +366,7 @@ describe("util:keyshares - generateSSVKeysDockerCMD init branch (old vs new vers
 
   it("new version (3.1.1): mounts /ssv-dkg/data, includes --tlsInsecure, ./data log paths", () => {
     const cmd = generateSSVKeysDockerCMD(baseParams);
-    expect(cmd).toContain("$(pwd):/ssv-dkg/data");
+    expect(cmd).toContain('"$(pwd)":/ssv-dkg/data');
     expect(cmd).toContain("--logFilePath ./data/debug.log");
     expect(cmd).toContain("--outputPath ./data");
     expect(cmd).toContain("--tlsInsecure");

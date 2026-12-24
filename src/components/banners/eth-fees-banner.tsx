@@ -28,7 +28,16 @@ export const EthFeesBanner: FC = () => {
           variant="body-2-medium"
           className="text-white text-center"
         >
-          ETH fees are now active. A default ETH fee has been applied to your operators. You may update this fee at any time in your dashboard. <Link data-testid="eth-fees-banner-read-more-link" className={"text-[#7F35BA] underline"} target={"_blank"} to={'http://docs.ssv.network/operators/operator-onboarding/'}>Read more.</Link>
+          ETH fees are now active. A default ETH fee has been applied to your
+          operators. You may update this fee at any time in your dashboard.{" "}
+          <Link
+            data-testid="eth-fees-banner-read-more-link"
+            className={"text-[#7F35BA] underline"}
+            target={"_blank"}
+            to={"http://docs.ssv.network/operators/operator-onboarding/"}
+          >
+            Read more.
+          </Link>
         </Text>
       </div>
       <button

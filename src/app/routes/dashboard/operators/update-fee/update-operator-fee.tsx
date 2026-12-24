@@ -191,9 +191,9 @@ export const UpdateOperatorFee: FC<ComponentPropsWithoutRef<"div">> = ({
             <Alert variant="warning">
               <AlertDescription>
                 This fee is below the minimum for public operators (
-                {formatUnits(globals.SOFT_MIN_OPERATOR_YEARLY_FEE, 18)} ETH). You may
-                still update it, but your operator will be hidden by default in
-                the operator selection table.
+                {formatUnits(globals.SOFT_MIN_OPERATOR_YEARLY_FEE, 18)} ETH).
+                You may still update it, but your operator will be hidden by
+                default in the operator selection table.
               </AlertDescription>
             </Alert>
           )}

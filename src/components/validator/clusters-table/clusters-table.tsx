@@ -101,7 +101,10 @@ export const ClusterTable: FCProps = ({
   };
 
   return (
-    <div data-testid="dashboard-clusters-table" className="flex flex-col w-full">
+    <div
+      data-testid="dashboard-clusters-table"
+      className="flex flex-col w-full"
+    >
       <Table
         className={cn(className, "w-full rounded-t-xl overflow-hidden")}
         {...props}

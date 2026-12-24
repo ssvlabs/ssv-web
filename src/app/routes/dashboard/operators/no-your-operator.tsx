@@ -10,7 +10,10 @@ export const NoYourOperator: FC<ComponentPropsWithoutRef<"div">> = () => {
       className="flex flex-col gap-4 items-center justify-center h-full"
     >
       <div className="flex flex-col gap-1">
-        <Text data-testid="dashboard-no-your-operator-title" variant="body-1-bold">
+        <Text
+          data-testid="dashboard-no-your-operator-title"
+          variant="body-1-bold"
+        >
           Not your operator
         </Text>
         <Text

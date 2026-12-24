@@ -10,7 +10,10 @@ export const OperatorNotFound: FC<ComponentPropsWithoutRef<"div">> = () => {
       className="flex flex-col gap-4 items-center justify-center h-full"
     >
       <div className="flex flex-col gap-1">
-        <Text data-testid="dashboard-operator-not-found-title" variant="body-1-bold">
+        <Text
+          data-testid="dashboard-operator-not-found-title"
+          variant="body-1-bold"
+        >
           Operator Not Found
         </Text>
         <Text

@@ -53,7 +53,7 @@ export const ClusterNameDialog = ({
 }: ClusterNameDialogProps) => {
   const form = useForm({
     mode: "onChange",
-    values: { name: isOpen ? (currentName ?? "") : "" },
+    values: { name: isOpen ? currentName ?? "" : "" },
     resolver: zodResolver(makeSchema(!!currentName)),
   });
 
@@ -81,10 +81,13 @@ export const ClusterNameDialog = ({
             if (
               (expectedName === undefined && !current?.name) ||
               current?.name === expectedName
-            ) break;
+            )
+              break;
             await new Promise((r) => setTimeout(r, 1000));
           }
-          await queryClient.invalidateQueries({ queryKey: ["paginated-my-account-clusters"] });
+          await queryClient.invalidateQueries({
+            queryKey: ["paginated-my-account-clusters"],
+          });
           onOpenChange(false);
           form.reset();
         } catch {
@@ -159,7 +162,12 @@ export const ClusterNameDialog = ({
                         <button
                           type="button"
                           data-testid="cluster-name-dialog-clear-btn"
-                          onClick={() => form.setValue("name", "", { shouldValidate: true, shouldDirty: true })}
+                          onClick={() =>
+                            form.setValue("name", "", {
+                              shouldValidate: true,
+                              shouldDirty: true,
+                            })
+                          }
                           className="absolute right-3 top-1/2 -translate-y-1/2 text-sm text-gray-400 hover:text-gray-600 transition-colors"
                         >
                           Clear

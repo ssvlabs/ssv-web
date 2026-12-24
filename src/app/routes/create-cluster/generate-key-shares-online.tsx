@@ -11,11 +11,29 @@ import {
 } from "@/guard/register-validator-guard";
 import { useOperators } from "@/hooks/operator/use-operators";
 import { useCreateShares } from "@/hooks/use-create-shares";
-import { useExtractKeystoreData } from "@/hooks/use-extract-keystore-data";
+import { extractKeys } from "@/hooks/use-extract-keystore-data";
 import { useKeystoreValidation } from "@/hooks/use-keystores-validation";
+import { useRegistrationContext } from "@/hooks/use-registration-context";
+import { useSSVNetworkDetails } from "@/hooks/use-ssv-network-details";
+import {
+  boundTargetFor,
+  declaredPublicKeyOf,
+  describeGenerationError,
+  ShareGenerationError,
+  usesUnboundPath,
+  type GenerationTarget,
+} from "@/lib/registration/generate";
 import { prepareOperatorsForShares } from "@/lib/utils/operator";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useMemo, type ComponentPropsWithoutRef, type FC } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ComponentPropsWithoutRef,
+  type FC,
+} from "react";
 import { useForm } from "react-hook-form";
 import { useNavigate } from "react-router-dom";
 import { ref } from "valtio";
@@ -48,10 +66,126 @@ const schema = z.object({
   password: z.string().min(1, "Password is required"),
 });
 
-export const GenerateKeySharesOnline: FCProps = () => {
+/** How the page finds what the shares are made for. */
+type TargetSource = {
+  /** Identity of the registration the shares are for; null when none. */
+  contextKey: string | null;
+  /** Shown above the form when no registration can start now. */
+  notice: string | null;
+  /** Checked before the keystore is opened: a refusal or what to finish. */
+  prepare: () => Promise<
+    | { ok: true; finish: () => Promise<GenerationTarget> }
+    | { ok: false; error: unknown }
+  >;
+  /** Whether the keystore's stated public key must match the key it holds. */
+  checkDeclaredKey: boolean;
+};
+
+const MAINNET_ACCOUNT_MISSING = new ShareGenerationError("not-ready");
+
+/** Mainnet: the existing path, unbound, with the nonce read by the page. */
+const MainnetKeySharesOnline: FCProps = (props) => {
+  const { address, chainId } = useAccount();
+  const contextKey = address
+    ? `mainnet|${chainId}|${address.toLowerCase()}`
+    : null;
+  const prepare = useCallback(async () => {
+    if (!address) return { ok: false as const, error: MAINNET_ACCOUNT_MISSING };
+    const owner = address;
+    return {
+      ok: true as const,
+      finish: async (): Promise<GenerationTarget> => ({
+        kind: "unbound",
+        owner,
+        nonce: await getOwnerNonce(owner),
+      }),
+    };
+  }, [address]);
+  return (
+    <KeySharesForm
+      {...props}
+      source={{ contextKey, notice: null, prepare, checkDeclaredKey: false }}
+    />
+  );
+};
+
+const READY_WAIT_MS = 20_000;
+const READY_POLL_MS = 200;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Hoodi: shares bound to the registration context and the nonce read for
+ * it. The account read starts on its own; a submit made while it is still
+ * loading waits for it.
+ */
+const BoundKeySharesOnline: FCProps = (props) => {
+  const registration = useRegistrationContext();
+  const { result, account, requestAccount } = registration;
+  const latest = useRef(registration);
+  latest.current = registration;
+
+  useEffect(() => {
+    if (
+      result.ok &&
+      result.context.mode !== "hold" &&
+      account.status === "idle"
+    ) {
+      void requestAccount();
+    }
+  }, [result, account.status, requestAccount]);
+
+  const contextKey = result.ok ? result.context.key : null;
+  const hold = result.ok && result.context.mode === "hold";
+  const prepare = useCallback(async () => {
+    const until = Date.now() + READY_WAIT_MS;
+    for (;;) {
+      const { result, ready, account } = latest.current;
+      const target = boundTargetFor({ result, ready });
+      if (target.ok) {
+        const found = target.target;
+        return { ok: true as const, finish: async () => found };
+      }
+      if (target.reason === "hold" || Date.now() > until) {
+        return {
+          ok: false as const,
+          error: new ShareGenerationError(
+            target.reason === "hold" ? "hold" : "not-ready",
+          ),
+        };
+      }
+      if (result.ok && account.status === "failed") {
+        void latest.current.requestAccount();
+      }
+      await sleep(READY_POLL_MS);
+    }
+  }, []);
+  return (
+    <KeySharesForm
+      {...props}
+      source={{
+        contextKey,
+        notice: hold
+          ? describeGenerationError(new ShareGenerationError("hold"))
+          : null,
+        prepare,
+        checkDeclaredKey: true,
+      }}
+    />
+  );
+};
+
+export const GenerateKeySharesOnline: FCProps = (props) => {
+  const network = useSSVNetworkDetails();
+  return usesUnboundPath(network?.networkId) ? (
+    <MainnetKeySharesOnline {...props} />
+  ) : (
+    <BoundKeySharesOnline {...props} />
+  );
+};
+
+const KeySharesForm: FC<{ source: TargetSource }> = ({ source }) => {
   const navigate = useNavigate();
 
-  const { address } = useAccount();
   const { state } = useRegisterValidatorContext;
   const { keystoresFile } = useRegisterValidatorContext();
 
@@ -73,39 +207,47 @@ export const GenerateKeySharesOnline: FCProps = () => {
     [],
   );
 
-  const createShares = useCreateShares();
+  const createShares = useCreateShares(source.contextKey);
+  const contextKeyRef = useRef(source.contextKey);
+  contextKeyRef.current = source.contextKey;
+  const [isGenerating, setGenerating] = useState(false);
 
   const operatorsIds = useSelectedOperatorIds();
   const operators = useOperators(operatorsIds);
 
-  const extractKeystoreData = useExtractKeystoreData({
-    onSuccess: async (data) => {
-      const nonce = await getOwnerNonce(address!);
-
-      const shares = await createShares.mutateAsync({
-        account: address!,
-        nonce: nonce,
-        operators: prepareOperatorsForShares(operators.data!),
-        privateKey: data.privateKey,
-      });
-
-      state.shares = [shares];
-      navigate("../effective-balance");
-    },
-  });
-
   const onSubmit = async (data: z.infer<typeof schema>) => {
-    await extractKeystoreData
-      .mutateAsync({
-        file: keystoresFile.files?.[0] as File,
-        password: data.password,
-      })
-      .catch((error) => {
-        console.error(error);
-        form.setError("password", {
-          message: error.message,
-        });
-      });
+    const file = keystoresFile.files?.[0];
+    const selected = operators.data;
+    if (!file || !selected) return;
+    // the registration the shares are for, fixed before the key is read
+    const contextKey = contextKeyRef.current;
+    setGenerating(true);
+    try {
+      const prepared = await source.prepare();
+      if (!prepared.ok) throw prepared.error;
+      const keys = await extractKeys({ file, password: data.password });
+      const target = await prepared.finish();
+      const shares = await createShares.generate(
+        {
+          target,
+          validatorSecretKey: keys.privateKey,
+          publicKey: keys.publicKey,
+          declaredPublicKey: source.checkDeclaredKey
+            ? declaredPublicKeyOf(await file.text())
+            : undefined,
+          operators: prepareOperatorsForShares(selected),
+        },
+        contextKey,
+      );
+      state.shares = [shares.payload];
+      state.sharesBinding = shares.binding ? ref(shares.binding) : null;
+      navigate("../effective-balance");
+    } catch (error) {
+      form.setValue("password", "");
+      form.setError("password", { message: describeGenerationError(error) });
+    } finally {
+      setGenerating(false);
+    }
   };
 
   return (
@@ -127,10 +269,19 @@ export const GenerateKeySharesOnline: FCProps = () => {
             </Text>
           }
         />
+        {source.notice && (
+          <Alert variant="warning" className="flex gap-4 items-center">
+            <FaCircleInfo className="size-8 text-warning-500" />
+            <AlertDescription>{source.notice}</AlertDescription>
+          </Alert>
+        )}
         <JSONFileUploader
           files={keystoresFile.files || []}
           onValueChange={(files) => {
             state.keystoresFile.files = files ? ref(files) : null;
+            state.shares = [];
+            state.sharesBinding = null;
+            createShares.restart();
           }}
           onFileRemoved={form.reset}
           isError={isError}
@@ -188,9 +339,10 @@ export const GenerateKeySharesOnline: FCProps = () => {
               type="submit"
               disabled={
                 status !== "validator-not-registered" ||
-                !form.watch("password").length
+                !form.watch("password").length ||
+                Boolean(source.notice)
               }
-              isLoading={extractKeystoreData.isPending || operators.isPending}
+              isLoading={isGenerating || operators.isPending}
             >
               Generate Key Shares
             </Button>

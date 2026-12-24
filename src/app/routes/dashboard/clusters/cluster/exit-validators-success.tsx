@@ -24,7 +24,10 @@ export const ExitValidatorsSuccess: FC = () => {
           description="Your request to exit the validator has been successfully broadcasted to the network."
         />
         <Divider />
-        <Text data-testid="dashboard-cluster-exit-success-next-steps-heading" variant="headline4">
+        <Text
+          data-testid="dashboard-cluster-exit-success-next-steps-heading"
+          variant="headline4"
+        >
           Next Steps
         </Text>
         <Text variant="body-2-medium">

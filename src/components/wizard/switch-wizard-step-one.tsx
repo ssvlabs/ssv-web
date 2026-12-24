@@ -35,10 +35,7 @@ export const SwitchWizardStepOne = ({
         className="w-full flex flex-col gap-5 p-8 bg-white rounded-2xl"
       >
         <div className="flex flex-col gap-4 items-start">
-          <Text
-            data-testid="switch-wizard-step-one-title"
-            variant="headline4"
-          >
+          <Text data-testid="switch-wizard-step-one-title" variant="headline4">
             Switch Cluster to ETH Fees
           </Text>
           <Text variant="body-2-medium" className="text-gray-700 leading-6">

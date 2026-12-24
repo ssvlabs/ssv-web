@@ -37,18 +37,12 @@ export const DashboardPicker: DashboardPickerFC = ({ ...props }) => {
       </DropdownMenuTrigger>
       <DropdownMenuContent>
         <DropdownMenuItem asChild defaultChecked={isValidators} className="">
-          <Link
-            data-testid="dashboard-picker-item-clusters"
-            to="/clusters"
-          >
+          <Link data-testid="dashboard-picker-item-clusters" to="/clusters">
             Validator Clusters
           </Link>
         </DropdownMenuItem>
         <DropdownMenuItem asChild defaultChecked={isOperators}>
-          <Link
-            data-testid="dashboard-picker-item-operators"
-            to="/operators"
-          >
+          <Link data-testid="dashboard-picker-item-operators" to="/operators">
             Operators
           </Link>
         </DropdownMenuItem>

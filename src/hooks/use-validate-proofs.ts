@@ -42,6 +42,19 @@ const validateProofs = (proofs: Proof[] | Proof[][], address: Address) => {
   }
 };
 
+// Each uploaded file gets its own identity, so another file with the same
+// name is read again instead of reusing the earlier file's proofs.
+const fileIds = new WeakMap<File, number>();
+let lastFileId = 0;
+const fileId = (upload: File) => {
+  let id = fileIds.get(upload);
+  if (id === undefined) {
+    id = ++lastFileId;
+    fileIds.set(upload, id);
+  }
+  return id;
+};
+
 export const useValidateProofs = (files: File[]) => {
   const account = useAccount();
   const { state } = useBulkActionContext;
@@ -57,7 +70,11 @@ export const useValidateProofs = (files: File[]) => {
   };
 
   return useChainedQuery<ValidateProofsResult, Error>({
-    queryKey: [files.length, files.map((file) => file.name).join("-")],
+    queryKey: [
+      files.length,
+      files.map((file) => file.name).join("-"),
+      files.map(fileId).join("-"),
+    ],
     retry: false,
     staleTime: 0,
     gcTime: 0,

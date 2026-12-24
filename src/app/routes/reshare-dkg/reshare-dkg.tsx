@@ -11,26 +11,33 @@ import {
 } from "@/components/ui/form.tsx";
 import { useForm } from "react-hook-form";
 import type { Address } from "viem";
-import { getAddress, isAddress, parseGwei } from "viem";
+import { getAddress, isAddress } from "viem";
 import { Input } from "@/components/ui/input.tsx";
-import { useEffect, useState } from "react";
-import { useReshareSignaturePayload } from "@/hooks/operator/use-reshare-signature-payload.ts";
+import { useRef, useState } from "react";
+import {
+  getReshareInputs,
+  type ReshareInputs,
+  useReshareSignaturePayload,
+} from "@/hooks/operator/use-reshare-signature-payload.ts";
 import { isContractWallet, useAccount } from "@/hooks/account/use-account.ts";
 import { useClusterPageParams } from "@/hooks/cluster/use-cluster-page-params.ts";
 import { useBulkActionContext } from "@/guard/bulk-action-guard.tsx";
 import { z } from "zod";
 import { zodResolver } from "@hookform/resolvers/zod";
-import { useReshareDkg } from "@/hooks/use-reshare-dkg.ts";
+import type { ReshareCredentials } from "@/hooks/operator/useGetWithdrawCredentials";
 import { Link } from "react-router-dom";
 import CeremonySection from "@/app/routes/reshare-dkg/ceremony-section.tsx";
 import RemoveValidatorsSection from "@/app/routes/reshare-dkg/remove-validators-section.tsx";
 import { useMultisigTransactionModal } from "@/signals/modal.ts";
 import SignatureStep from "@/app/routes/reshare-dkg/SignatureStep.tsx";
 import { ReshareSteps } from "@/lib/utils/dkg.ts";
-import { useCopyToClipboard } from "react-use";
+import { useCopyToClipboard, useMountedState } from "react-use";
 import { useRegisterValidatorContext } from "@/guard/register-validator-guard.tsx";
 import type { ClusterSize } from "@/components/operator/operator-picker/operator-cluster-size-picker.tsx";
-import { DKG_VERSIONS, supportsCompounding } from "@/lib/utils/keyshares";
+import {
+  MAX_EFFECTIVE_BALANCE_GWEI,
+  MIN_EFFECTIVE_BALANCE_GWEI,
+} from "@/lib/utils/keyshares";
 
 const nextStepToMapping: Record<ReshareSteps, ReshareSteps> = {
   [ReshareSteps.Signature]: ReshareSteps.Resign,
@@ -41,9 +48,6 @@ const nextStepToMapping: Record<ReshareSteps, ReshareSteps> = {
 
 const ethereumSignatureRegex = /^(0x([0-9a-fA-F]{130,}))+$/;
 
-const MIN_EFFECTIVE_BALANCE_GWEI = parseGwei("32");
-const MAX_EFFECTIVE_BALANCE_GWEI = parseGwei("2048");
-
 const addressValidationSchema = z
   .string()
   .refine((value: string) => isAddress(value), {
@@ -52,7 +56,6 @@ const addressValidationSchema = z
 
 const schema = z.object({
   ownerAddress: addressValidationSchema,
-  withdrawAddress: addressValidationSchema,
   signature: z
     .string()
     .refine((value) => value === "" || ethereumSignatureRegex.test(value), {
@@ -68,23 +71,21 @@ const schema = z.object({
     }),
 });
 
-const ReshareDkg = () => {
+const ReshareDkg = ({ credentials }: { credentials: ReshareCredentials }) => {
   const [currentStep, setCurrentStep] = useState(ReshareSteps.Signature);
   const context = useBulkActionContext();
   const isReshare = context.dkgReshareState.newOperators.length > 0;
   const account = useAccount();
-  const reshareContext = useReshareDkg();
+  const [signedInputs, setSignedInputs] = useState<ReshareInputs>();
   const [copyState, copy] = useCopyToClipboard();
   const form = useForm<{
     ownerAddress: Address | string;
-    withdrawAddress: Address | string;
     signature: string;
     effectiveBalance: bigint;
   }>({
     mode: "all",
     defaultValues: {
       ownerAddress: account.address,
-      withdrawAddress: "",
       signature: "",
       effectiveBalance: MIN_EFFECTIVE_BALANCE_GWEI,
     },
@@ -93,18 +94,9 @@ const ReshareDkg = () => {
 
   const { clusterHash } = useClusterPageParams();
 
-  useEffect(() => {
-    useBulkActionContext.state.dkgReshareState.compounding =
-      supportsCompounding;
-  }, []);
-
-  const watched = form.watch();
-  const { getSignature, isLoading } = useReshareSignaturePayload({
-    ownerAddress: watched.ownerAddress as Address,
-    withdrawAddress: watched.withdrawAddress as Address,
-    cliVersion: DKG_VERSIONS.NEW,
-    effectiveBalanceGwei: watched.effectiveBalance,
-  });
+  const { getSignature, isLoading } = useReshareSignaturePayload(
+    credentials.validators,
+  );
   const isMultiSign = isContractWallet();
 
   const nextStep = () => {
@@ -112,23 +104,47 @@ const ReshareDkg = () => {
   };
 
   const [isOpenModal, setIsOpenModal] = useState(false);
+  const isMounted = useMountedState();
+  const signing = useRef(false);
+
+  const openSignatureModal = async () => {
+    if (await credentials.confirm()) setIsOpenModal(true);
+  };
 
   const submit = form.handleSubmit(async (values) => {
-    useBulkActionContext.state.dkgReshareState.effectiveBalanceGwei =
-      values.effectiveBalance;
-
-    if (values.signature) {
-      nextStep();
+    if (!credentials.withdrawal || currentStep !== ReshareSteps.Signature)
+      return;
+    // A multisig owner can paste the final signature while the wallet waits.
+    const requestSignature = !values.signature;
+    if (requestSignature && signing.current) return;
+    if (requestSignature) signing.current = true;
+    try {
+      if (!(await credentials.confirm()) || !isMounted()) return;
+      const inputs = getReshareInputs(
+        credentials.withdrawal,
+        values.effectiveBalance,
+      );
+      if (requestSignature) {
+        isMultiSign && useMultisigTransactionModal.state.open();
+        try {
+          const signature = await getSignature(
+            values.ownerAddress as Address,
+            inputs,
+            isMounted,
+          );
+          if (!signature || !isMounted() || form.getValues("signature")) return;
+          form.setValue("signature", signature);
+        } finally {
+          isMultiSign && useMultisigTransactionModal.state.close();
+        }
+      }
+      setSignedInputs(inputs);
       setIsOpenModal(false);
       copy("");
-      return;
+      nextStep();
+    } finally {
+      if (requestSignature) signing.current = false;
     }
-    isMultiSign && useMultisigTransactionModal.state.open();
-    const signature = await getSignature();
-    form.setValue("signature", signature);
-    isMultiSign && useMultisigTransactionModal.state.close();
-    copy("");
-    nextStep();
   });
 
   const activateStep = (step: ReshareSteps, callBack?: () => void) => {
@@ -173,9 +189,9 @@ const ReshareDkg = () => {
         isLoading={isLoading}
         isMultiSign={isMultiSign}
         isReshare={isReshare}
-        setIsOpenModal={setIsOpenModal}
+        openSignatureModal={openSignatureModal}
         submit={submit}
-        supportsCompounding={supportsCompounding}
+        credentials={credentials}
       />
       <CeremonySection
         copyState={copyState}
@@ -186,7 +202,8 @@ const ReshareDkg = () => {
         isReshare={isReshare}
         selectedOs={context.dkgReshareState.selectedOs}
         ownerAddress={form.watch().ownerAddress as Address}
-        withdrawalAddress={form.watch().withdrawAddress as Address}
+        inputs={signedInputs}
+        validators={credentials.validators}
         signatures={form.watch().signature}
         nextStep={nextStep}
       />
@@ -198,7 +215,7 @@ const ReshareDkg = () => {
         isCompletedStep={currentStep > ReshareSteps.Remove}
         isEnabled={currentStep === ReshareSteps.Remove}
         nextStep={nextStep}
-        validators={reshareContext.proofsQuery.data?.validators || []}
+        validators={credentials.validators}
       />
       <Card
         data-testid="reshare-dkg-step-4-card"
@@ -230,7 +247,7 @@ const ReshareDkg = () => {
           </Button>
         )}
       </Card>
-      {isOpenModal && (
+      {isOpenModal && credentials.withdrawal && (
         <div
           style={{ backgroundColor: "rgba(11, 42, 60, 0.16)" }}
           className="fixed inset-0 z-50 flex items-center justify-center backdrop-blur-sm"
@@ -245,6 +262,7 @@ const ReshareDkg = () => {
                         Submit Signatures
                       </Text>
                       <button
+                        type="button"
                         onClick={() => {
                           setIsOpenModal(false);
                           form.resetField("signature");

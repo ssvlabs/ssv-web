@@ -21,7 +21,10 @@ export const RegisterOperatorSuccess: FC<
   }
 
   return (
-    <Container data-testid="join-register-operator-success-page" className="py-6">
+    <Container
+      data-testid="join-register-operator-success-page"
+      className="py-6"
+    >
       <Card className="relative overflow-hidden">
         <img
           src="/images/backgroundIcon/light.svg"

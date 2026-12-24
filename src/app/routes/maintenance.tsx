@@ -41,10 +41,7 @@ export const Maintenance: FC = () => {
           <Text data-testid="maintenance-description" variant="body-1-medium">
             We'll be back up and running again shortly
           </Text>
-          <Text
-            variant="body-3-medium"
-            className="text-gray-600"
-          >
+          <Text variant="body-3-medium" className="text-gray-600">
             You can reach us on{" "}
             <Button
               data-testid="maintenance-discord-link"

@@ -1,0 +1,4256 @@
+/**
+ * DKG resign and reshare requests: the message an owner's wallet signs before
+ * a resign or reshare ceremony, the checks on the signature it returns, and
+ * the ceremony command the page builds from the signed request.
+ *
+ * Expected values come from outside the code under test:
+ * - the ceremony tool itself (ssv-dkg 4.0.0-hoodi.0 with the dkg-spec that
+ *   adds the chain ID and the registry contract to both requests): for every
+ *   case below its own generate-resign-msg / generate-reshare-msg command was
+ *   run on the same inputs and wrote the message string, and the tool's own
+ *   message construction gave the SSZ bytes (recorded as their SHA-256) and
+ *   the EIP-191 hash the operators check the owner's signature against,
+ * - the inputs of those cases: thirteen disposable operator keys, ceremony
+ *   proofs signed by them for a disposable owner and a test contract wallet,
+ *   two withdrawal addresses and the nonces 0, 1, 65535, 65536, 65537, the
+ *   largest safe integer, one above it and the largest 64-bit value,
+ * - the tool's rules: 4, 7, 10 or 13 operators with thresholds 3, 5, 7 and
+ *   9, amounts from 32 to 2048 ETH (32 by default), at most 100 validators
+ *   per request, 0x01 withdrawal credentials for the withdrawal address, the
+ *   owner of every proof equal to the request's owner, and the proofs of
+ *   each validator in the order of its operators,
+ * - the request the page signs today (mainnet and Hoodi before the fork keep
+ *   it), recorded below from the current code.
+ *
+ * The transition table of the signing step below is written from the rules,
+ * separately from the code, and the seeded traces compare the two after every
+ * step.
+ *
+ * Tests named "legacy: ..." use only functions that exist before the proof
+ * requests, so the same file also measures the base revision. The module is
+ * imported dynamically for that reason.
+ */
+import { createHash } from "node:crypto";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  getAddress,
+  hashMessage,
+  keccak256,
+  toBytes,
+  type Address,
+  type Hex,
+} from "viem";
+import { privateKeyToAccount } from "viem/accounts";
+
+// Type-only: erased at runtime, the modules are loaded in the suites below.
+import type * as DkgExports from "@/lib/utils/dkg";
+import type * as KeysharesExports from "@/lib/utils/keyshares";
+
+type DkgModule = typeof DkgExports;
+type KeysharesModule = typeof KeysharesExports;
+type OsName = "windows" | "mac" | "linux";
+
+const host = vi.hoisted(() => ({ os: "mac" as "windows" | "mac" | "linux" }));
+vi.mock("@/lib/utils/os", () => ({
+  get OSName() {
+    return { windows: "Windows", mac: "macOS", linux: "Linux" }[host.os];
+  },
+  get isWindows() {
+    return host.os === "windows";
+  },
+  get isMac() {
+    return host.os === "mac";
+  },
+  get isLinux() {
+    return host.os === "linux";
+  },
+  getOSName: () => host.os,
+}));
+vi.mock("@/wagmi/config", () => ({
+  config: {
+    chains: [
+      { id: 1, name: "Ethereum" },
+      { id: 560048, name: "Hoodi" },
+    ],
+  },
+}));
+vi.mock("@/lib/contract-interactions/hooks/query-options", () => ({
+  fetchIsAddressWhitelistedInWhitelistingContract: () => undefined,
+}));
+
+let dkg: DkgModule;
+let keyshares: KeysharesModule;
+beforeAll(async () => {
+  dkg = await import("@/lib/utils/dkg");
+  keyshares = await import("@/lib/utils/keyshares");
+});
+
+// ---------------------------------------------------------------------------
+// Independent expectations
+// ---------------------------------------------------------------------------
+
+const HOODI_CHAIN_ID = 560048;
+const REGISTRY = {
+  hoodi: "0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2",
+  "hoodi-stage": "0xA1563c18f5d95E82c5BA0512416722EA8243Ae27",
+} as const;
+type Network = keyof typeof REGISTRY;
+const DKG_POP_IMAGE = "ssvlabs/ssv-dkg:v4.0.0-hoodi.0";
+const DKG_POP_VERSION = "4.0.0-hoodi.0";
+/** The command for operators that all reported the proof release. */
+const commandFor = (
+  signed: Omit<Parameters<DkgModule["ceremonyCommandFor"]>[0], "dkgVersion">,
+  os: Parameters<DkgModule["ceremonyCommandFor"]>[1],
+) => dkg.ceremonyCommandFor({ ...signed, dkgVersion: DKG_POP_VERSION }, os);
+const MAX_UINT64 = 2n ** 64n - 1n;
+const DEFAULT_AMOUNT = 32_000_000_000n;
+const SYSTEMS: OsName[] = ["windows", "mac", "linux"];
+const THRESHOLDS: Record<number, number> = { 4: 3, 7: 5, 10: 7, 13: 9 };
+
+/** A disposable owner: the key exists only in this test. */
+const ownerAccount = privateKeyToAccount(
+  keccak256(toBytes("disposable ceremony owner")),
+);
+const otherAccount = privateKeyToAccount(
+  keccak256(toBytes("disposable ceremony other account")),
+);
+const walletSigner = privateKeyToAccount(
+  keccak256(toBytes("disposable ceremony contract wallet signer")),
+);
+const CONTRACT_WALLET = getAddress(
+  `0x${keccak256(toBytes("disposable ceremony contract wallet")).slice(-40)}`,
+);
+const OWNER = ownerAccount.address;
+
+// ----- fixtures: disposable operators and proofs, and the tool's results -----
+// (generated from the tool's own output; see the header)
+
+/** The disposable operators' registered public keys. */
+const OPERATOR_KEYS: Record<number, string> = {
+  11: "LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBb0RSdTc1aHNERWd4a0duU1M3RmMKTWpzMURrc3VMdXpXdVpzL0RGN1BYSzJ2cy9qTzQyNjJXMTFPbHgxQ0VKclN3Sk1XYlRRUjd0NFJsYnVQNC9taAp2emdsRjFJSUVsc0JNZGw5bnZJdFFRd1hONnJGVlN5QVhZV05jKzJMbEV1UmNTZDhlbGU1OEVrbDJ1YkRKcGpZClpaR2FmUHk2dWFkdEdvNHR0N3E4UEZnREtsSHRoY1d1MmE0NE5lQ3QxdkczZGNqOHR6M1pHdUp5S1B4emJXalQKVlNXckkrYWtwc09JdE9icGh3b3VKQXBVdGJ3MTc4QnZLdE4yMXZORDlQcmhoTUw0QlJXUVNqdVlaNTRQeHNSLwpncEdkY2dLZitVNjAyOE5aa0VvWEEwc0F6dDBvZ0JId2xvZlFJOExhYUhWZ3ZVcXlXV1pPa2hVcVlNSGFIOHk0Cnp3SURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K",
+  25: "LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBb0xLQU95MndjZElRMWV4L25Cc2kKemdFSHVqbHMra2l0SlU1SmR3c1pCMkliU2Y4RjdoY0FaMTY5Znh0R1BNT2lpL1FzRmtNdk9za2p0YWpvUUJOVwpKU09FNGRpdzcxYjNDN1pyVjV0TWl1dUtJaTRkSHl6R2RXSmhUclQzN2R5UXRDVDd3cE85SlpnUmFvZ3VHSTBpCjhsK3RqVVM5WlNtVG8vd1BXcFB2VXJ0OWlYaUlqVGswamV0SmZWdXNCaU1UUDY4NSttL0NMeXZEakxldm5RQ2wKcWw1NUhzZHlOR2V3M1VRY2FxSmhnQVVsMkJ6YTEyREhtVENSUE1PY2YwaDVWMHBEak9zV0l1dHVRRXJEUm91ZgoxOGpqdXFOSndMYUhDUnZNaDBBeXNGTTFTS3RBeXZibVhkdWJ5SmxVQXR2WjVlT2VLWHpKcGJjZGJucnk3Mm5JCkVRSURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K",
+  37: "LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBd05aRFVObjVCc1JtNXVGTG1BMS8KZWNLdGdta3JYSzdLZGM2K0twNUZRZTR1SGNCUHdhRzNtK21wMFpET09iUklSRGlvUmNKU1lEaWJGb1M1aXIyMApNSFQ1WUxpd2I0b0RrY2p6Rm1qS1NsaHVid1lvcjFGa1dzVHlOdVNtY05pVXpIcndZNjJhZlQ4YzBlazk0c2FKCjdVbjRkaVhseUFRYU5yTXNEbSswZTdScHVjMSsyMXhHRGhKSEc0SlpDNHBEL1c2U0ZCeUV1Nm91VkJuWVRKWkYKOWk1ajE5amZKNFM2RXl1UzJwMXpaOVhGZFlIUjArY25hOGE4TElnUEd1RG5XMmpXd2Nka1BXbjQ2elV2NmJLOApNMGRIWkFPd2NiR2ZTVHh2OXREaFpiMDlTTzVOVkxQSDIyUDVrelRVTHM5NXdLNkcvWXkwM1R0TEphUDNKQW10CkJ3SURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K",
+  42: "LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBcXFQRjYwdHZNcDkwMkE0MmpLLzAKbVpOcHlNSHVFUW9sQm5CRmJ5aitmaWdTWjROSU5GdURFazIreGFreEZxWHhRZlJ5ckdZR3poZDNnYnFTVFNQMAo0dWw4M1g0UVNsdlJvQmZ6ckcyenRMK2JvSy9zZDltd1JpTUxhNEhnVlhmUWZNOGNJT2FoalEzUXRtREE3MXJVCnlpRlYxVlAxd0I3YTFJcXVnRm9lWVNzbEZQNC9JVUhrZEtsTEJ4dXdET2JxM29YdDBDemtTRXJOQUdiQWtLK0kKV2lVNFVCQlJHcVhRTmJ4YUpPeHNPclVQL1laTUV3TDR6b2t3SHlQL0tTUm1Ma0xkL2V6WDJGVHdqY1NpWVNxMApDalJnSmZBcHhMUVJoZmNxR2FSTnNZZ1NJejhwcWpyNkwxZDh4UXRoYTFzTjdGWkYzNVZwdC9kV0xXK292Y3c1CmR3SURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K",
+  58: "LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBMXFNczVaeTZFSXJsZjNJOUtzOWcKczl1TEVjY3lINkp5bWF3RkVpZTZvbWN4R05IZm5ZNlNoTnN0NGNyK2Jjd2h0TXhUVks5QzErWklneFR1dDJWTgpicGhoellNNEUwT2JlQmtsU2dTbnNJMmpmdWgvVklMSnVSWlFIamVZNERHa21rdENBNkdNbSt5OENQVUkrSS9DCmwwdUlzRWdjK212akhxaFBGTTNWaVVNbkRQNS80aTNHLzg2UWVuVW5QNk0yWmgzdGZSWWJyY1BhYjkwRWJjalUKTmU1M3JtTFBhRzFxRUthb1BXYWNtUEVGcW1Mbks3TmU3RDVsOU5jOWhGSDZvMHZxdGZIRFhaRTV2cVArdUhmUwpKb1BYUGkwVUJwY0VqZVhoRExKRFpPMWwxOXlPeTZmVDZWVmxJN253WHA5ZlZDWTdWMVZzc3dzNUtxTkIwSUxxCkRRSURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K",
+  63: "LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBeXlzNWNPRHpFTjdVL1lrQ0ZjYlUKYU1TRnNnVHQzemJueURJV2JtNk5ZMFhKWSthNmJyQzV1QXFXSmxpeC9wblBRVVJsYzYrd1FvZSsvaTlFbnBEcwpiYi9XSy9FSFNUWWoySlNOUEF4c1M1YXErY3lsYnppdThkOGJYOGtuenNjcytscTJBR0tEZXhiMjZyejRnR1BGCmJ1bHFaemExTE5IL0dtYkZkVUZoUW12NGhiZ2llcUwvR2J1cnMzMGFQakxXdDBkamQ4dnFjcitoUjByQlFYTFEKT1pacVJTYUJ4WEVTMXA5eUpub1JZWVgwVEk2YlpTVFk4VlhCYUFyOXRkU0pKSis3SFkzK3A2V0lWaWthR1BwZAo2d0MxQ20rbEpqWnFoRU1aN2FWejZ3REhTMTdaZ01LREpqQ3IxM2NmOEt4bWo5bFdvckNMM3JzZmRVUmtybkdCCnFRSURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K",
+  71: "LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBcmRKcWpoRWRWWENwMzFQaWFOYXoKTFVwMERXMDM0YWlYdzJqa3BrR0poSGxFZXM1dmxweFMwMWNCQmZiV1NLUkFjLzNtTUFhVlB1eVU3WnNRNm5JUgpvMFpRd0lrQkl5U2hDRER0SlhxRTQyeUE2VEVBbGM3bFF5REg4UGpSUXFwSWI5YVQ1UzRxa2pOU0NLNTJYM0F2CjJTOEpLZFNaVTdhK2QxMzJxbTRtY2lML2Z1VEF0WUpaT0JzYUhSK1Z1WmFHeUFiWE1EUlYreldqbFRrQ0VGdTEKRnZIcE9qZUVPdXZmUEtwd3dlc2pudTVWbEhSSHZ4QkJpaHY1amN6OUljbWtEV0VvMzlURStlWndYVkJUM05HUAppcXZuZFNoWHRoSVhJOGJLcGIzNVNSNFpvQmZnSmUzK2JDYmpGdEhQZDFHSjhZbTYxb2t5OFpSNVpQZGVXK2NiClZ3SURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K",
+  86: "LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBM3FVMGFWWU0wWDBja3dxSmFxTHUKNTRCVTNJeGIvV2ZMRXpRWWZIdjVvNlRtNlg4bUxudklCN1lRMTB1VVVteE05QWlkQkI5L3NrV05MVkxvdnBUZwpueEljeGNWTzZNSEZRcnNoa0ZLZlpoM0tKblFRZzhHei9QbFpHd1BEb2tJVTI1TnJ5em1ZWkI1TjNGWjVOTGExClZnZkw4WWUveHRlSDE0cmswczhiU0NCZ29ETHpzRkgwb0VMQ25ucHppNWFFWEtSN29EdjF3UUw3RE55WXZwcUwKNlpZcUs0U1phb1dmdTBYeWUyRGt2WU1leW0yNWh5ZlZzVk9BdXk2WUpaT0RoTWZ4eWdqdmVHRDVRWFV6bWVHNQpnWTZsYzlXQ2oxWkJQUDg4T2pPVFZSb1Z6RXYzdG4rTVJhZHJwOW1TKzRQY2E4ckFadm1DUDVVaHRhcjJYMHllCmp3SURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K",
+  94: "LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBMmd1VGFlMXVpWFl2ckVFMnJnM3kKdUFTK0VpUWN2elYzOEJsaXF0RE5KWnBGd1ZwVTgrYkFUbG1oUTFuVU11V3JyY2NPN01DMklwcE82R29qSWNyNQpDV28rd3RFN3IyU3BHMUs3VExBYUdoMERBTkZ5RVJlMi9ySDg2WituOCtLM3ZDb21vMDQzMEdhVytBN2tLMWZQCnNsTVVNUldaUER0aUI3U0tNZWlJNDFGdC8rV3ZHYkQrODVWSCtTQVpjVFRLNWtDL3A4bXFYUmU5dlozdi96a3EKQ3c2NkhZa21Ic2FZZEVYUGVpZ3BsTW1ES3pGYXFmUzRtdU9hbEhrUjUxd2owMHFMUHhHZGZnWjJlOEZRZ1RCUwpIZ3k2d1lIMFlxb3pFZnRmcVIycFNZMXpGUkZIMlc2L21vTFU0VVZsREtMUTlyQnRIbmJVaGRYdGxFRk9CQVBNCmRRSURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K",
+  103: "LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBdDRMUUdDVC9icjljaldtK0FCMjEKOGsrWUR3TUtwWEV5Y3RGenZ0Vjk1eVVuVyt4dVNqWkNKM3loaEIzVHNsd2pTQXVZOTNyN3RFQjRLTzE1eDIwSQorYkJpQUVBQnFRb3QxNGtEQ0dZRndUeVVCQnlyYWJIcXhrTDFyeFFzRXFpZUZmOVV0SG44elFOS0VwZVBtSnZVCk82b21tOEh5b2taNEQ5R0tUbGNZWjUyekdTUkVsVXZXcUhtWjFBaW5UZnFhR1ZOUXViVXVPTElmNUMwaXlSTkcKN24xTUtKOTdEU2lJeGxNZ1FQZ0FTVDhROE84UzlvSDRyWlc5VklBRXh4dnBlSHh3WkVSRXIxdGFoTlltcHppbgpJWE9tNStYb1J6dHNRNUtOVGRXdE9tdDBwQUFZSXN4dUZRVm45VjFma0ZUdlZvU1ozTlViOVZ5ZHpoOEtuSFZSCit3SURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K",
+  117: "LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBMVRmMzlGbXdpWEVJbzJpNmRqNWwKa283a0pQdDJDWjlMZENuVzZ3aHhHNGdIbm85WjZWbmRvM2U1eWlRZXFlUUFZUDBEL3VXTXNxRjJMR0wwSjdJWgpaZVIzVk42RERxdTJxZzlGTVoweTNCVGhFampkeU56N0lnbjBRclJPK1FsbmNQd2tmejhMT1V2QmE4ekZvV09NCjZmTk1lSys5cEk3SWRsUHVCMnl3QUVtZERyc05NODk3NnFSdytjYUxtRm1GNWVqSlBEck1XUnBWMVVmYko2a0gKTnFWdld6UjNHYldwOWp5bkxSdFZZZ1NkdkxSQXY5Y1RhOHgrbXQ2ZnpxV2xtZGlKUjFRVC9RSHJDcWxMWXNqaAoyYVZMZ095dE5LTGgrTVgvSWRsLzZUeGxyZSt0V1BZbGZNTEczbzdUSFdUNkcwL3FUUnZKUWo1eDNMTDZYditJCnNRSURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K",
+  129: "LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBcEtPWDdmeEtiOTdROXJkWUNFNVIKNCtrNFB2QjhPUjdreGEvbitzTDdaOTYvWkdmNk5tZ0R2cGEyMm9kdmo3M0txaElzRVNESk8rTTFYajVBMHhFQQpLWitWejRwS1RXR2FNbDhFRG8rYUlacVpWTElCcFVONW1qN0pQeVQ5Nmk1UVZYS1RPdXA5ZTFUVnRROUxIVkQzClQxKzJScjUzMkRmbWdScXoyckg0b0ErMnd0RlR3TVFtWnJJYzRxTmNobHhyLzNDTTZuNnVTdDRZa2Z3ekF0OGcKRDlBQmxRMlZDWGNoQVN4RWZUWjVRZTczMU12clBWRFVadjNIVjVVWjF4cEhqaUhCVWJrZTJSMm5oNVRTSHRnNwovR2pNZVdFODNBVnJWcHY3Ly9WNlNhTEMvSjRhRlc4ZnFqcjV0a0lTM2tRaGRTU3Vja29WUGd6N2RzcGVmWHdjCmZ3SURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K",
+  136: "LS0tLS1CRUdJTiBSU0EgUFVCTElDIEtFWS0tLS0tCk1JSUJJakFOQmdrcWhraUc5dzBCQVFFRkFBT0NBUThBTUlJQkNnS0NBUUVBd1RWTEgvZ3JzTkN3M05ZT20zMm8KbGhlMFlXKyt4R1VaVUlJbzh1Kzc4VERobmFkSzArL0ZOMUxVd1ZjekErTlBodUN1UWZydjk0TlYrNG13OXJwbwpFWk1NcXZhdWdSYUdTci8yRzU4c1QyMEllWmxlT2JBR0JaRWdZc0YrWS94OXhTWjZIaTYyNG1idzQza1BVeVFrCnVEZWtqaUR0UDU1TXJhcFFodmR2bjFiSFIyVXF0ZHgreHhrTDlsamFnbkltVWk3VmZtOGszOFg0bGJWVUxLMFoKTElWVWs1TFRkWGIyalN0RjVXRFl1SStETG1valkzNXJmMWFCVGNic1o1TDV1NTBzbDVETlhabEhhUFR3eVdzZgp5OU8wYk5BVGR6K1FsaldNQXpiOTgvUngzTlpRSUp0WUhmRENQYnlDeEZxbC96Q2VNVzJwS2RYR1pXYU1RYUxRCmZ3SURBUUFCCi0tLS0tRU5EIFJTQSBQVUJMSUMgS0VZLS0tLS0K",
+};
+const PROOF_OPERATORS = [
+  11, 25, 37, 42, 58, 63, 71, 86, 94, 103, 117, 129, 136,
+];
+
+/** Proofs for the disposable owner: three validators, one per operator in ID order. */
+const PROOFS_EOA: ProofJson[][] = [
+  [
+    {
+      proof: {
+        validator:
+          "38aeaf0ac8af84027f8aa9caa58baef034625e5e3c0a2a2638b8d4317032ae7e3321a84d02a2a7aa9562778d3205a6e3",
+        encrypted_share:
+          "f662666175233949d3703c6bb1ffbd9c6128c3ae3e313266f27971b0c56e3e5f32daf024789a79efc7412f23b68bdb2a4efc75b8d480275816e92eb69955e5396682556aa1f6bf6af50e40d89f8ef42cd6ee26e3dfb4b3855f98d31fd513ae721577d101b6c26f09f93f34d9abe3362bb8f010fadbccaf890fb1cc64cf68568c6160f4f013b57727c4f9d47321476835d68b8b6065155095dd8496b9d0ba7f0f3fa0398ea958af2c6918a5a08ee4973bf999a0476eedc01009cab2213e22a18a763b7fe2a57c49f764f173001c1395d0f172f23ef9e4a01b88a349bb696cfd77a8c5364788a87f76ac44ea79251148e82d8ef6167d0fc3522b3ce33ea751b654",
+        share_pub:
+          "ddb8d6d2645d0859d462fc6e541dab5358a817018b9df7da79a50ca69f4556834928a53b56bfa4563c9173f779a50b1b",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "03b9ab1232c543ee89388eebacd1cf724a580db9a599bb776ea88f99f2e46ac8f8e4e13b55ae17aa5aa01da06c7e8a157dc74cc581387d268813b4000d17d6f8e9eb4951ca31eb5d5a06ce43f4e4c79aabb8247c95e5127afbdeed82ef46297e27ad6dadfe8b8520fb0bdeaa8f013ae64258d37c1c164e415f3f6dbbc932b0658bc3eb8a395c1cac9cbe5cf0d96708ab3e92f13b8231aeeefb645a672240b7fd95ef0bed7dd50729e50291e7bfa3965a599312f3fa38c8cd84bce47fcb73fc22bccfed6965e0bf8a40309265180d58ead32191d7c640e7cf8fb2f8d8b07c3b172fe9ca1d3b82a35e0542688ec079e3a1e1961b28680bc0eb9c5aa33207df4d98",
+    },
+    {
+      proof: {
+        validator:
+          "38aeaf0ac8af84027f8aa9caa58baef034625e5e3c0a2a2638b8d4317032ae7e3321a84d02a2a7aa9562778d3205a6e3",
+        encrypted_share:
+          "3ba586ccfb70d5322dcc72cd97275951be4010c836f8919a45bea1766cd96b4cc091e28d2c752b39c185f6575dec90466ab72a4a8c44a2b3127e8dab87922a82d721e5d62eb30a0463a9639aa8794c9636f93d619ddbf353e9f957e9f76e3ced4b80a6cff4a403265034fd420356ed6a782b7bf4a4073f10f00785e7657c6c7d1779db775dcda2dad4965e5cd8c1610c53fa235f630b20c4885515801a133aca4597ef22bb7f679dd9c12092d5cd5e70385f90843cf5e2e466024dad1ce7a441a71bdf175b94468cc3b0e58a0ca71e8c5bec498370fcdb28edffefc8f37866da968453fdcc7125c6ed1f8dd7ac04b42a217eb73bc01fd150f79462b3e5cbb04f",
+        share_pub:
+          "2290d774e09b95c03378d426b4e7a3fe804bee6978027560fb4b5035dfe7151e053c1cb9b59c9aa7875a82be43090101",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "2a6b6233ca9c722fb5c9ea4d8bd9ccbdcb5abe40f12bb54e1a002fcc690afc9305e3a9ecfd5026446be2a62f7c03626b61fd54c1a6810c750e0bfecde844f3c4943984a3508c8a65c925570014d6d7f31eadf8b4b49daf25271f677a37c9670a898b1d3cf874bda987327f792af1386c8ec92233a4199f7819776c91972c8efb581673210b05d59e8c2992565d5feefa7ccff10c9efe5067a4c353fc1c6683213bdf355af0dca3916535d337a9c546b99005e3938e9f6ca9eb9db57574a3ab2b9d5950d488d7a5ee9dd9e1a10ae566729e235b77086e705b45023638df3db32fcf2833917c8b1a8168fd714ae2f1279865ef41bc12636d91eaa0ad11d48e4cff",
+    },
+    {
+      proof: {
+        validator:
+          "38aeaf0ac8af84027f8aa9caa58baef034625e5e3c0a2a2638b8d4317032ae7e3321a84d02a2a7aa9562778d3205a6e3",
+        encrypted_share:
+          "d03dd2993347220cbfe92b841d382271e9d538b3688a55a2c55c168895bbf87b4c4e61127cc0c4c1f1ba23f29a389fd59124d09c28b3446119c15390aff6fa475abb48adc6d9165f6bef5e30a4bd091ed16613bcbdf21f69c8d16db0b1278d2e3f238276cc0909d220cda1c96a72ac95942564b2e6663ddb709af28b07ff79f7f03953affa6d712962800a1415e48ce19805edc81ae42c05e2394793c0af96414291162d8d1d24a7a563772262ca97d6c6d5d654064dc027b07c58d0806ee13691d2ae8fe7ebc7f55fe8d2db5355de59a1be1bcb90c7809285ec173635022ef2ec1edc821466798946385cb307749dde403717814e813528f06c399b036ad438",
+        share_pub:
+          "8328e9260d7f421da9098fd19a1e37883e2d14142a1f8894dea257b11ef4f80810d8a4f0454ae66425eb9dcf8b9e8690",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "8c1f181ea03775965bcdac5fcd2c21b25fbeaa8919375a0cd053dfed12f7182524b7a3f70ca2463bd3b73ec9333c7d917c4e74691c8932491f9e284d7da3b4e82ccee05fb0d30b1301f8a8e96ea2e4b49119ff1c83b678248c10ea5e489b8b0b06f32dcf6f5add29595c58729248138bad974aa25e3d25013e6d37d94fab05780c8c51289fb995d0922cfbee09d44ba4c0081643b2bd429ad4750eecd18a004075d15444a0e075d25823f5dae308e3e369ff127061ae720fee1b4f9de0d058c74b65c04652e6cb2686818153e9f07e576dedc8aae054372bf7a25cce2750be6ba3bf7f781415140a3ecb5ac4a7d1ea34ebbdb7c56639530dff0cd38b92d1bb2c",
+    },
+    {
+      proof: {
+        validator:
+          "38aeaf0ac8af84027f8aa9caa58baef034625e5e3c0a2a2638b8d4317032ae7e3321a84d02a2a7aa9562778d3205a6e3",
+        encrypted_share:
+          "561fee14955a2c9717f511257333afc6f71ae2fa21fc2e517c8cadcaed795f1d0e34f9687aa2f37bb36dde7e473ee320e6bb23ea7d8e04d591b2f7f3839a146286fbe7b8566247517665fa24e5c0fdc60ccdf8bbe04c2d7683ee72036b9caf8af5173b7c3646bb1ed5baed8501ae3d66502dba2a798a308147063634221fd8612b029670696fb2ca128945ee21191cb65bb0a39df137a5846a2780ce503075dcd123592339cac21964e230c9dcfb5a0f98028d71f2d406f9cc07fca557ff128b0c87a7869142b86d22b98ef2ce03d9fc2f60ca174838e93c974d3c78fbe53f5d39b067b0913e91576b05bd889a175cf035dc82479126547eba07ddc165b92313",
+        share_pub:
+          "dffa920ffa730ffeac9ee1e6a1b8e32b05611a1dcd5b9f889f4e4e4619c5727b37ca4510deb3eb652574f0f2077c5e11",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "00d13c1a6a4efb4072a10ad31ada8afc4d444db9ccad4dc9e00f2a90afaa74eaac7c42d18fa9babf4a860139968148a208f52c4a2e4fc347be5b50df207203cec0d0a2eeaf6a1362f3a2c26a7849e43dd4c9d04e2cd59ea67660dae8b8203dbb48ba8619a9db918b78bf4a00b59bb714a258c406042d92336bfeee3c8f8aeece4396b99d6a322639f65b3d29cae2221b58ab3df58aad6e7c3042cd601d7685fab1da3aa9e7aa617cd1851b3ccfcc90becb9ea2b039fc3f292461c4abc4c1b0246a7d8839a8fa2fd3c983fd4c13d2b92bc705b70eb256495a2aea54e357ff098241446fe39d72bc146a89018189b7b323ce95dc19363087c9b2eaff776e0fdb20",
+    },
+    {
+      proof: {
+        validator:
+          "38aeaf0ac8af84027f8aa9caa58baef034625e5e3c0a2a2638b8d4317032ae7e3321a84d02a2a7aa9562778d3205a6e3",
+        encrypted_share:
+          "4b9fbd960647b6c7947402ff40d11e168cfd549784951e85141287b49d60f9906c059db5d562d08c22ceb9ea298dab0ae2811e8478275efc8ed06752c5f07cd0eeddc0d926ddf636df06cfd4b1dc0d74a226fd2a035215f449ef646a80cfd2036107198f1ce9f1e59a0aee700f5a50e5d4ecce56b26bd53ba749e32f342257833f963edc6930bc72f17ee9fbe43260e30610883501bc3522b0eefda514ad6cd9ce7978bfda2f880ed390cb32d7adc3229353f217903b20a3056f4722b491299729bbd1a33b63b0316021e8f58d48fd0c7fe406c78d1b6ee43027f3133dde7cbb68f9a4c354938f67b26c01ef972a43f6c485396fd5b83c7e9a128878a9dab2f8",
+        share_pub:
+          "cce0bf8819eccc6d5a12a72867473a716f0f285b537eae8e3f2d6532f1f4ebc6f9df33a8e8244b6f8f54443a09a52b63",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "2a446478550a53f0050b8cc4657c906ea3d9149a40a5e54d3f872bcb17e83e312ef7fb36c2ee8d725118040ec58cf9699222be06316f178ae40a4af3d09564db47bb8b6eae4e9c8bbd77764b017ba8265fa1e282ee4f4eb4b19e56da887032f979e056af16090f2e0deff337eeb0d267f259365522ddf6e6b37bc5cee38579b9050b18da80f82a2d0f097338464f28b58f9f5bb536c9fe45a5315fdba312dfa734dd71966e477fc9c420d0f41096fbbfe20a97a639ee68663f5efac49209b692bd39aea3448d93a81229bf2a469dbc21779430d730a7ad9322b972fcb57a145f90f02653b55b1dd405e78f1cd6066c313b4c5bd7023b7a7d2863d10368d84b11",
+    },
+    {
+      proof: {
+        validator:
+          "38aeaf0ac8af84027f8aa9caa58baef034625e5e3c0a2a2638b8d4317032ae7e3321a84d02a2a7aa9562778d3205a6e3",
+        encrypted_share:
+          "e0f13b924c2f7de5b55e0715c4eff79a44c1aa822b45601c94cfdb8dd25218b1845b1199f9960e28f74bd21ce4f88ec2535c53dbd66c48b791df85058f9f90599372fc22411314d579a53b191a617e0774a25e4400fffeef93ebea65d502d62747ed0b880f68bc26ab0e1425df70f02efd203746bee09d27f9da2a930af12da967e7a562bf645a029e4216966053339262ddcc3662d0f3ee10b09f1f3a695fd72038aa6582f25cfc186964cfb28b80f004e8e9c8648725d5011ac0aaad87b95099231cd4ddd48631dcba7c768b4450faeae95a4514cae1c0b2f42d7b9493b74980bc672ce45990ee59fc62ff41f622e42d459d6228ee9cd97c183c7baf74ed40",
+        share_pub:
+          "dd201d0672f9dece7f989b2cc8807890559297c94fd75cb5557d4f96276a95029896421b50829f7b3d211083862d3343",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "9ccffbdea0220d4b38e573dc3ea51fcd218af9e947fb8017af7ddbebb2abf2d8c4d2d0ea8e8de6f9eabe3bf547a672487daa4c29f79b301beb23cb1364b59cce5f0901dff88ba864da4f51d7e2a40b7e6be50a8df96a37889b58bb51d6630c27d916c2f7864b2dc07efb20e51668992c2961341e4ccc5ab59ef78d4d03940c26b1a0ebd6766b17bfbf86e30e5e192dbdd9d2f4790e3f2c6d454e4997c5696754bc75affdfb859e9bd1ab1c2095c76bcddc1859ee3bfb7070255e8b7f0c086e78120729af81d24e78bac280b54b96bcf02a1f048ad87b7fa1a92983a815d1522f2983335c4dd7982c0e843b7501ea75c0cb9676aa556e927ff8c938ba3cb841d5",
+    },
+    {
+      proof: {
+        validator:
+          "38aeaf0ac8af84027f8aa9caa58baef034625e5e3c0a2a2638b8d4317032ae7e3321a84d02a2a7aa9562778d3205a6e3",
+        encrypted_share:
+          "a88a3d6454201abf0dd4739b45f1789ef58319a4dcd3bbc06b173558c03581f9d54e7c4286bb339ba295b41595e348538577dbcccb6bacbca4a1f97b0bf9ba7998669df77809be71ec9026913ecbb976c89a03c94dfecdbfa5e16e4ed343c75db6c43af16c0bcd85c9aa8d5c5a9080bb90bfeda0f26295544f9bfaccfa07c0b13f3d720fdce4c800bbc04b8d3fc5b70d2038c8bd87c479ebaef03969417247d81b5c60a058c750c75918e65c13974deda1b2060ae83ea7e56d667dbc77cc4def7647bbe45058d4ab364bf82bfa42275c540755f7fdaad39e9572e5eabe661f3071a1193fe21f6e3dc620c9d85ad9d202c62bd12319726fe1618e3184b19c1f0e",
+        share_pub:
+          "c2eefb5ffabfa88fc8c7f3c6e2896967357919b32e9668116dfb03e552327e4ce810c57826755c471d35ecccebe214c7",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "12125b1789d13acf6517fe2810d3839e1162203112e1eedb261734bf6aea384c1a1027343dd3e1fb2d0c64bc3720a188f6e8ffa4e900128b00c86bbd3ae8ab02abe6f1c1ef28954369d11ecbbefa4e4e8945a9e50e98778961add69a4e4251c304d07c908f14b605c0115d3167385d599f968425e4f6eb8070d8c91cfd7d1d03d1d2b175a8cd131216c740c8a4112eaca7f7aafda59af35c8b72d13e2f7215cf7696fe12cca9d282528197bf97f1d2f3b72fcca187013f215c66a7a98e9d2a9486a5b8e997df6cf5b079427a15c29a3498ee58435c5ef257d48f722db501347551fb59fe69ee308f69843df0739550866378ec5358c8a1ba9125509378bf1aff",
+    },
+    {
+      proof: {
+        validator:
+          "38aeaf0ac8af84027f8aa9caa58baef034625e5e3c0a2a2638b8d4317032ae7e3321a84d02a2a7aa9562778d3205a6e3",
+        encrypted_share:
+          "acd26b5e94f27cbec15b7d626c96d867718f1929e1c025c118de4fa3017701b05fef3d10a1c79a744cb91f31d5fae35daacff3f8c2f0ef0bc5238439921c1ec5c5bd4daedfd9c9c511704ff2f947ac6619d431aeb151f2233002e454025b6ebf8c66fcf91df06fbf256dee9efe49f474150207b8ff281a034e2300553b74ef63632ea7395b6af5fc6148f1f800f8e91fd6d7ee4c15bc9c4ba364d7f82cc65d22d58a227c401b45df0e2e9b9667d3f5122f6413fa29b96b263031d5d9c417bf5134c62ea6437ec75b645f77650584cfc0f54208361472ba9287efc28c3e2d5c2afefe81e8915e999b531e1c4708c5a7f4602c5a665a08421ff288415ba0c54daa",
+        share_pub:
+          "9af152e303403abafcb51a963a3814e3432d83fcfd1f5d289787dd48336858185f6417f7a4d4fd470aa3051351b66873",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "cb1f2bc922884c88e9485a621f8720e94c1f71a7d9adee0bc0679dc95744e679bedc4bee4bd4ea3fba2afa58856d55b891fcc26170d147d702f378e0f999afec03f1336858d616dc4483a7860ce14feace4207872bc04a7b3b73a4460d125fc412b4cff000ae7f50cd214619d3aa8b0da1b3fc3c6753cb3a78a338a6e751d939280ac895803afc89f7ad01545be7a3f1fccf4afc58b2b9d152014928f186b337e19284da9f74cbac5138199a045204133c608ef9afd7d4bdb6518fa5b733f9466ce10bb40e1073359c4a1d5f0e7302eab56138874bb7c765c08bc7912b58487f3fe13a48ccea7092a06f4c5a87faa201a3bd8c37a2c48893e69b16ed70dd9151",
+    },
+    {
+      proof: {
+        validator:
+          "38aeaf0ac8af84027f8aa9caa58baef034625e5e3c0a2a2638b8d4317032ae7e3321a84d02a2a7aa9562778d3205a6e3",
+        encrypted_share:
+          "f3fc022bb52ca2e67c6af1ad98cb985b3fc172adcb212493dcd33542601951eed316485e6bf0e93d7080e64f1d085c100c6bc5ac17bd3e34cc3a593ef2a7d60518d69ca580b21b4c9675005e70d3645b8e05164f73d1108b893cb7687345e331f6c3ff05631d1397f0a61b37fbf679438b73a8683c3862c69bd6b835f6c1731fd240c9add0bfa990f0d3dee3cf429aa58e84ad66be90fe31e17baf658ca4547f024c5dae0a88a6a5c6e469d1fbb74a14d99ca71d4baa4e5728642f5183bbedb3644582e0b2481858e68e272e7526d910d3dedc91101ebf5b5ba5fb5455619800e2b1b1c9b85cce6a787552a9447813adb2a5ec92ad1a2b1a7ab0dbfeae634d41",
+        share_pub:
+          "ce4e4946a2b65f70da92187625ca128162a5d085c12ef7e34f338e55caaf5ca48ab65962c84de00a6123cbb89d2878bb",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "16942207bd80392ddb20bf4cb976bfa7ff967117a6cfe6645365bd81542e1c312c4a11cee49a360b1443ab4de3c3ece6b480956215896104c5e864c61f491ca4f578cf28db46399086dca450cbd0d9079b80d42abd467d789bfebd3711b87000a942ca7aa17c3dbc8967e37d8dee92f119f2f2f448b436dbb6af901cb821cc644e192ec42dbe39fbc72553f0169aa295edb7c806578c2ca2ee05944ed4e25caf4237fcbb92559ca4863bd62b77d2b69e87b03f3905e25afcd7744b3f7a628b16af1a948239e5ed59c41e5f0b9f1fb99d1a44f4ae36923268042af96ccccb3b9f6182b5b6c8901666410e64f9c4e3c884d9a0d1e3b2da13e00c80f461ca7f2afd",
+    },
+    {
+      proof: {
+        validator:
+          "38aeaf0ac8af84027f8aa9caa58baef034625e5e3c0a2a2638b8d4317032ae7e3321a84d02a2a7aa9562778d3205a6e3",
+        encrypted_share:
+          "0f7367266a59684f6670db5bce60c5124a1c48688d75eafc976e34384241090f3bdc0385a17bc6272e5fb4d02d24f40fac1b263e7a49a69b7e86b8b891bd579e24e43302b5c902670a1a4f21417a35105802ac70cd05c2de49642bfe76934576b772c5c4cd76bcdc50cf11e2fb598da5af996880ccebe118f78effa08a056d6c33bd7092010b826a90be257b95d6e0424189e7ef237b6262077fda8cf9060eb5e7540f41d907067b45ced01dab6b0a203fee9c3215f39411ecf4bcd270e57b792c788e7d4e16c54dc39a5463eb79aaf57fbbce4d2e4eb675d8f5cfd132cbe176bedb2160dfe0af5912727cc06dec71fa1b807327876bd1697551e3d6780dfe24",
+        share_pub:
+          "9b73aed269386d207067ac53816aeb7fba237e45062d6fb88cdc58fd725bcc16ae7761ecd3265b9084719781d0b2d1f9",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "867e2daa27d101d4f0806c7f0bb3644ec0a90cf8abdac6a93c16e155303ba624909dbe98918e0ef2ccf3f0cabc61f7449dd8a22e2478c857bb26b1f164e551cb815f9152ece60daa51be5328d8b994fc913806dda451efc3c12c4df13ece80ea8e4c7a1797d0f14a0c3311c237b3615df73be78125deb1a4b9c4bc58c127a2d05846f620e9fd24f2a771f139ec474588ee1f7cfbe4f4ef54e82c7692d7d784fdfa64f5e870991028a4d482b972dfb68b79f3efcd51daa92521d69c11f01cdddb041fb4a9de3b4d79c2ad9e32147aee6d93c2959a8c669c2343877342683be559d69fdc4c99b6e969366d7bfe25f5974283f0a2f185526cb2b430361d67efbbc1",
+    },
+    {
+      proof: {
+        validator:
+          "38aeaf0ac8af84027f8aa9caa58baef034625e5e3c0a2a2638b8d4317032ae7e3321a84d02a2a7aa9562778d3205a6e3",
+        encrypted_share:
+          "a90cfe057fcfb11afd3f2a64153507c2ca35b3d0e6e7424a84e2861b6c609466fbd045559f69c7a80b2b9b1555b8bc5aee04e70f3546a5d80cf280de2a3975ec717b2b5c5ac24a41f45d2f27b29e7f87857373f1fe95bb9e2bb931113d38717b3dc2b077fc227f5da08b8a56e71b4eddc5cb7b9b1ad9a7f0070869e0898155a5da6bf23a6dde7e204188fd9dad13f4c6c17c01e97f8ed923d135a4f84d2934a1f4412f9aea2c95f99de6a67c77198ed813dd5bed723d0107fc666af1c5057b0e5d57ebcaa9f1a05fe237439af8165e47ddd6291ea6155777bc66d70a76913a5ce6907ea9e9f982c3df0e21737b1750518ca5d7936bb4f0ca0a6d013035ec3621",
+        share_pub:
+          "849699c1380a75524e1262c660aea6a3f4ad8241bb062918d6d1d34ddbcdd1ee49d5e48dd64d2b43a4504cad7e341581",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "3ede914367be16511529ba41bd219ab798811ce1da03ea176d08dc7349b0599f955c01313a1018e3cb74685b727d7a2d582e19ea4a6d0649e1828353ecfdba273706e4da711d9e0b5c82a2ef4bcafbe55f64bcc3b0581f4028b4eabe0116d4ae901fa59ef0f5290fba91fc20e5dea2a1b726a16ce76b774995e93f70a8cee048b6284dc0726ecb5b0b5d38a50ae2c583b8cd0873bd9199c3b1c92cc709da27e7005b49bc4de9d435c50a6b62bbdf55557858cf495523baebaf12b1ca4451da2376a97b702c47d8a8b1f20ce7595ff2b0b2b38bfef274192503d21b37978256a9d8b6ffae94cb545f2b7311175eb4e4571e4cbc693cc54eefee6c03c0b01e0c6e",
+    },
+    {
+      proof: {
+        validator:
+          "38aeaf0ac8af84027f8aa9caa58baef034625e5e3c0a2a2638b8d4317032ae7e3321a84d02a2a7aa9562778d3205a6e3",
+        encrypted_share:
+          "b5450cd827646a4310c3e54b19ba29e85b8d4bb42ae4b7e8fbad2f651fe90a2a11b3c9171dce98c272dbfb5327512b8be02db503f80f3f7c975c65cc3c7faccce60355c0d5c09b4ca90be9406cc36cf80272feac75d7080790b984d913396f6b37bc24756b4ec593ff4bd4330e13d878c99e637ec132f2159a4c00f261e2b630541cd5eab94bbefaad07380c98b2dfe361db83d571d8674b05cd251c52dcf08e8e38bdc7ddaee08060e0d616e27b3f10c5dd0ca3bdb62a914ec22f6f73dfdd14bf039698fa22df381f10205f63fc3e7c8994b028a7b4fa9e95b239b6e0ee6ef7682ab11afdc5b35839841e638673dfc29a85adbfc3b170dbfb6d381c921092c1",
+        share_pub:
+          "15d778c51ee9829e893f7d687db7f3e95490ec65247f9ec3bf68b70ef82197d06dee529a7db626d145a7a8932787931e",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "4abf32c3f1383e9a4875235389312529c49655f4eb0b4824b96226a81d218e06f089166d21057dcb3ebe64373fd584f5944dfb3b5a39346515314b8238c9a79a8561ede2a25ad0d87b4b8d038db3081572964aa6e0c6ea2c05dcfd4678511688d5c42d803bf9d2bc1ccbc708c81b2bf0c7524a3b73aba05852a92316cec808f39b3622bb5b73be7e4d201e67772d4cb3d314e2dc421f356ac944ae16a25981db7b1ea53a31d98e4672fd1653a0e54a586e604abdc733734b20fbc059d25cd59d93e9a9e6b2678e08b1dac3aac356d6ca8d3c5f9ce6123ae82c9679bdf1c92561e80e06435788d2c7226fe82f3549f384a63c9228eacedee1bce39017977276c7",
+    },
+    {
+      proof: {
+        validator:
+          "38aeaf0ac8af84027f8aa9caa58baef034625e5e3c0a2a2638b8d4317032ae7e3321a84d02a2a7aa9562778d3205a6e3",
+        encrypted_share:
+          "de4bb81ac7e0a1a00e5bb319977275570b2cf867c7dbe3eb4fad45673ec56ee401b000ebc500ba23c397f58539626092df5d2fcf12ffa3541e36defce30c18597eb51d44a60c754f45e06d9e58768c93edc6013fc121acf5cfff6465d836df18b3f8e7d85fde7853072edb7609e003fe0c7a8fdeeefae71798c21ce70ef5532007d3a7581c3202e5ab10489a184278f04547d9df0525804ff8e4a85c1e6de211f69f3c5eb2f504e30f84734611570cff30a42b5187b316b2e3397a37469e0aac90ff8ca361ace39aa8f90df69cd751259d21c2a551b266a79cdecef3b23ef92e84b6e2a5e5d83ad44cd99b2f1c5605404f083aaf68c94d9ebff8cd0b50985353",
+        share_pub:
+          "bf29f29bd0bb846647805d537ea3614882bfe5cb07f866f9c78206f7c9e228012475bd509870f479878fa888cd31ef0c",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "7173f54098c5cd740d415fb6c6328f6b79ac17d9c5e0997c0c9b2edbc4b8d1c483c230cada9acb36cef5b1e63a0b6ca17cb96325335151a6055ddf10603feeb829ec74f65551818cf3d4ed81cb72c8c46415de6c1ed8a709ebae6f23d5a935c85aec06c49c2bca32a230b99740d9b2ac6e45142adaf7cb2b59baf86b80a19b04cf5f410a91fa291fa0b442a63d4dab1cd7175f72339aec79369e35bc6c12afcf19d5c7f6604ca71d5343ce59b8887ced5509b34e14942a35fdee9e77d1c9599bcbe48533b6fc9a5132cb1763478d09e744bc6d6aa589e2bcd0a897592cc63bb032df8ab29c5084a37c5b4ed2c4a4480d32df768b04897004bd3e1daad7338078",
+    },
+  ],
+  [
+    {
+      proof: {
+        validator:
+          "a63360c9d063c0ab5b1942df7ed1016c7a976de5959ae0cb3b3e8babccaa6265726e86f93e5f77c0b2b2caf4c5ccf056",
+        encrypted_share:
+          "6d0a3fb61912f8473d2f5250384cdaa93f79a46cbfc9db85ccb02df5ef0091f755ce48e462a6765480e900ed0c72ac3ffd085c3f51fb62b610a831370cee594e8a32656d1b86447c67a27445b29ecdbccc9de31ba04c8dcbd128b3ee90e270ccba0e4f4c3983d24fd9de53d0d1844613bef5f8d47c93138b21e96380f4f3c19b4c9228dd24d477ff7c686e9c09d09e058bf45cf5bdb08a6ef2d4aaa17957da6821d5993cfe37d039fc0b2114fd70df138bdbd2a260366e879b13d3dca47c17f64087b88cddd1b818be1df1aae58a43168885874068751937b6dd3401e0be45813fb272964b7138e28fac77242bdaa5b2ec314b5a8ebc4affee056f81b03d4f66",
+        share_pub:
+          "3ccad5a187f6f434a77045cc5a9e68c07bf7c44cdadbda746ab3ca550324db098b17bb4fcfbe13daa77c30615bbe9ef9",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "70e71cb70dac57ac32d16fb5bac40244e853bb7a18f673ffa59ba83aefcf9c31fb580d2931211f7acebc3c16d5b7fc25501be673f4cc95db3bb068991a38445c62e95007f32f3f9f1ae221f94e0b81425a93151900a564e9b291ea4def5937a9d54dce9457e516f047089ed7344b46bf870a9fd40065f488c9bfc37150e9a94f5f396c1cf1e4d32370d85184dfb86adf6bbe912bd0264e8f88d37cb2f7e7107b2f637b3516c7b8f1e95d3e49e6f1d1acac192290f350c899081338824f5d605b8f4f272685ca9bd37a554fa113ba1d3398baedca1c042f48c0b2b2a687f94e0016c086b28a5ece175fc70c1b69f234dd5eef4bb5be42e488e060ed9d0279c0df",
+    },
+    {
+      proof: {
+        validator:
+          "a63360c9d063c0ab5b1942df7ed1016c7a976de5959ae0cb3b3e8babccaa6265726e86f93e5f77c0b2b2caf4c5ccf056",
+        encrypted_share:
+          "e48c3d32f5f7ba290ef0d9d9bebf985bd1143e9afb898160a4b5b3225afb25dc246a0f71ec9b5518a836acc9920678b23273ac0a799fe023c0a9873aad61d8063681981358e6e4d9ab731f5e82ca73e6fd77168726d284701daec07aec8ea1a9a3cd7b570da812651f838c4c80ece6738c7b7c341c8f8e209f09f299826317173d33e749b2bc94e28bc6f536e88c076ae1831f3106bcea20375613fe355181ed2731d7d24e3f1630c389fbab355536307726fdc89eec7d576733ef29a5622cd44dea254f011a558e65da24a634986a9b28feee61592eb7270d9fba9e69ea641d5f6b00744b78d6591c43ca83d6350ab7dd7e214fea71213b1acf29679e519d51",
+        share_pub:
+          "03f2464f8d825304a4e05d9d382639b7e4edf414dbb9f332072a8abbc4fce63320dde1dd18e55f4fbbebdc952c97c50a",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "464e915f7681f59712410d51950ee65f17300c3e0d94c7b618430475204296e2c2aeb9ec6628e4010d6745b6c6fdb0ab277fa687fbb6b9a1464240a8a5af3d1fda8ff6b3b0a2735c5172c81aed64d16c8208165440f0561e82d40580f172139e3933cd78c27a73d74ff39fd9dd33a57eb977ae83d0f634ee1e190881c850b6b7dcada7db7c210d66d9e93c08bb96f7acde4b1534d81ccb84a09d4fb6546920af1322c808ca0d7332e42cc57032acb6a39b2a191666cc3a0d71388ce550cbf064375bc455cf37bf68efdf06cb36d98360f0778f16bcf5aa6d36dcc3009a779d90267e7c3a6880ef78bc00a9cec3ce6bfb8099e1a9e377d887d2164a85d4bc37ef",
+    },
+    {
+      proof: {
+        validator:
+          "a63360c9d063c0ab5b1942df7ed1016c7a976de5959ae0cb3b3e8babccaa6265726e86f93e5f77c0b2b2caf4c5ccf056",
+        encrypted_share:
+          "0e832ff9943a7bbb7583a63124838d74f5cebb892f7d08eab1f654ca7c5521f6257c6f194a6ebd27190fed12a02ce105757789dec2bde8fd60b0f8d8eb344080bc8d4c2ee0465d1bb083a497f9a53cddda3c09c64f88e445cd8a5a974c376f8ee475e80ae3c728841c92bc05e472e0862ac86bbd8162814f3407ee1d33d0714a0d391090dffdebf262e649a42f5bbb026368bd26a06184142b604d7cb5a0e5ddf82da7b28ad7bfcb712373093cf05a7935fab273bda9c01b95dd5b610002de77a99de2a967dd32a89f13ed1e02dccb8299624b9adeaab17b51b8febddb937d296e5ed0b23b618f5104f7d96a29cbc0fdeaafb4027320c2202378d3c219961327",
+        share_pub:
+          "5550c598e5bea5e1c15cf710b2a679c01f207b45217872636150b9676d0ff12f0624043db9ce5953a76a1393af570ef6",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "2c40b7ae433d065ff192a42f8fd3d5c4275f44c5e2e0f6b3252031aae2a7763142463140fa964c4d3ad930b4ca45afdf5579a7a721140deb7fc0df45e5c040129c9aee15c380161517f89bb9de1dc51fdcbe2a7e297871ec995d6e2e6b128baf93783db103946648237c426b8de3c4e2074b400f3c1b71c0bf6b255196a43ceb38017669c4e5af5d3837cf43fb35e19e850baa9dacdcb49ba0f33b4d8119505f4021cfa3f067656f84722a19303f171c7eaf82f06395086223ca73a8e3f60ea849290f97c60aad261ce670481c8b31c54d9ae9ae55d1d40412bc7540149da15e75fa756bf1c6adafa47c083b55e02969c18bb435f789e2639bb794f8345eee2a",
+    },
+    {
+      proof: {
+        validator:
+          "a63360c9d063c0ab5b1942df7ed1016c7a976de5959ae0cb3b3e8babccaa6265726e86f93e5f77c0b2b2caf4c5ccf056",
+        encrypted_share:
+          "c3658c76a367058d2894614b4fbd3faa71f122c4db0d3c68591766ee6f339fed36caddebb258959d822262fda307bbc515ca4b969a7b729845b52eb116c1831e8970eaee97dab266d2cc9ee8bee65fcaf9a27bfdd4e4b3b03978b9ac7ceb3b672e6a08d669afcab40158346db64ea7f186306b3dcde26da5c40a6d6143358f5744884354f13dd33b41673600f7b0beb2027d92600832f74adffa49dde50089343451eb2ac753443334b9509717c7fd382a2bdc21161dc347eb176be6ec3979af95faadf4d76f5ef02862e57d943fdefbb314b7a462dd3a7b1c167cf46e75b46bea1f9646ba292193fdf2d55a75a09deb53e73ca4dc1965dee2b1db8d6d784d08",
+        share_pub:
+          "d38d978bfceb178cd2e839c9ae40eb98a0d5d3d12836872ec858b09f80849528a518747d17c2e8f6d1de72e82c28f71a",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "2fa74e2e39290c1e30bbc6e9be3a1835732e92e2f90e583268b2c76d7d3656673a58fde3456e941b9ec465f8bd12e4865f00fb4896a6c69c54f26d7fa136fb91ce3cbcdf62bfbd5f7fc93d0853ade3a5684949af75ece611822764d88a671be247a6d982cfba0d60e025feda8eac839fe31ab17b79f650049022715ae44b901157b95b178a154037233ce62963e8e1b497624a649c41d3456947844850b1297ca963f75ba66be0e128d43d7c8f067ca416c5d134059ee4f884d9ac35c8e43a8cab0e896407c6fc0ccad972a06cb682e0242489e613a2844ffac05950f6dd583deba55a5456085a5ff2e628053437e4653276c52bf96fe03b6a6b05532fc68277",
+    },
+    {
+      proof: {
+        validator:
+          "a63360c9d063c0ab5b1942df7ed1016c7a976de5959ae0cb3b3e8babccaa6265726e86f93e5f77c0b2b2caf4c5ccf056",
+        encrypted_share:
+          "7d8b956c2796309bb010f2bf30118ff2d791b1ef654afb9199b79858d22940d463f27f437fa925db7217496ecbd0bc52737fc840d30988674b67dce01be616440e1ff6bc2ce9d780e01e165513b8d9afee72edfb91feb3628c31b9c4df4931a0a8a209bdaa4e3b454dd1bca2c6b60fa437e67e4a3cce61c6221f1f0583aa38de72c3e450fc1bfb5dc671967e1205a910eee38f8cd60998d3214a84d3996eae1636095bf02dc3bde947608e7cd24f24e46108bdb17dc80a4901a1558ebc83a3f7df0eff0abccee5937806385c5ed9dcec91e20be96ef51ec419a15f9b9a14937357657c11a3a376c02133add0ba58c48201503cc87d9a31029764002c9a6ca298",
+        share_pub:
+          "f69929c367081e7a0f4b9cbb0cd5d385acef9eae84f388310d8bf43019e2c6f34fc42fb8c46f9ebd170b591914454573",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "b270ec773e2cd5eed06f3508f63764687d555ea5b769310998cd4bc9a10655f8b27e97c68b4cad9e0983dc716f39977f2612980493e311243f710f66c629e45de5d0058a8c82816bccbdfc3c4c30fcfbd04e8a715ed3c2d53500b95fd9b3cf8a0c99e4a35b74bb39bdc316a51d64afabf97798ae092c4db4ea2d34ac26a2b2a26367e28ba9a74ae48c16a4beafc0626b71af0198e2a5f71a591b2bfd13d8e7b86929d62cb696696892687fc1ba1ace40280ebc6e2bc51eada1812319c1d52944eda16c3feaf036bcd6b294c33c4965557e3568c4e79da7507c2ddfaf13ce2853e9ca7ba38323c24038c6090bdaab651ea817a5f0bbf2f84cf0c916383a7dab9e",
+    },
+    {
+      proof: {
+        validator:
+          "a63360c9d063c0ab5b1942df7ed1016c7a976de5959ae0cb3b3e8babccaa6265726e86f93e5f77c0b2b2caf4c5ccf056",
+        encrypted_share:
+          "fca13162d72899d7eeb22db7c81a135aaeab22f7c03bbdd32e2a77c97ac4b74ed094451eb04317450e3f8782e37204d1e3fe1316782148e7045ece0c8fa42c64a6f3897e8c537d5d8c000d62f62e3d4efbc6405dc3e94fbf683106cba4e1e3b2afe6945b9fb294740d93a9184adba0510154f1d5b3df7fa5ca9c513a81d1f7a57345c8c42e45193c26bd6e398917d62385df343be63916dfce55cda4d5cc92aa767baee26e46612bf68793263d53c3c4c594415fc197f651f71b36e150367c6fb4e5eaab6e528b167736a3ed016b839494ff8f8282afc38d0b79decf7a6848cc08eb1a927f45427e07277464a6466d910493cc1db8736c60bbde0bdeecdf47af",
+        share_pub:
+          "7736052b8ea76d0f855cb322cae36e2bd07b0e6df10fe26784b3e5cbf494a38e6eddcd5faf582fea4b1246a8d486af34",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "31ce5ce53b4d5c1b6d450c9a2b175da2031d54e4a339ee4192394e060d7fec5d7366ad58dc0c8995088907e1d7714ebde09fa939bddd4b7fce1845aa2961b1f96e2b33530fb7700d692a363a0208106c43005e08a0660d4f31d7a0c1fecc746eecd60291dc8c32e5b529fdb03255325e9ed6a9703ee124402adf65985dd0474d7ee2f94b6ccb810383d4235d106e7538926f59cd5af46b3ce745b893941d138b1f4f95aa20f21d925aca74c17f6e59134e8076925f565e61ecb3901988a663ac8e9724f62020c6a5ec26a6695ffb4cbfe955039b143173da968416a3e04ee33a646a273f71295a25b6c8381f0a71b09e9775b9ccced1b0bc9f3e83a61a1e451e",
+    },
+    {
+      proof: {
+        validator:
+          "a63360c9d063c0ab5b1942df7ed1016c7a976de5959ae0cb3b3e8babccaa6265726e86f93e5f77c0b2b2caf4c5ccf056",
+        encrypted_share:
+          "479d672d1d15279342d9c0621c028ee9c003862692ccbf804a4d8c49c3264df6d1a180590db6848239e4c0ab663266f00bab392a90b529b9105dcb325757406ecdaee63c7dfe9fa8794ebd70d94989e632fbd7486c5052b8cf4dfad3a303c0b24c11451961f8004003b199dcbdb8ee70eb4aee16482fef6c95443c4866b03727bd300847772b054655c8bcf02f128ba7f510e20f99b48e3c74c722b9408c70e0e302c9cd9601bd934564039f9de5201efd51324b905bad211aa1aaf74769b1db8b19d04a5d5415bca1c03533cf8abbca9d1d66aab75f24ccc4582d8e82cf008f74f349d99f75a6d99244f4354d67a4c12c28ec23e0f6bafdf196b24b7e20841c",
+        share_pub:
+          "1abc50bb8da7c1378bf4695ec547d6a4fcddc5f72bd02f108db7877b851b780a93b6ea3c37df91158d785ae3618bef6f",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "3a3b98e471688230f7f7f469ae90d6a9c925259a4f8b6df61726e9965ceb4b61feacabdd5d09e744cfe1c9b44c31267055355e2852e18e4deb3e9688ed535bfb838fb85e8bee3a47bcc5631ca19477d54e271066bbcc4ec4b21bcb8e57b2b2476cb7f4993508f0a2f8516879d053644909c37099f93322c580c5c539ea0d121d8a39bc0239812a3667506bee1b3ce60e6ec02604ca9d8cc1657c424a103debcf7cec5b45ef865274dcb8d709b32f70861c58b3868a94d5da3f736c5ffd5e4df4d0f7bba1cd1fb11ca0537ba52ba8ae3c0fed486c2a205f029ee3f848818aca0d436eaf2c1116bbd504c474b1a9136d0b3e86328af793cb47de21ad770d6ae2ef",
+    },
+    {
+      proof: {
+        validator:
+          "a63360c9d063c0ab5b1942df7ed1016c7a976de5959ae0cb3b3e8babccaa6265726e86f93e5f77c0b2b2caf4c5ccf056",
+        encrypted_share:
+          "e402071c71f1d0b941e36eefca63f2c0283a46fc24b5fde27803babf373f69313b6a293c58653930ccd65ec20c72f6df7fe1b6528790f8b7f2e094b1317578b2b3cd804d20feebdfd99373e7165c4c5eb64a6fbdf3187bb7fb4471969af095994cb21778d0465a35787e80f109acb6d8bf9ec7ab28647747ce4e88fdcb794a378802dc0d4ebe2d95d27555223302d77ceb0a71619a5df77067177b209ff602979600d736c187275b9d1877a77b498363217663cfabd7428bd871b25f1cc87ec1bd70718e053f50b7771ef4cec5a52a98b490b505268d79e87f8bb881b950a82fec335b43b151c6bd8958fcc4214222bc7772ff48bed8fe8c2eb98e446bcd227a",
+        share_pub:
+          "e6e58dad571f12873ff5bf9729c79d7faacee624d70e8e27dab1bdcb203487fb8b40c882214bc2aa48f73b58babcaf4b",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "817c9a5682d59b1dcf5f77b29f28f64cc5d0a25c179296e714b200769e5e5403b8f43efc7c0e6c837807f220b606c22055d3759ae2ddd474404d3128944a339be96403ee8f5f62e9db5da94a596ed7ab6dbe422799de29b3e71850726922c65b8bc62f8bde5d4e00f78a7f5697d5c390e10036225d6891c260697b227c9aec1511c97f40f55935a946b1b729521169cd9024663de228f26db08e3da3d6069fadd6e963e161590fbb3fc02ef808aabf8dd84427830387b5cb0378393b87f4100d140ae3210c51a40e6c14c92bb87e3249e137199f321a070d2286dd4abe01e857a739119f1e45b3626b93abc21a29af0345578811c0a79e6c6fb7ce82d0165196",
+    },
+    {
+      proof: {
+        validator:
+          "a63360c9d063c0ab5b1942df7ed1016c7a976de5959ae0cb3b3e8babccaa6265726e86f93e5f77c0b2b2caf4c5ccf056",
+        encrypted_share:
+          "0f367695b9421aebcfc322b1b425e1c524bec4cb6b25deb12c6196d79ad2ebe5b05fbfa87facfc6ea8d8880f1df6b208ff96a7672898bffed473aae30306a60ce1bdb1d5e717482972ba8084d8a2d34958cdb424aa7b49f8cf41c240f3a35e02491517ba5d1480314ea7d11c39ec412a3590c4587d37e4103b91f085bdf417c37c4d93cf33033038ff48871a2a4fb0b977f2faa179b28033f8e00c119f068acd0a227ceb5aeafcf93c8cf9131d8ef72ca813bf0e162d916427fb43eb3d05d07fe5f73d14bf48262f922f0722915ab65bb371f483b8d05a14b0d79becec423354129d01a463798e911a82c27dfcd69aec46203037018b0dcf79ae7da6361f69e5",
+        share_pub:
+          "6f7ffaf8b1366a2038a027835cc72bb3eb043995bcb69e3dec42f32286ce251ade731e633bba1bc402802b2fb455e959",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "5e34124abe67e50e7ec8c552feca439c4ba1882c860a0032c60b64f1052cd0943f23a0fec82f0ff7b4deaa4d2c9d2942b3462fcf80fc15426ae2bcb4ec47a8d49b8c6a1a57b5ddf4ae7398e058276cabc49265cdae9f36b1be7c2f27b52b19f6d319eff539a9eb0e162c64a9477fe7fbeb7012ea0e6cc6ed98ebd5e375eb738061b0152ff6ba2d2b68ffe4563e243e61b94124f4d4fc7dd22fd6ec56c1d19e038d9580f34980b4f5e1a3353f020a440c539759094e08a8078fb430ecb272a71ab802692b9d68f7609214e4aad5d69808775da38ab15e4f95b00049910147da7c7d33c9f2ccbe2c87973be6cdbb12d48cf855f2662bae46e7455861b451a04460",
+    },
+    {
+      proof: {
+        validator:
+          "a63360c9d063c0ab5b1942df7ed1016c7a976de5959ae0cb3b3e8babccaa6265726e86f93e5f77c0b2b2caf4c5ccf056",
+        encrypted_share:
+          "fa97fa1603f35fcad113f48f981c614a00131b623085133f0a122bfbad6f551c83ce09e6807d7da42affae7edc22587d99eee2db3c992bc1a75ee8c6de597fb99818312220c733f3b3876c58925ff2c7e06077753b964985647fd1328a0192a0e7df1b70e82ad2c9fd78de6d5778284f52c18fbea46d20759c3f42f38326b2d6e591552b2e85143406d352c37bfaa6508d4981915247bf53e6506e15a30819e2ecaa15bad736de4e916818b8bf2078d89423e74bfd5f4bb4d0195744b343867416c89575957ed1bd09c38e82c6dfaff4ea570094225bdbad6a1c37c8299a596ad8e86f3859f2fece52346639377680f3863187bbc90ae5f3f5b9e1dc2722af0f",
+        share_pub:
+          "cd17de3272a2b2b6a01d5277576989006f90f8bcb9cfcea52f4af238b416c15f3bb0e9c273032743f906db65f80e88fd",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "39def2068cf04acf937aa99cdd65c580f32f0d605760c52992a84d31c4ff573f3dc2ad90198a244682c971d634ea8be93b750acead3460055ab964b352796789cc5e2f28e4abda9bc3f6ddcb4256ebb87ad5678965043c5e0ade7111958903f4765ad30123d169213aef26361201292e25ac184596fb6942bf9f292ebc9720a6af0cf6c116c70626df218b321f18a335f59fcccb612169b3ae3498d13fa3524c616070c524919c9dee8f2481ea0d96f0af29722dd41e58ce2e1d10a98b4a34eda505d39a6f278c34bfd094a14de36874acfb5f61d220dc3e75e9031d77015a1fe7d926e55b18da8c88e8dfc6c181f89123cbb6476b5a9e9bfbfcca0d52112d34",
+    },
+    {
+      proof: {
+        validator:
+          "a63360c9d063c0ab5b1942df7ed1016c7a976de5959ae0cb3b3e8babccaa6265726e86f93e5f77c0b2b2caf4c5ccf056",
+        encrypted_share:
+          "97f170ab71fce63b1eaa55e3ce0f6b3e013138f003ed9048c569817cd089897e014aa99f3626e3e67a8c8b41996bd1e0b953425f373bd8dcd0f889ac241e11991ee930f8076196df25f54c531cb49c2c75c4e10a601b5cf4e1538869c1806fdbfe3cd84258f804c2d7141733f3f58bdd9ed5184b0e570d1a0f08981b541d6298e417b3e077d77fc2cfc1f56c9038fe0213358b25ea831e8b2a7422bd4d8a499f7d8748e4c492274e9e2543fd0264052dcd706066a274e78da6a9a1ad6b1b41eb699b933b275c0cedc6a1f041137efc39e8daae4e615c647c6a8062596d9cac7d93cb9ae9c088030c4b4fe12b99f795f42f29febf7dcbdeff8b3ffafaccbc6007",
+        share_pub:
+          "b266d5a2b58434981c77de518ee8c951e42e94edfcd3b8b949542b18da77ebc2c25101fc3e6e672943a1ef08a8586166",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "759378c6f6289b0cae7cf2f598186ed096e1ffb9cb13173fd4b0b19ddae0127328a73529b2f1dd15dcb983ee7edf8aa16dfe6abf36392e2421d0cbe95338fd3224b851cf277ef37f5f16c4b47fcd823a13a5f58fbd1ebf1ed41a3437f9cfa749c386cf9e509659c2763bae3b035212183421fa6d7afd92087c5d511da54eef9acf7a87766ceb60610169b21da1eff76d1c8502018d93950767daae6db478bd7972f3c105a51c1a8bc791612a43122ba4aada9428ae484d53f90e0e9a38523777100629ef574092d3d18bc1bdf7d8d67abc7eb5007ca6dc4ce3052131c60f904dbc79790213fba8fcd75c913d8247dbac1e64909fe289262c5df6b40af0d4ad06",
+    },
+    {
+      proof: {
+        validator:
+          "a63360c9d063c0ab5b1942df7ed1016c7a976de5959ae0cb3b3e8babccaa6265726e86f93e5f77c0b2b2caf4c5ccf056",
+        encrypted_share:
+          "38f8171d396f0a1154415eb1ba5e25704125eb143629c656fe70a5bcf3ad2a367c4c4b2c43ab08ce6844c66fc5c1d8d1afc86c73e28fd040fd692b4ca6d0efd955f717aa10a5169278dae4dcc8ba7e67d6a6e39b590d8c37bfa79a82aa3f58c9fc11b086be714e5c90ef0378da90997466dbb339660f42f9937848ea7ae2f73c8fd2be0c450c650e318b50645ef7163dc97cc48fdcb474d5f232e5290d9bea56d1d6194722ff154177ce7840e689b1010394f318162ef5f559540b18ef513206a03d32d012ba3354a9d8a3544b43ab445269afbbeb546637f4b667c97c288e10c7b19bc15d13ad4ee831581a91c6d8de22a0efc2c1f77353bc871b5e306fb04c",
+        share_pub:
+          "e11cbb688078c6923cc3a9c264bf20a536cfa26b46df522782fb0712530ff37cbf0509add5f52dbb98a2840c0c17d008",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "55908147223dff0bd492264fedf3dc14821414da82377a2a6c0154afb1c6c40d7d5ffad773282bc6d26af15c08c8dba6c97186eddeaff34413660220d264eb4bda71c19ede97aebcf77aa651fb1841ea4c86e3725d791a07bcb1bb2975f739e22093b1fed65a83cb47ca8c19b82913b93f9c32f1fc5022041a5d4ee4d7862a285cc48792e66bd42397db573a4ed5635f8120ab8482ab012c8ada1225924d05d0ab4c88fb0a664b601909f3d57502b608d76ea734b724c881d498536038d34eae255d6b72ba5cfc6211a4919582a8a1f4a73d4bd6971c94d5d2cc88c638e8b8963a16e9c0dc0eaaad3c747b3cff0d71f62aa227ff482affd0807e7ff87d2cd78a",
+    },
+    {
+      proof: {
+        validator:
+          "a63360c9d063c0ab5b1942df7ed1016c7a976de5959ae0cb3b3e8babccaa6265726e86f93e5f77c0b2b2caf4c5ccf056",
+        encrypted_share:
+          "93708ac2990e92c36ea88144b205a5a3297e3f29c47f09f1a13bd8996840208dc59164e90ae31e07111df938c0be813795dc73200301f9cce35c493bce148314fa41b3b6658b16448a19254d47e21fc4838d5ddd25b475714ebcef4c705ae0fb500d62cfd6962283085971fe14edcfeb83f1e955d95dab92ea413a1f6e179ecefd65e7c8d168262e9d5a1d891d5a9b23de3543c150525c99a4dcea4a1fd56ad6f6d88281e5ad6230ffa9a92b13e28b6feb36288c4c1c253a0725b14b9748fd576ddeb6e47ebd6fa69e5040c74bd73670953e7c5fa9100f084a5cdadcdc52437c0cea17820c826f1610dde56eeec1aef8edc3620922a5f38f4aa0f141e6262a37",
+        share_pub:
+          "250ef28727d77e31c4723425a6d3ced99cd5c6ffe7b454a3a1b79950f72e2242b97640653bc14732b3bd03545ebde16d",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "2810cd64a723d01c2c040b5324226445d246bf1aa432fc1b04c0650df73797b3f0fa50822a075c53344a8753a4384f8e4ce424b2ac888701d232ca13e5e31ec8f6b483c2dfadaee6db61ff920c900b18d5b69f6b679d713ca9e6766c75a42b9691eae82cd57cd7cf656b1f0f54d6110630bad6670c788934fb72c51fac203afe97a2b145d255933568f5fd8d9cd1643231e4be07425f0f51fb1e683051f482cdc1d77e1bc37efbc3ff4413413b986b4552a60f5a974dd8bf8399e2e029647d89ba4772ade1d1ca8831f04c4d2c3ac9eff4ac8ea8b09b34ed63c0b29e48737f2dfa99055a18062431dcb47c0114f99423f75daccf6445a739a1069eecac68e062",
+    },
+  ],
+  [
+    {
+      proof: {
+        validator:
+          "d6fecd601173ba9a4593debd216978709cf12a6751b85f778cfc1edbb0338b752fe1c108e633f249f57ef655d5562815",
+        encrypted_share:
+          "9f26bb964718e939c65be67a59339354bc48a7ba18cddc1120eb118ae11a5bf59340d4cdfc5a08b1b717fa1196a37f24c5cd60e45a252f4b18b83ebef5c41afa25b10c3f6b8d6c337faae874456548fbf96ae5af749b65be3372f2aa66e1d4c44e7f03bfd8faccfa6852e661f8b906869f90136890a9a3dd92e997a0deb4a143f3556de671a4aeb88d65a9fe51e6157441d54b51489bb0cdcfe862ab1f0c77be92463e9e35fe08f5f433805b383ba2de343611617b1f34e9c8ad1d8490900b7ea79803c1f402bb1dbdfc4ae2a235f0613c7766de8cec528afc757a621135409c855b9f8b08ae887210e2947476cbeef43357338675298d17e5b86999ffef55b3",
+        share_pub:
+          "222fe2abbbb1e74c48082c1cf7584d9213a646dcc2632c84718b9e369f7bcf929045cdcc4aac201c7d660490313f28b4",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "1e255c2120b852d64224afe942dd4d4044c97aa73f5a3c084da6090a294512f1f8308051df38f0af8e931cb1da732fb0a18b5b972c554de08356f769b17ea0ab86fd439edca2e459b02583f5112181da713637d2d4c7b34f6a77e544dbb8e8963e60d234571bd21e3a0b76447b9592c0c87d54696f9c8798189a1ef00f58ed96c7a61e972c373d661d1375acbdbdee9eb6031326303a58741066b599eb96f4e7923d13e8085c0f5d7ac25cf74aeab8bdabd0e0692288007ccdd5a0ef49934a14e81db5508319fc81624c46896ae4a758d13c15740cc78863efca2ca207821cf6680702ab3b2fe38cbf843d54f150d77e4c1e6dcf7327a99cd7f3501d62b5cfb0",
+    },
+    {
+      proof: {
+        validator:
+          "d6fecd601173ba9a4593debd216978709cf12a6751b85f778cfc1edbb0338b752fe1c108e633f249f57ef655d5562815",
+        encrypted_share:
+          "564f637f1fe96f1c2d148864f009aa7137890471d156a06003aeb731852f65b50d5d8bde8cdadce288f8fc2a4c081162f926a084df954a465069af81e5ca23d73f15eba11b43d219dff2b19f86547b01b400d7f765a443ba587581226fe39c23ff3c76b85ea5f021040183774e908a1d340459e14009482e1ff3124cf30a04a6cde6e1265b7362b22dbe6c0f2e72ed0fadbcfc17988a3a957c430aa41beb23a30b4ddd6f26e92bcfb0f1fed3137f813995e0ccdb71a4636e948871a216f5c865994f18e1c14ab5f222ed6ed3a3c6e533462ff2caeedd28854a864e7144722e4b839e99bc999762b104c93ba34b2074276e895afce4ca4b5c4d48cbf86079e0d4",
+        share_pub:
+          "06e304d850cddd9bd43fa26977a3bc275fc15edb3b678f6e6765513180cfa1b41a01cff8795df4ef80a13b93ace27e3c",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "92fe26c5267e17818c9d6e1c44f4d156402b202b528b80be9a7884ddeeba1aef9c8646f3df0e40284c1b32745cd96b7b39c3e7a5a7c46dc2880faa6f3b0667035976c9159929f467cdc99361111eabe3cca859e4b613a747d77d0337dbb8432363d5f792ea73920ad278f49822612f7db72b3bc7b2e802ed2dc21ef6e6fcfbb13e02a243e78a202d2ab0d023586efa82cbf5ff20941cba843dbb6809e4a0ad2959a15ebac99e3c42bdd57cf7772692ec9b47d7c1fc453192ed849a191af52bf12e7926a0784c32b0b7e906c58316b1915c23399966429fc31d6469b7a393472a08b66eb78903a9e960e1ac97f14fa455af8153f90b583f6564d95bdac2582049",
+    },
+    {
+      proof: {
+        validator:
+          "d6fecd601173ba9a4593debd216978709cf12a6751b85f778cfc1edbb0338b752fe1c108e633f249f57ef655d5562815",
+        encrypted_share:
+          "961f4ff53922bd6667bb82191e56a5e00f64bbf565b7a265ccba1caaf4797ddedb330f99e27515097cd1eb8436ac40e4f454c4619c5cac23b0689e99152f7c900fa0a5043d8082c30b4f0a2664b65f4b7f15f5cb1f0f4ccccc1f2379b43351facd990adb43dfb64959a368715a95ed03df1dea21bbed5742336f5e726a27a7626660488c18195bb3b10c8188ec9b0fafa469e12e313bf945b94dee86dbf03c4fac45990c1bc690dd270b2c87ad34b1c14501b26d0e57a0d0d41f9c3754ceaa02127449f552a4fab773b4ba304472c797225de75777c0ad0b38c1d2b5959952f4f88104a875177f13869545cdb35c70ef2ace07a6d60a6c79b30cc8ae0f3a041d",
+        share_pub:
+          "0c37b9006d9cd45c3b6a7d4c1b576744b14e8fa5fb1c9ada6d45aceeaf624440900ca0eac36462dbb702d00ab80ab7e9",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "a7fbfa294e835bf6b7710865d127c91e9bcd5f394992ef00ccd59a1213f3eafaa828ac52f58b59f81e887ca2e23c5d47b7046fa3c284b715170290f7167d19217cafa571538d0b7334530b57d9937f2b33c2487bee020ace6268300c3748a332f09630002546db4414398e2cc31fadccd6fa76fc1f21d944278e2a53a7907b25d579bacd710205ab7f118f9b59584e512684255cac402787f13580959f7a80b64173ffb0ca8ed5ea0139b18dd362f0e2ab7ed826027d69ad59be0766968eae8fa0f111fd5b344ff45799045746e5d03208c6eb294e2b0816e4f7fbbefdd143c1cf71d14dbae3a84c42e754d8b552ef44ef836b9b98e9d6f694d03d7be555d508",
+    },
+    {
+      proof: {
+        validator:
+          "d6fecd601173ba9a4593debd216978709cf12a6751b85f778cfc1edbb0338b752fe1c108e633f249f57ef655d5562815",
+        encrypted_share:
+          "f7c2b3f17edda7a515a5353cafab4bcb29391786c495ef82bfe6a2d5eadd4add4f8e8bca4d2ebf42527424b9d84b14356b0e7052321e8a34dd5fd85ff25f5022d49b5600e4b69e1911628086cf05e1713500d359804e1e86150087d599e2fbf95ba6fb9e36362c2f4d70e5e0d7d9681283ba0f47354c73129ca1d0a686c3d792284f249c969c45a1f9cd249fd1cc33ab3580aa2cd5ad2cb9cb5b8ec2e1a816f0794df07769da99785d915effd899e8f502d2c737a4c58d3b1c094b72c9f7b8c0d04461cb3784888722a75f9d45e71c6448bef816f2a34b8af56d3c1c82344e52a103eca12092195ec3710ad87b7a70794c79edeb0e44c8ddf74fe5660f87a3b0",
+        share_pub:
+          "e8b30817691821c9c02f8bc96ee7d4d8322a696369e549da3821dde6e40fbf42dd295bbb2a13feea7c45cf90aabdae34",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "95a5c2e68d2d03ddaab3bf2e5a34d7619234762c6365aa00ef4d3a1d6b651e7c63d1c7ed1dc6ca92d7ee5dc63aaaecc2bcf1cba493235c5f76f0180c9cdef85e02e9ff73d21a827c3ada0bb393c3a7068dac56cdf34730631e3f68e9c8cec311aeaf6b7974f7ee3e1d9433ed1abdbcfbfc0f5d5e0c613d1813da21fe0bee295a7d4f18506d79d7ca3915eb697c05c4a31c91575cc28b2bdc2b71c77f36f5601bdc7a8db591b09b55a6d5054f5ff7614a5fe0d02664408ce92316f3816775eb9066d93353203824fb698325b945285030d2eca2f9f858f411bba8c373b9a309e362dfff59c16468ff400e97fe113cf31c9db7da3d0507211513c79be416cae4c2",
+    },
+    {
+      proof: {
+        validator:
+          "d6fecd601173ba9a4593debd216978709cf12a6751b85f778cfc1edbb0338b752fe1c108e633f249f57ef655d5562815",
+        encrypted_share:
+          "cb3e59b24fb40c191d2ab7b9638d3fe655db40d0084252f97a83826657961cdb26cdc2c1adcc8e2b5c51394194e2358b8be0759fa4b3fefc64d70c4969cd6bea1e8e26cc8cec8ffe396653ac258d03670683f5ff919c246f4fc0cf8036b939255e41428eb0ad7f40a05563edaf2b21e560946b12aa3f54192f5ffd3789e6286db44c928c8b304209bdbecbfbac19fff03012fc9cc7e52e2c58db5949d594aaca486246588ef21ca389a753b661fa9dac1bc4ac2db760726df403cdd2e502bab8cd220195882d72feaaca6cf7cadb7a1483296e1b0096dbd1ee1ce76538256a2168bea60bcf2c51bb22339358e687724ebb7528ecf53cd0ebddb54b370fefcff9",
+        share_pub:
+          "798ed72fd0830296656b47aa31f2f175377dccaab877704a9f5412ce82a247917c5c87bde555aa41de13ca264bdfb2b9",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "93b9b7300b225c6aa7db765ea378f1a82ccdee6f3f712535cbdf2a317369b69715bdd8092f90ae2d8e688036f8ef99087e64e2ed98d459cc413fd3d856effeed0ed9277837c57d35530174e85d4ca5e83cdeee9ea87337354dce39949d35959a952aff2aedde806d5e015f58292f230b3f09752d7ee65261fdbcf6b8d90a63f5724c173f3cbb9b8807128e323ed718d856cf069556b9b6e0fabc760fa03c64cbcda59dc820bbd4887bc13a39ebc3761e77020f51cfe1a1abae0b907b6e60f1f980ea241f032d0a77040d47b4c7722b725b752eb67f960c5d2b28243c9e92c094e2b784d969a9237da0042643f4023e7df4867e0af0bbc539fc9c19ac9a1ab01f",
+    },
+    {
+      proof: {
+        validator:
+          "d6fecd601173ba9a4593debd216978709cf12a6751b85f778cfc1edbb0338b752fe1c108e633f249f57ef655d5562815",
+        encrypted_share:
+          "dfd1890b0a8e024ec71c81e0ebd5e1969919a0f2fa8822f8dde21b8c13081d8a501a8ef91c155e9018fc4fc908d5b0131d79d704150dc3a9d56465d70b657a8c8dd4bebd02fe309c93a22e932c4b48840821bed76572b6b79a75ecbdb002a2639238b5fc858ca2759a383e0d9049b4e0a1a589b8b3fa1b5a820c82ab24e41dce17726fd44731f101df0d4e8723ea06bc742ac07aed65d2773d752ba867f880a854099617ee76d0272c034a8ffd22c8d28715784b5888e4628070a58db1a9e064c6b06204df6e659e05600f2b54ce807cb96f0b9ddb6a9826c311e330e23f16cb637e460de2b2aa5e0e29087054e365550f8ea60e6ff22e5b88b970e1e736e851",
+        share_pub:
+          "d1047c9c6dfaed008c8158c10e62411529387dabe96ba645237b596ef44eef7b3c4073ee6901af5a3f326dc9d317cc52",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "5528acf996bd8ed04e51fe8f87d939baf3a41e03c600de617f7230336b74572b37ebd862801ffebe850f11b12497435a87a2063678712c55c3e11fdf9578611c5dfcb1306091cf1ee5bd03a3b940cd9e57d09b0fa570663e6410e8511f084e90d02f283ab0da851339d0db4ada200c208b5ef4ed415a69788ec80c3282705b41e427ed64c66fae97d9cac874ed6cf7381855f1dc5b5057fecbd41c04d5b0a5c376a3a1477d701ad99189e34b3c82bf227ca970205fcf510dcc79df476a333ad45e0afa37efa133ba212cba648d2cb6d63d50b97666695e6dd8e4db602c5306b331636204711905ca33553b52e7f5683f2395165a7625c9f5a1e224dbae8d823f",
+    },
+    {
+      proof: {
+        validator:
+          "d6fecd601173ba9a4593debd216978709cf12a6751b85f778cfc1edbb0338b752fe1c108e633f249f57ef655d5562815",
+        encrypted_share:
+          "6dcf9121f7e8c41c0ed67f2cd35da6d4c129577e7678338a3d83f934e925dd5ab02d2c245a98019117e59f8c94413331fe94993ba8d9cc5270076a4f4e13e07544963aac54264b27da0a544f144a756b808ee527a7511cbf31087139e1f59b3352fc2b09f291df840fe1f98aa05e3da52328e82b676b3bb9c7eebcab31ff07f70ece14dc2b771afe6adc1a3d263136248f2e3d52638115c9a92768a2b94a6ee5428f5dad02026c7e41b69c1c00fda2343746ff0c7fe829969d8fc8ceffcad723dddde5affe1a926f5f4193553233cb4b0f09361d2a7bd86e17360cf72024d102937490386b003ea1ea933065aa0fbde7267ad7bb4fd45429396637d2bd5b07f2",
+        share_pub:
+          "878c8229e115a17043a5e0d3e02d93f43dac5f13f26f7edf2cbd10398d0145abbdcb4d4da40547729ebb21a4b89a11e4",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "ad3ec590c85c0ceb6293dd79d473c2aecca4bb3bd1ccec1001eb0ebdf8ff047553ae38166f01dd8b88da1f5b190b2ce2edf9f14b019ac67778c4d87fa2c402bdbe01254e9b9f4eb5fe8c3b73f0c6d3a31530567bd17a43bf539ffe740e4b506aa08f663f01f31b5da303817bbd25361132038989c95c88ab361088774dbf0336382447d1004a2e4e80e6f2317abc1dbc492fb43a8a36b5e7139365d141dca4aee74cb0ddf3390ff53ed90b44dec9133bc5cfd857e128f49f7797d52ae599b4239ae617c0a3b9e30fa3c7771c202aec01aac56f4dfabc82a6cc7bae403b9a3e71c0dbaad9b3f5614bc186413121d726c09c27849c94d11359478907c122e6f9c1",
+    },
+    {
+      proof: {
+        validator:
+          "d6fecd601173ba9a4593debd216978709cf12a6751b85f778cfc1edbb0338b752fe1c108e633f249f57ef655d5562815",
+        encrypted_share:
+          "fc442549a4af1282957882e6b875ebac12677f729acd83f8fd7ae389f5f1f2536d41701800b04f336975d9c0bfccce568b12ec5ccd08bc55cee65ebd180027f51cd91a86631582484e3dfce5914073112548395e8cde439b5012e72749a0e5f27c40c0a4ec41fb34ce67b0dae4e53e57ee48688c411a4815415d05a8d7b1f3a7e6f79c0feb4527ceaa6a92953dbc2ff85cd4c87691d2320efb3a825639e2d577c56a28db4b8dcdc58389bd9630d3cb55d6883a7de12ce315bd34717ecc4090378631bc277b12b998f8e11a31972ac3ae9478f53e61f9efc32e855c62f4ec0b8b068a5f9fee4b3988659ec29e97374c352a2df7c6cac70018471ea70a814cae84",
+        share_pub:
+          "87487d12733315e74660e7ac3a7c093cfafd137418c802354fe0114dd1ccb12f552cdb04b3ddb396a0f908a6f89d3798",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "c8d34435b14f9d04579dfb84525f5f0201abeca75f66cb63079b233c6c01fe600c1338b4d90c6742a068bf903b1f63921854b1dd608829f092690d0d7e1ab24db09316f8a371d4b3ce42496527d59d51d3b9a960d99ecc7cf809bd408a0f5733ff2217570f273c161234a0056eda922c4ad94c1bb02ca3de095f33df9f6dff6e40ccf1510df433fdcb55ca812b356cdb0f53dfe842b9fe7faeb8119197e7ced2bd19e8f32f32cdd6b43ebe367209dd2974f4f414d03d2086cc9a053eee53773c173cc02945df2e40ad55c16959bf3a8f39653b74a07b80a91d15d13762bb4e5b078728b70f3fa1a7c86ca774abec7b89272d0909e718525766d4080266f8bd11",
+    },
+    {
+      proof: {
+        validator:
+          "d6fecd601173ba9a4593debd216978709cf12a6751b85f778cfc1edbb0338b752fe1c108e633f249f57ef655d5562815",
+        encrypted_share:
+          "16ab08518fb473dcc1b934fd31e43087b2cd4534fe298c51552376dc096980b1c91faab8e9b2c576544e798db20d7ab82bb5aa6ee1b752c9227121401c79aaf15dc5e6e2a2dad8bf48d8cc8e324ed7c0b808a4d47c183685230bac9cfbca53c93883ff7e12db291dcc36f0e03c19094450aee3e75413f93c5680cc356afe87fc2e4c7c28912336e16248c349711d3ff15bc8ab42eab5c0275709abeb5823e2d72bdefd1259736bd4d7c48676ac038a059e6a0bea37dadcdaa63a04e9d0a238dbd1f863c5505a18b3e514f83072fae9ea1eabd59a6e074aa964db4d1ab45d4d824b5955e7f753d8c6f82df7b29b86db1c0645017f1b1f17f790ef5843a4aa1bb6",
+        share_pub:
+          "436236d438ce98a80a80a539a585b5da0ebda5d98a23fb494fc9961c861199f3493e0383d5d81c44aee01f79a5cbf5c5",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "d6c5337e25600303055111a2f11d5c81f6209c88a0795d230fd0f38243aff1067179edab08b269be1135363ebf7ee99062296ed01a8964c80cacd7dc86ea07bbad4c3a57713f4ec26639827c64154caa49aec31e7c05bd62285d54b4a9e705c1f264376a24314adc6a49b4a7d873b183c53c3a2a8ef32fdbe983edc251794006c71927a3095c128950268e90ed8ab3d8b9c41dd9d9bc183d6cc706c8dc6c7b4a72acec46218a45191b1cd1b22375f1995711ee1449d5f408f512ee03ffb9ab62a64081817fe02e1f0287aff33ff51746984f84c7640b76c3f621916de1b77f825b8fecf8da622fb24992c31f06b1de240483519e4201d0595fba428fa942cab3",
+    },
+    {
+      proof: {
+        validator:
+          "d6fecd601173ba9a4593debd216978709cf12a6751b85f778cfc1edbb0338b752fe1c108e633f249f57ef655d5562815",
+        encrypted_share:
+          "66b1a8136911e545bc78f7bd470b35d258d8adfefc287a8982041d3129c2b79d67f7c78dee0daae4437967c7c6d22831fcbb9916f81d53acead4a2ec985a0c1d48debd72a62e78b6cdca44e39628532e9a71dc43327fe1ed244081ff29fe10ed9703a18a4d3197f86538ce3a16a1c0c7451aa1e131d8b64e50608047ab690dc3000779d74ffe57540f6eb6082ac353472bcc8686e23a6e8348547f48e430e58c5005f80075795ab3f4d206b5f17684b4129d973f27ac4df55bc8d6649eb9dc121a4b7275b841221889d7c8a31fa4a41ed57affe7f60dbe385ad5dfb014cb29a5c464f38ad4960455c958ce8356a72a97a26c6914f03781e43fc4c1bcf7bf79b4",
+        share_pub:
+          "df59687555c8fcd569dfba32984bb61c5cdf9082d173a8efc66b53e8c7278b4e07e3ba1cb84e19dc9bb879514d7c301c",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "ac72c3b6974a8ff9ccd7ce2b7845db4afd306f78b6cb37e603dda475acaad16fec06692f4c91814e43aefc949b71c63217f92e3bf19e2430a0a41af31bca520f74b5c393853c125cb638c45ee81b5b775ee6c4c4ab231cc89a00bc9a7f0b8b7db463f9803cc527fc0b7c1e85ef61f655033a8a138194f6dd590d44294122716337d29646621a2b4259140b391cfe5961de78d96b636765e94c97e2de9a0cb1fba859a12fb611f52c265599f2fe01b3f25564d3f839604e16e1f213f9f19165d401f33b64624842b6cd5f5e61fd7e746dd7cf3d8efebd1f42b5886ff56b9490b6ddbed37d46f8bd0a5854336ba58b3bb2afae49891c74727eeefc2b5f334110ea",
+    },
+    {
+      proof: {
+        validator:
+          "d6fecd601173ba9a4593debd216978709cf12a6751b85f778cfc1edbb0338b752fe1c108e633f249f57ef655d5562815",
+        encrypted_share:
+          "f77d4cb53f1edc2cdb7465b9cfad1e18a9ff18a3ed593ed5f018ebd94e4e9d81567a0d68e01812864d21509fdc36ed3a1fa57fa331d9518bdb6d4b781548de8378e59c91a83ed8b6ff57699211ae1965283a46075a6494c494de9abd91ba5f642e79d0e62771d9ca0baaea48a8aa8c78181860423af7a7532551e6bd080565c332a03b2ec2d7bc9f893120c7a49ed3f236a7f35474bd173015e9a11e8ee596c19af15b620ad210a3c48fa228bca0ffb909c8c7729f3e404ef3fe33e0225d12e6182d98d2e83e8488bc5fc368b3e7f1f62f9671bb08964defbb086aba40de5823e147ada555881908bfdea0bbfc949115af7cc134514753e762b43d2e62271863",
+        share_pub:
+          "b99c03e4147ff721f0afa61f876ef222c14585014003e091ba213c90376da497bf6e1cf5c530427bb3ab0ea46e4cf35c",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "9f52579d50520da3c384e70b6a986e50d9e6567c5aa424d82d828e2e2d5eed8f8cb6ca405c659960fd3d93687a08ea0cc429147abe3f12dc1b7a6194426c915495f73e12ae7b0f13fca01a847413db59565b7c523e1034413c63d93ec66212421f3aecf054f0a82918f5352bc1d37d35aec8aa7f0ccc69ee2d9a34d36fdcbaa036fbdea53ff20118613d524ab85be77d7f9eec947c6712f1ba2d24975f8b28c253fbcb6071feb4c30538f08319d42e08b6c505d0f368058c18f80547a3b1f59b88177970a32bbbcf86c3277faf244fd17ce590d616b293c78b0d17def0beb7f5b384e665f5499e948840c0213650f837156a370600b351a90ac2773fc9488f05",
+    },
+    {
+      proof: {
+        validator:
+          "d6fecd601173ba9a4593debd216978709cf12a6751b85f778cfc1edbb0338b752fe1c108e633f249f57ef655d5562815",
+        encrypted_share:
+          "8a150bb4e3ab183a7613d335911ca08baa7e80bdf6e3fe064de20c80bae5a367988290bca9f45396758484bd9f6c716980934b8519daee7ed62d8f8c9ac2685abd73d84b06f6136a931d477ca4f060b41a65db27d009c054f4c117d6dfc6b62d5a09fc048153140daf7485799d34f52f8d0b77a818140d11fdc7731bc0a2c50eeac26241c2757f52dc0030512bb1d313b47b963bf215539cf06d2afcc264b805fd1fc4ab9f12d54e6df889de0e41794de651c12773ad418765372554ede694c5e61b11eb677b3c3cb4d690b9b88be893d1ac53274adc31975b303a4d90c7b1810587803f5632a69237b1a0071d016e77a280c80cd97daa6c6471b9bbf50e7ba6",
+        share_pub:
+          "3033e9b26bb2f519b017af13e609a311624ee837f4a64e0120b54776e430ac595f5ffc5492be43507cbdeda6a5f2cf71",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "0591b9a7f56361da526c6696ce3b5c34ea86034bc0055ee5aa14e93981b3a17f19988cb6d2f2004b277ddcfac6b30d0391de84dc6939df8d1fba6261fd132636801da45cc6823e974c347b8048fba5bfc6dc2cecff7cf2f09410da10632433c9d6fb1da2e9775214e8bccb156f04437b0f73d9e3da35736c6fccf330625f0b91ab87cd59b8cbf1e079b9402d6d60c9da9e8b8888acb0cbac6c25d39af6daca8abce7b053f3d227db05a6bb6d631af460ed2440e7cadb8620fd3db115414d51b9a0c24ef08cbb369a121ca29076378fbf3c1203b232c9df61401cedf7981cd6f4f324783e6507c10d39c91cd7805fd813ae06f207adda5e7f9ccc4211fb96cc17",
+    },
+    {
+      proof: {
+        validator:
+          "d6fecd601173ba9a4593debd216978709cf12a6751b85f778cfc1edbb0338b752fe1c108e633f249f57ef655d5562815",
+        encrypted_share:
+          "47fa1aae5c3cb52a2c9ae6e5b6c51a9db8a6f05223909f78c6012c64569970928459e3e691802263a9d67c89dec271c0ff64c29ab2e1a75c635de8c85f8fec64b01d887d187641feac90dcf1e2fb15cca4468c15bb830264f82a876cb5f4e4e9b38afe2bf9ee5029cfafbf3288e2a1f91654c5ac795fd20286b23a6c98286573177cfd6d5fc456958f75d626b400357dfa0bf104a7f7fce701a4977841a33d55afe41380f0a89f1133bf0210754e56d3688e1d794de0f7164681b9d2c5097c06ecc4d34870a4ad90057cf14ed3db87663447f2c79a08f231a90843e6ea9f4c9650b81dd96c5e90cd36bc2c685bc62b1d9fa9058d7443ac74d5db672f34ab17e7",
+        share_pub:
+          "024fe2d6edd3dca79261b9c23137795b45e78ca6397cb41dbb9a1b07112e4817ff31bd055e716e95a0ea77eb8201829e",
+        owner: "09cc787ddadbdb8267167c2ad850ad3bbac6c624",
+      },
+      signature:
+        "50c1e68ff9dd303370fbdd28a3d259f110751683f39b2a64d4fd9f370d54d7cbba994eae337cfd943943bd04fe1ba5d81e8a4c1782bc2786127e1d6f891a91fd6e8e497ea79f4a3232bd294b10b586feff41807d2c286844a876f6ce10cab2426303bae47f05bb4c4ba283f03b7e39825b0da06dc4090c9142a53a41c87dc7ab5de4e29d83806bd451afb065512a429dcaf7339a80c21cf3310741585e939102e57a11dbe9a8fa251b2215b547446cff139d8921c27c6fb89168d15ff9c8139671fcbcd1f11180771ef5c094df17ca9c74d8a378518a74a502012fde9342a9958d9b0d6710bb1003a77ef6c9090dcc0e53dbb2c07883b482609423bcd09831c2",
+    },
+  ],
+];
+
+/** Proofs for the test contract wallet: two validators, the first seven operators. */
+const PROOFS_CONTRACT: ProofJson[][] = [
+  [
+    {
+      proof: {
+        validator:
+          "81e9d2d461609edae48b5e74112fe39bfed66f0fbc1c788bcf540a256595c34481a3aebc94b42ccfe45f9ebc57a9c495",
+        encrypted_share:
+          "96131ffea6b595653c0f6aed0e195fab454043aab97616a985862d0bd62b2dad7be9b8c2233d935a8160fcc3e72bd8f40e60eeeb8a5116a5635736970e09a8604ee343a3480537616d518c7b2d29925a1c13fdea7f9fa3707eb41889007afd034d01c746646e183a47eda80f6f18e3f081c462e99f3248ef720fe781e93c8b9992ec5e86fcee634248a19a7f180fc94c02dcc15546878a349221f1f8e894f60775bd5004a45e67294c6d33dee52924aef659f9af0ef67410e9540cb3cd7e81bdab2b4a35740f69da49d14e05ae697c50240fbc49bf9c173f57f5c970c39c042c11796c0ec3b59cb8ecbc74c488e6972fac1ec77795e03890bf1be477be49b416",
+        share_pub:
+          "01d23de4162f87247c55acbc5dc6dd68c66eb030a42420cc98b58dc99952b60905ea51f2b7b28050450b3775a6b89b41",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "3cfdaa330b040e0444615bd6f7139d9df2586fa2b4d4c1bf70d819566c5afde3094ef068095e03805e0bdb25ea4267d9ad3b2c26a86f85f03ff1d5c3cf3cbcb733d82e222fb50abe13b51ea839064760d0fec2f7b7b110a30afd224d64e3c1d1d3dad9c39e1c36859b5299f003a5337568a48f8ac6d5e7e83834b3bb05318cab4b4ec24346420caf3380f5d4de1994faf8b60d5e21452a245b6e30f127d3d6f961cdc94b126aaf0526df4ce8f61fb9022b6536c5e5d6d8789079b55f04e1fcc5c41a885ee917a1267d8a6f44b468f493d65c119082601ca7d3441edb5980d61d04c6b6b58940b1c1b24068fcd8ef40a2897a99c1a7999cb3a1b4e2429bae2c90",
+    },
+    {
+      proof: {
+        validator:
+          "81e9d2d461609edae48b5e74112fe39bfed66f0fbc1c788bcf540a256595c34481a3aebc94b42ccfe45f9ebc57a9c495",
+        encrypted_share:
+          "627317d534516c708641f2672d149a7705acec5bb80c9ebae3350f3a6696a4a3a674a2de53cc5dbd4446985adf25467b460ec59d3ce185d4ad3a441a46efb20afda11f2573c6d0797319ab69f2bed32ec28f138de05f0debd6e2f85363298feb408e24dc6d14ed18c9f39728ab5a77313ebe8bf71e7b447ca9d9f5ea08c4d6655e859eebf79f6b0dfdf09c4b216a837317e14cf0baad0fdc4742415f3f47659b367a21f4619de5dd553d1326a93c4e0fa4c657ebce1c60d347bfafb499616ebcafbdcef9fafaf06c12b7887e2dc172c5df60730ea25a1365500e994a7ccedd7cb476ff547220d425a7604269b6fe3bdeb741587d490d8d15ae045cb47d9fca5a",
+        share_pub:
+          "0643baa50b075d204b18622a3b91fb78710c6bf7379be1b11d4ccb14e34ffc1438f1192d1a11ba1b45ed08e740fa2edf",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "78113fdde9b0b89924f1b2f1397826837fda51753fcd3b8770fb612051af4e5f844cfe084b68968532f41de4282556e700de2c62ac3fd9af1b9ec108c4704a02899c174fd2bb1e9ef082f515f7c29380911acbd426cee375f4e92fc32e38bcb869f78cdbcbcfa5effc81b1b1f082b3ea4779591bf250c305d0183c3dcb692d72bd0b7b9d23e9064a55dbf08fd5533b527d41a656b17b82f8d1678529ba8c75402b29a70a9fc4cd798676faf88b6c6450d1476e5a6c377c6ec30a2b4a49e264aa0560b0bc3bb6d4ce1a56897a296e7b9fb17a7148a5f91307311b6dd3dbd47993db8d09c9cdff9d309da7c5d9868a8b5d4823ffd8c32ab7198bcc9f7251cb69aa",
+    },
+    {
+      proof: {
+        validator:
+          "81e9d2d461609edae48b5e74112fe39bfed66f0fbc1c788bcf540a256595c34481a3aebc94b42ccfe45f9ebc57a9c495",
+        encrypted_share:
+          "4e8ea30e6b53f18e88557ccfd3803f95b7f6f532214740c1c0a2f8c14cbd2dd50771bc17469336eef37cf1daaf941af5836450ff2436403e51d0802ffcdb10e4b5f909234d0fe180d83df0cacb1b0251867d291d0ce445d8515ea01164dd5a8dc7a52bad53e6f5e40df728ba6bcf57ee9aa36bd069994a3a3f6933a18adbe02ba00423bb3a05de6caa7d2d79b896adebabbf87be50ee89a7e4900d59cec1358ff690aa813942ee218ed2e1c2884404bcc950ac7df436b7c72cd27fa9ab4c688fd62141c68329e2fe0a9d4add3d399bab3098ed1f925c33eeb921bc28f5a89d2f635c5aefdb2633e81db1ee65989c4e932d68d045b477f31966786c791b774b6c",
+        share_pub:
+          "e488b38b18e4c7fda828a480195bc4878916899092da906458d128ddac42fc66a7dd5f28eb433794f1cf6f580f636c54",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "b0a381d097f106748a7ecab18264ffb2024f6fac41cc5e837116422c4a5d7982ec22021ba0e2ba8da9b0353bcb8772d90898fefbcbc3e103f697742f1d18e4a5349488ca6c2cfc33ddf7336bedec9721da00fa50e82b8efdca3c10829a140d757f8afcf5652437c22a39fac94a5be2f0dc572b633bebc827099142775f10469491f23e2c4c95667f4f09dd1a0f6d5db13e787a3825823a68bb2058f9ec2d01a3ef1f8709e0f7939776f32591beb6d47064ead46361b539cd4d6b0cef1528496bf0b4d4e30c9e58e56e86bc73d04cd98b077cccf7879292c770ddf15625b8f06ba48fea7372d3517e230d56e277b8bd750c41c451ceab82f7f7f679ed6521dc5f",
+    },
+    {
+      proof: {
+        validator:
+          "81e9d2d461609edae48b5e74112fe39bfed66f0fbc1c788bcf540a256595c34481a3aebc94b42ccfe45f9ebc57a9c495",
+        encrypted_share:
+          "1e482241fa6679db44d10ac2fed3c7b3bb93b13fe5e1c5d2a230f69c076f60a2985805845071c628dc5350e6aefd9eadc9c554fe120f76d440214edbdb656e5c5db6d6715e84f064eb39ac7c59ff0dc41b2aa6533c5941bbab4e67a63eb82f8e006ce47b50c16517e60eb035016fd5b287adea6f1b83291a5b62899fd9aa68b23d6ff1a3e89147b1d5eae7315b6e2ec3fae00f27a9df0bb701cc770e6b92185994be51c11d97c8ffb598b19663b6b06c2b47eec940cd3d0ef384e5ed6af9455191c57e5c129802490befc9fa481ab8678f5486dd6310d8818a994ea006ea7f0c82924034eea830331f6d976c0a58a8fd43bfeea6273a6605a170fbe88d85b718",
+        share_pub:
+          "04d995525db0f42625431dbbd488847d74d9ca42d1d44b78d9a26b68d6f28cbc96274af6c1315ecd6859e23cf6acaaee",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "082c46e9a14bbc0d41c9b545c65ead80826ce93ec7a1136517fa0b52b60e3282b6519c0336d864ddfd2f9a3a054c9c7d96ed5f9526ff216a8115f42dfd7729a71f79b18e237aa5aa2a6c00623deb76fa9b2fcfa0be17affeb65f43c45a29eddf4de0c73cfd48b0847582b9445b91db53c39dbec124ef8f083d4e58c19637fcf98e0610a437cc01bd6ea15e7a7efb8530a1ae1a414b17c9bd626ff72dd4ac8242330fe10bac0f33d0c24204d9377734179e4584abe0c4e4d27c98622f6cd61bf467e6ae7daa2596d05d7ad6e2a06cda684be572fef09a9e3c4f7b26e2a7353636bb238b28f397d3bb5d50d3a424f4c5c36bbd96d07b3fd7ee9ef8caac2dad02b5",
+    },
+    {
+      proof: {
+        validator:
+          "81e9d2d461609edae48b5e74112fe39bfed66f0fbc1c788bcf540a256595c34481a3aebc94b42ccfe45f9ebc57a9c495",
+        encrypted_share:
+          "84a4055d2997731faa4a378262bca19adb916a6dd92c90e0a53d3245f364e79e2c7e33f12d07864df40a3914e34a9e80bdf62ce977cf735604d6395ad5b51b1a0610f827d5a83192fb241cbc0223308c6db22a4100d9f0bf6c632c829048dc7e3cfb276fe4647b6b198f9c397c52ca84a13fe2b35b7a42a6f1f395505d509dc8c6f3aa6a6772764ae1df82c6c0376d2ece93ac26ac87d68eda96dcbe8604a1a663d30f24a5bc7ae2e2af38782195b952a8db3abd36cb769e491a52768dd4b196f1b89d3f0a4681e4290b39c8d8a802a0c5f6b832cec9c46d353f566e7c00d9c827a4fdbe40b71b9bf0f1531ebb41e47c3489ef9a6d9a46999b39909ad3691cdd",
+        share_pub:
+          "24016c73016d07605496256f79e1d556d1e550298359818338ced7cce2d76b93c9b6c265c78e62caaf35c4cd019d15dc",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "6043394cff7212cfe6936efd03c14d2e9af352a1ce1666d655072f6db53dc1a20537d669af703088e6e07bf4c4a1bfe7b153adf269bfadf9d05bb18e05c2946f3a066ef788b0d0f95c4bb4e640752208047a95bc6f20b5929d513cd5b3d1fa7e90ed351a89f675a6f62c044f10ad7c5814ee7e3690a6af8261cd6f0b0d10b53685301d0e649d7e1df76695a66fa61ba45a214c936cd84a596b2437685c01bd71487e5cebeb76f8270ed3e293add5bb1e3df196a9347ecad72e2d0e8f40881039d8559ffa040cbbddd421f8aad5b1750e4c0929f74695b9c917797a01e412ea3d523a9f9798e5b8c7609a9fbba4dece3a28a766ba4288cb9fcea3fe67646fd188",
+    },
+    {
+      proof: {
+        validator:
+          "81e9d2d461609edae48b5e74112fe39bfed66f0fbc1c788bcf540a256595c34481a3aebc94b42ccfe45f9ebc57a9c495",
+        encrypted_share:
+          "b7d91aab18a4887d9a414675a87ddad6759d2a286f636175ecb0c98775db855fb708122a0bdee787d320a4c5dd6534bf2f1b26b9915325b5bb56f49349072286192c407aba8c3815866a62f5020d22854c392fd3a0afa99037b9dc5ac9b20f4c00dfb903e9d46be74b88761264582ab878c7e51c94524c6bcbe8f4096b85b83e9e68b61646d0be4aa454d166e3c8306bd1acd278c7fd2b64cd7f35541c25630a016ea077a69bace3b0b279dcdd4ce73ea04366f46c9019e9dd170bcfdb5dab4f44edb393dc3ada9990ee1463f177137fd71e3cc4869ab22b06b689fda644b96be49751b5d061761375e26217fddb1182dc4cb9091de01c79865ed8200a35f79a",
+        share_pub:
+          "71e133c5a7169687ce7061c66bde8f4a3d504aa9f931e33c7915d8b8df5979a2c7acab26fa1b51de8510005d8e099b91",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "2a7f2768a5d1f8ad6a564942f7cc639cab05c01eca32f0486daa5226f42a4227d1a2ff6970d7178d5b26ae2881d5b7a01be75423721f06f1fe371b353ba165dace2007df61cca776c15abd4973964c43740d83c1cc57efa0775f1462def55ab74e0fbbbacdc7d24b3e51326be15fab4a4069426a71ce9a23abc77155766764d644f8837be686218033f9708e315fd286744e88f5c4d6bb0dc87527986765855c2b55617f32ecc8c0f81c563c102429fe7d08366ad1d3e69025a1364eb8d2a3f6ca04e51160f4eb712e42b653d032db20e32b73ea28c7b2d5834dcd374e5a1d160c819571af6fa910d33c1fa528ad3619d7c71fc58d2216d881422d6ac232b1f7",
+    },
+    {
+      proof: {
+        validator:
+          "81e9d2d461609edae48b5e74112fe39bfed66f0fbc1c788bcf540a256595c34481a3aebc94b42ccfe45f9ebc57a9c495",
+        encrypted_share:
+          "2e59e69798d89f945d8ba5207f3bb0d1ce9e8625210225fe6954057c9709da5c46150b07146a166ced22e76b152ea54775af7e0e06cc075d69ab43c0f70fab481a66d692da2b4e852cd02b7a651a25fcb57fdaed695bb972b25d65cf118b4d07e97fc38d18e7fd2c914e012b72dbadd0bcf064b6b6d8f08ee2456d2da2f1bfdd9192244d149cd9f53a0dff997074c368cd0220b4044ae330a92ec9a26d5fa7f02f33ec913788894229b0e35ad62cf94df3647383ae48eb76f2d6887f0acb17d3339278194b2335957728950a8af58ee3af7fd25d7dd155828ee33c59a59864db81d79f6779722f10adeca2c80da576a241ff4778e2eb885c8c5aa75518f26433",
+        share_pub:
+          "328417e9bb49accf46b5e4fa1b7dd8ecc89617f7bfc38c90dfbf317f190dce0819685a161efc21f6eb2e35d830336b21",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "2bc19d8865fbc9ffb26e3de1b4d40366178ea8b59fb188cb00fa797c8c68abd319895233e8a7248367b33f45a67023178bdd75f1b42c0bd96bec752667b47ebe55a27c6f47e744689365483c3b369c107c8a3c8089ee2af7a549ae81f20d2c412204ea4c73f8f6ab32a2f4b24164cb08234fae2f0ce4c27150522b5811487aa0790c2a39bba8236d88adbd297d9406634b1519eeaee0c2825316cc5212b378a8b3a5a11dab731085d74a62ff324d2549b2e907f3922f3b2abd97f7ea36e4acc5abb64a88123970891ffe4272d151b1e9dd23237d7fc00801e7f1a17408006bb2ccbd3faaeedf6f7f66057ea5d087a2033d5dab98a66c5ec9a02764947a5070ed",
+    },
+  ],
+  [
+    {
+      proof: {
+        validator:
+          "9fd8b4fed13ae64f9765150b2538bd4bcc56b45684385a89c551c7ba6e9a6709bdeb4a4195567cfdfbeff11deed334ca",
+        encrypted_share:
+          "eeb5d3af03ae7e9bbf65aaab9db53ac7d3a519170410d0a6d6c4ea100526f432b464fad92e6e6b8a9a8d379d7f1f3d38d71a40e34252f71923ea8557dbb444673f8fe4964f56b0f4536aae08c12a1e48341c007f64423dcf5d5339372e1570984ba14adf347e58a5367959bc3d4912701449b8a06ca69fb8cde9bb01c8cea77377f9294f41cba6c61a165d74893f0bfa35cbd7dbc64ed206d857843c47712c653247322d4e50c64671e7bb2ba27a251fa9602c4bd2ebe05c4e21fe34645abb1a9493a5c628ce17f05a10b2c77ef46af1725bc8f96777df6965f9ac7b17caaffe925589903b582ee709e2f00d0290c8a92dde39de7d766f488efa5d357f3a28fc",
+        share_pub:
+          "174dbd1357aefb365f97e9a27c344791aff62e173ff481a16facfc79e7ff68b70e7969858ab4497d18206c06c16e9cca",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "575e43f1562006ee05abbd628ae15932fe0410c7f3c677cda6f9d511d54eb7c3ad96745f4b08eb924bed0abfaf3b553ed3e15c911ca2c8abe9b70ed7e8a3794cc4aa60413bf68ca427a4f6945f88ea0ab1fe974abb6424aee29a3c45b6dcce2d1b31bd13c9162f9b4df27324f0bdd7b1002b0e9850b24c422b358605f5e604a053771879697dc327f92234c1d77781866425f2f6bd6d1f34623e77a656dd75cab9f00b75a9e00326d04e89f8e797933582795babef12473f73bdf4556500bf4f890f10c5bed3c1d0fb09ac8ccca280a96584c2973cd93756c759d84a84e88af0c59e2f6926f79ae6e2e881d5d55e226ff78afcbe2cec809107f76024f4491e37",
+    },
+    {
+      proof: {
+        validator:
+          "9fd8b4fed13ae64f9765150b2538bd4bcc56b45684385a89c551c7ba6e9a6709bdeb4a4195567cfdfbeff11deed334ca",
+        encrypted_share:
+          "5f6cb9b2b9c29d99197e652466a7b31858899e58aa74b7996e053ebc70e9ca883b135143dac314afc947439dffa583d00f46a4519e4c5f744dd12e35288499ec512b8f29ad1180224d862a907781e4ba476579ae1698a5356fc6e2c146f8afadb264434e65a84b854fee6cd9194de10d73b3f127dedafab43a1069e3386a1e12cf358e7badc8dec38650417ef09ad0a5a1e1a372ab41f26974f03a979c6fcdb47338f4dc026becd38ebfb2dbcde74db991c3954d98eabb8b8744e9bfc8e49336cb24f138cb0cd0812efc84311b632abda93ff29208cd32645bf2a383f57dc2748ff5ef1fb7b6028321242ea553f3b2255318105effe30d465092127328202e96",
+        share_pub:
+          "8f8a0bcea014d06d1df1ed58a96ad8ae3fc062d688a99e2d3de295dadc4c894b1d39fba6c5dce64d2955bea2bb9ed52c",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "7e9ab39c1fc123d3debe97da1171f59417a3937f431657b87408e9106396ac9e6d48645e5e93829ec1dfe2b0d2d01ced36a1b7e029ac4a65f54b581661f357e35add5feb2ead5521a001a2967900a5d696705ea67a000d4dee8db3094ba71ef7d5a7b37d2b750a5f759a2f8b1fe0c4db4d90425aabed353d5bd3277565418acd008414b194ab6a7b45b3d169a506e2e1e0999d14eed3d56588f2be18d404d7b008c14da5145051702d6339058850b34257702254dd73416c4c42a732f23f18cc3c53cabe94917960a190eaa1895e2d2e0558d1afb86f6c8efaf71bfce8a19ee41aa4881ea6b7f3a4aac1f8938d49adbbb3facbe9289fd62094d8718e7366ef0f",
+    },
+    {
+      proof: {
+        validator:
+          "9fd8b4fed13ae64f9765150b2538bd4bcc56b45684385a89c551c7ba6e9a6709bdeb4a4195567cfdfbeff11deed334ca",
+        encrypted_share:
+          "78b5131d375b580ffb5d7a0cc80a0b3cb2dd05a473c5ffd5d31ae04905ac181aeea9394d84fa9b1750a02c419c1154103e2a0ef17e7904621d8d7ec6763e70723db50e8c44ac935be4f48c4a346d38e0b223b38f93411a92918b8b3cf92097220571b63bee3fb08f5a80f7a7646cdd66c064c36f5dbb4d3fee4aaacb8e391b2ee21236e83b0a553e1655ab586090c1bf65e68b0714d5ecfae12b04250fe0d461ee0acb1cefc6738fbf68bc498055993ff500107275a6e4ae2e126f015dc353b99e42c4b073ddf78fa7e0a17bd06beb9bce11286b48936fc61b3f33dfb25f75187929601dfad590cde8613a7109e58fd5b100bd131b8c2924c1f290cd7f914735",
+        share_pub:
+          "c1a5527df12920977c36481653d832b49148af5ee22484d8524b7093ed16feb5ad47651a0126c60381154c08bbdb94b8",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "24c3a15a54176850afa0d5fe8f84a0f5766642f535fc1f858ebc8c85b7f26096224371443832bc821c6ff85ca51d1ce925c4757458975a84d75f1c55442440a9679b8833a183584d03751a7edf4e3fe45dbf33defc59653f56c807074a21875ad13e9ea2494d7e35f3a930def85d92d0d3abda95a0badf8c618894a586714f96554d7f5f2798b8def8dd0f4466966716048d4b6c71f5812def3c8f0fcf2742deeff9fb4d1b20b2dd73b94d36936dcdebb03b3d81d45dbd9c90ce4c3509b199edb5844ab5cbcf0aa49b86426a58b53f3aee782dd4731047744a21ed2ba569cd2608de0d26508becd993b02d3563e975d79a9d2e1209b9d8a3f366b6c11b5a0060",
+    },
+    {
+      proof: {
+        validator:
+          "9fd8b4fed13ae64f9765150b2538bd4bcc56b45684385a89c551c7ba6e9a6709bdeb4a4195567cfdfbeff11deed334ca",
+        encrypted_share:
+          "726427eca6ff0ac76bc19f18ba10937a2997573b33e56bd09744d4427b7c5761229c5d4b5cf57a6c048c3b5374b14b6b8c306eb860668377529bc61f4a2f0919d51fdc07c9be38bcc3d0b12aca5aa89dcc811baeaded1e2c64d199582c850a70b8b1e661799961c0f2ba6075c499b9f4fdc3842c3cad21c708bf06ece24c6d9726b977b0b361411fb73ca4255c57483b536637b27f59d74e1c5ec09509010323e9f0df08d087af4fb02e53546084dec69619e3245ea22bcbe9edb878dd508893fddee447fbff50336ce16d1cae5d7f4d19c78a0b4770e3d29f775b76ecc257c6c0035893805c5e6ad37316204103b54d01e93f90936e778cb587f56c1b7b4913",
+        share_pub:
+          "ff8aa11c4daa708668919a4cd503fa217968d60fa745b0501a232e7431e98211e8f351e4985182fa5eaea0bb6b6a003a",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "12c3177f36dfdaff03c432c8e5bbb11fb6f9414bc6e06df3f6f166ea8b01488c315c3e77e03b584ab7e628a14c24a9d37ffdb3da48b3d407e5dcdb7316030e2778c07c2026ad8c868c75559b734f2c56d67a2331103324595afa8988e638c306f59bf5932e6415e350a35319c797f33ca6771773ad245000cb3d413a343b51884defea0201de89f3402c2cbffb1e30de92ecfa311ded41963c07fab2dc762406f9358e8bd85294f9c2d643e73962fcad229ff9827cd246db0cf56be424a93ce819c312027202609d4ad415070561b98dee3709ff4b38093cdb5dc14d677c4da9445e1c6ca1ecc6be3c3b37aa8422bfc0fdb3b1ea99ed161053ff59320bdf647d",
+    },
+    {
+      proof: {
+        validator:
+          "9fd8b4fed13ae64f9765150b2538bd4bcc56b45684385a89c551c7ba6e9a6709bdeb4a4195567cfdfbeff11deed334ca",
+        encrypted_share:
+          "aa85b295220df98aaa1180741f67b07defdc8eac6ca74c2e81486226edc38810484229c57a3a3ceabc12ea48f047764b0867632f1583461efa958e686a90c246ccffd686140a75d626b7980daf531899d78790f30b68ba33487e43265680e60c20661afd8eeb7c7f8ca230ad4d08d6af17f0941f85ab8648c6d7b312ed7b2c84d773dd9dd6aa2769063508abe03611a2fd78b6db19f2d93d1f25cea91af3b0f841a413c62763acc2ae0b35987a7661e71dc62ef1b8c84efc33397a80b6ba823461e5dda8813747dbfb48a0f1fc621b21fa5ecaa94e0fd2a2b1fd70aa5a6c09a44a06a288401b34638089acc6f710d8967eebae0824a6dfccfd0b28ad30ed9e19",
+        share_pub:
+          "93f597479395970bfada611ab8cb9d6f43d7b3a49a47edf211526de557a12a4c6385ee8d88b72b599e9a9d740be92509",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "53abac78e0c7134e6273ae335946c20705c91968641c57f3fca0372af2d5b144f62b03d59220f11759dcd5a0204c1e2606e76f76a50391297969feac422d9f53148cd1133da54825f60dc1c5dd5ba2e862c6f202c45b34ebcdbe01ff4cb5a8f41f3a0a88d14551fbb4980308638a4a45833ce072acd7b0a0eb60aa3aa252c8b09ae4225916d46e8e44e5b0996647f38ac6369e8cfe8b53830d9a0437ebe63bcfe102d57faf60a3d69d5c33ec296d65b7aef70a21ff134a1de82842a17e6e5673fc0552116b2cf51527da0d32cdbca85f6528f9f53d9d71eb2483475105e7605c7b18c7bd3d6f5be1bab46ca7b0fbaaeffa6142934e0cf949d0a7f71a039aa1b5",
+    },
+    {
+      proof: {
+        validator:
+          "9fd8b4fed13ae64f9765150b2538bd4bcc56b45684385a89c551c7ba6e9a6709bdeb4a4195567cfdfbeff11deed334ca",
+        encrypted_share:
+          "1799af0b73cebd245b28725d854fdd5e1889a81e6f05af0d2124f77024a59362bfe2bd765a71b1bf6bdbee4b9b94b7686f985beb81129fbd59028b12427ef6d368e243ce9633c7508804089964902171404d5878c0a75b157b33d9b78637916b92156b3f5a2f069540a87e16e1cfc38302cc26abf999bf291de5c17fc043c2ff4b219569ae88505e693be7d35f63b722e9312a7b6875f9800a675a9b2f22a2e33e29d2def3a39a3eb43e0f38a86433dc63ec83ea31dbb41f56395025ff890d69a818afbc3a0f6a711d048da34ca97a02ccf5fc25b8b6a881d40a67cf6e75ef9a0b72200a9c9d9ff362ca3da20ee48e9b4f5b06cd6fa09b6996a863570251f758",
+        share_pub:
+          "d3a0337b0ab0529b1a6154b5ebb98e1023787606c115f105f1fe6558c726aff859eb1dddb7ada3e828768c0f4ffccac9",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "3c0878b64ca13cab5ceab330939dc11abcccbe89989d93adf8577120085fc91aefbcdb0fc286e81e4cdc00f7512b840d3f02069243efbf495f213eb8530bba4894efbbc586389f77f0cd03a7fbe9b13c35a32b09fd28a237f74abdac19d638d60c4ab42c3111a5e1c59f77d56e714fa1e41aa8dfca2b406c914d4ed31bc647618bef6b797f5c3bd00f8d3a4f71fc5dc93c22401f7864405dc465b60ad9e387f1f2ac1586ed796394dbdc0187ea3418af77834b53f8c75267f39d4c463d3695db5a59c1361bbeb5d607f27053aaa2629ef6e65a76078e97edc726c4e1bb3e0c93b8049e18a37eca87b69151ba467984d57ee05bf778f129ec186d519f249d7efb",
+    },
+    {
+      proof: {
+        validator:
+          "9fd8b4fed13ae64f9765150b2538bd4bcc56b45684385a89c551c7ba6e9a6709bdeb4a4195567cfdfbeff11deed334ca",
+        encrypted_share:
+          "557203d88cea97d385a37724cfcca41b0e9be860dbcfc16199fa99e800aa91ce721f2fd211b8faca3de6145917542aeb912754cd44866be5e11f31d75a59cba07097dfc4e300f960878603685dbc1148ff36c9536095c2e427ad8486e6d485579663915b503126fa731368b77366f883a33b8fa12fdaef247c8e5b941b3a61853868724f49b7160509e4915783b0c3cb35069b5b47f12b1f6c199fce8d3b9f718917c6e24dbbab6410f121d250382b84c0c9126806435d0342d5ed1642d95952264a2402eaafcabeb64a3dfce7508834963d545ca8620927c820b5fe26f018c8f2debc833d05a745fe6860e3023a76c2acfe74509959bb7aafba18924c510c9e",
+        share_pub:
+          "8723608cde6d7ba2aedbbdae88c9d1e320dd1b704b2d42b809c30b402c3b1a2d137ef23a10b3aeca0244455af2c72ece",
+        owner: "68c672248a51a03371b6dd21b0233b6851988023",
+      },
+      signature:
+        "75f040f04fa74544a728a560982b6df69ee421560a7c5016a896c42948ec35600d0f811e4f9a9678b27e5841d1e28f4acb33b46ec678a09728708f4c94656e41df668fa62427b30ca09c286e52032d5544323ca7cc466a5c7a78b60e29d1c6642b956d1ae91833a1aa70c46a29fbc74a18817c77ca47024c105d144806c2f8e49751e0c1e9af50e3c9ce84a48deb948346a9d24b4d138316c35f5e0093a4212bfd868510dd76fcccf2060a7ba02d94226d3696a15497d791012f577676aa4908fb2e35bdbbee60119be57506ff7d801774804c27e6bd9790ab279bf31397535ff81ec82ee9e80417ab14d4e0887ac26b024e553844006cb3ba609371949bcd44",
+    },
+  ],
+];
+
+/**
+ * The cases run through the tool: its message string, the EIP-191 hash the
+ * operators check, the SHA-256 of its SSZ messages and each message's length.
+ */
+const TOOL_CASES = [
+  {
+    id: "resign-hoodi-4-single-0",
+    kind: "resign",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42],
+    newIds: null,
+    validators: [0],
+    nonce: "0",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "566a147197c1e270263f148acbc3b49853a453b0dabe49ae0dba9eacc95890c5",
+    eip191Hash:
+      "b2b1942e78498aee4afe3ee7dcc86de0bbf4c5768c7242f8139ad4317a77c830",
+    bytesSha256:
+      "6cd4e04a182b1abaaa75aa4fb217f08c5eb763091f59428eda73522d99011acf",
+    messageLengths: [5236],
+  },
+  {
+    id: "resign-stage-4-single-0",
+    kind: "resign",
+    network: "hoodi-stage",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42],
+    newIds: null,
+    validators: [0],
+    nonce: "0",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "a7bf3b1d14a5041f613d3c6e697e6f6e9f6d847f5e24d12a15302e3cbb199e62",
+    eip191Hash:
+      "1886845f6fb622a137d6e26bdbba7d9676fe3c09e2333bf730c650d12be2c552",
+    bytesSha256:
+      "5a66d176e30733f018bebc260c4cc7da925e04c293e592028db58bf056f95abd",
+    messageLengths: [5236],
+  },
+  {
+    id: "resign-hoodi-7-single-1",
+    kind: "resign",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42, 58, 63, 71],
+    newIds: null,
+    validators: [1],
+    nonce: "1",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "6e430ac0d8c0f08b65b001658c5f4a6dcee1f7caea88b7710c80a286e68f465d",
+    eip191Hash:
+      "91983f3664ae11d70ae538fa08dee3347964390ce881126a8ec03854aee37af0",
+    bytesSha256:
+      "b56af1b27664ca475456ade1a3747adcc06a16428d2782be76e5b7ee064aa4a1",
+    messageLengths: [9040],
+  },
+  {
+    id: "resign-hoodi-10-single-65535",
+    kind: "resign",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42, 58, 63, 71, 86, 94, 103],
+    newIds: null,
+    validators: [2],
+    nonce: "65535",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "e9acde48cf1b3e0ab1e939fcc3086e9ee7b14c86c633806d5f256f1f4e1115b4",
+    eip191Hash:
+      "0b47b01cbab9317ab5d2abfbe1100775d583527cee1690a1e274e5a7486fd789",
+    bytesSha256:
+      "7d2142c8b620a483336bdb3910e296af9e37d760ad3625b9663228d548097c2b",
+    messageLengths: [12844],
+  },
+  {
+    id: "resign-hoodi-13-single-65536",
+    kind: "resign",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42, 58, 63, 71, 86, 94, 103, 117, 129, 136],
+    newIds: null,
+    validators: [0],
+    nonce: "65536",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "6d20b58166a1acca6fd7a5206d8daeffd4bb8388c3af39a256fab335a2dd7be7",
+    eip191Hash:
+      "3d220a46ed3db2e0925df37d359dfa9a01bee0f90b5f8438871cece455aeef90",
+    bytesSha256:
+      "a02b2a137f514e0f9d1d2991c51a475b0ffab97485f9295feb3ac512a88b9e05",
+    messageLengths: [16648],
+  },
+  {
+    id: "resign-hoodi-4-bulk-65534",
+    kind: "resign",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42],
+    newIds: null,
+    validators: [0, 1, 2],
+    nonce: "65534",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "db6f94169055e0ea9bae3f28093382924e70ca03c15ffc02c0911b0e3170f8c3",
+    eip191Hash:
+      "6f83784b62abc40246532709c5cca59df53b52736d6bd2a6d0966e63a6bcfa12",
+    bytesSha256:
+      "514bcb22c667742fdbe1004b8d18aa33c2b69976aff943b3c9242a66bca9855d",
+    messageLengths: [5236, 5236, 5236],
+  },
+  {
+    id: "resign-stage-13-bulk-65535",
+    kind: "resign",
+    network: "hoodi-stage",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42, 58, 63, 71, 86, 94, 103, 117, 129, 136],
+    newIds: null,
+    validators: [0, 1],
+    nonce: "65535",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "48d7acb2c2b4977b9960d15dc0a3c8d17f39d7cf47b16abd49895a6293eca3d7",
+    eip191Hash:
+      "ea407c20df6fbba457700d39bb0073476652c4f00cba09b4f672ba2379e9973f",
+    bytesSha256:
+      "6b83e170bb94da8307b5c5486ba0c6a33183fd474946932a4e01ed4684eb08d4",
+    messageLengths: [16648, 16648],
+  },
+  {
+    id: "resign-hoodi-4-bulk-max-safe",
+    kind: "resign",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42],
+    newIds: null,
+    validators: [0, 1],
+    nonce: "9007199254740991",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "f03b570976620b3d70f453752439ccb870a7ad18f7aa196b40a7704c0ebcd93e",
+    eip191Hash:
+      "f5984056a9d3ef0296f7541b41a4f8e286de3e8a6011b33af4be6577a057a5e0",
+    bytesSha256:
+      "1f1bf98e208e64f043b43e2fb8c12969ce255b9bf92f11551633dcf927cb2af6",
+    messageLengths: [5236, 5236],
+  },
+  {
+    id: "resign-hoodi-7-single-65537-w2",
+    kind: "resign",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42, 58, 63, 71],
+    newIds: null,
+    validators: [0],
+    nonce: "65537",
+    withdrawal: "0x5555555555555555555555555555555555555555",
+    amount: null,
+    compounding: false,
+    message: "cab0465e5ea5443ecb207977268ed57f3608feda56b7fc4dce7c4cc91b34935a",
+    eip191Hash:
+      "148c172fef3e58b7fd5704a2d74de86efc28f58c228b3e4feccc9c91feaa8fa1",
+    bytesSha256:
+      "08212b2c8f3dfe4977a321361f43cd9803b3fe0073827ebf7465e956ca667558",
+    messageLengths: [9040],
+  },
+  {
+    id: "resign-hoodi-4-bulk-reversed-7",
+    kind: "resign",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42],
+    newIds: null,
+    validators: [1, 0],
+    nonce: "7",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "c324181d0a0bd86839e373206ae0d354f074e596713fbe78a96d910490f8732a",
+    eip191Hash:
+      "364c57aeb845409cb2f466e958adcded3e79c971cdf772a26d91c6208f4a9a0a",
+    bytesSha256:
+      "5471a715139c12c00fdbbca1298e1a1f3fb84819f864b2d55f320990e038cebe",
+    messageLengths: [5236, 5236],
+  },
+  {
+    id: "resign-hoodi-4-single-5-amount",
+    kind: "resign",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42],
+    newIds: null,
+    validators: [0],
+    nonce: "5",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: "2048000000000",
+    compounding: false,
+    message: "234c1e2b2af5bdec44fb6a493cf87e30bc4bd6d189ef8eda0f2e65063b62334d",
+    eip191Hash:
+      "bb1b161770c55b5b1f5ecc494954cc8015d9b5eb1d4c656eb099919097691110",
+    bytesSha256:
+      "9a3beebc99ae7b55b29068bee6ca3016360b76599ec423afb8991a20ab9006fd",
+    messageLengths: [5236],
+  },
+  {
+    id: "resign-contract-hoodi-4-single-3",
+    kind: "resign",
+    network: "hoodi",
+    owner: "0x68c672248a51a03371b6dd21b0233b6851988023",
+    ownerKind: "contract",
+    oldIds: [11, 25, 37, 42],
+    newIds: null,
+    validators: [0],
+    nonce: "3",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "511f5c2ac396460e8b4dbd849ebbaae556026d7667ecc0ea0153ae4bcf6f74d7",
+    eip191Hash:
+      "041d3302fcc8ae29a6be8fbc9a2e0c60405bd820510837906f622888c747ec6e",
+    bytesSha256:
+      "a6ba14242416c362c35bb43ff561237cf071b728f18a718d81c471f57dd3e278",
+    messageLengths: [5236],
+  },
+  {
+    id: "resign-contract-stage-7-bulk-65535",
+    kind: "resign",
+    network: "hoodi-stage",
+    owner: "0x68c672248a51a03371b6dd21b0233b6851988023",
+    ownerKind: "contract",
+    oldIds: [11, 25, 37, 42, 58, 63, 71],
+    newIds: null,
+    validators: [0, 1],
+    nonce: "65535",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "8a1a8fc80c40bffff4b043fadd20b3f303378edb6cc9fd89331eb0791917b4cb",
+    eip191Hash:
+      "defdecfdc9d1ae875d6fc0db1a11983787afcdf0fba7561ca81ea3dc4b312a11",
+    bytesSha256:
+      "d8075e165a1177cce3e769277b9bbb6c24a269a56264ddd0a70b890410fb4d30",
+    messageLengths: [9040, 9040],
+  },
+  {
+    id: "resign-hoodi-4-single-max-uint64",
+    kind: "resign",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42],
+    newIds: null,
+    validators: [0],
+    nonce: "18446744073709551615",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "71f30b8d6bbfa4de85da026a230de243954d2658c1e0724102d555656d50b059",
+    eip191Hash:
+      "45199a43f11b6af58b2e56cffcb80d2a15dbe9828e05fd128acf1f3f6900b4bd",
+    bytesSha256:
+      "912b37f24f9bef3ed19b6505f60ca3f4258e641a1eaf14cdf80ac6a9110bebe6",
+    messageLengths: [5236],
+  },
+  {
+    id: "resign-stage-4-bulk-above-safe",
+    kind: "resign",
+    network: "hoodi-stage",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42],
+    newIds: null,
+    validators: [2, 0],
+    nonce: "9007199254740993",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "0d6055aed629fc57482e1657313b0f9a5ad5f705f87cfd26263db51838c67f6e",
+    eip191Hash:
+      "8e695fd215c4f2edc386f3749fe597f9ff9f9f12cfcbc64cfdca53fba467d4c8",
+    bytesSha256:
+      "cfd2f61a4a525660bbd458607c2fde35ac0c5f69679a5c844f89e04cacc74ecc",
+    messageLengths: [5236, 5236],
+  },
+  {
+    id: "resign-hoodi-4-single-9-compounding",
+    kind: "resign",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42],
+    newIds: null,
+    validators: [1],
+    nonce: "9",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: true,
+    message: "cb836159e41221902fe6c56be5a77247ed408ad2a70fc651a64d56f4a8ef6350",
+    eip191Hash:
+      "8081996734a7c318d86d284e0b9ea13237ca677b72114df6695f1ec0bb00e8b7",
+    bytesSha256:
+      "78171a40ef3889d65baf54efd47fc14e8ed85ca7df5f38d9580c837d8c6d9863",
+    messageLengths: [5236],
+  },
+  {
+    id: "reshare-stage-4-7-bulk-65535-compounding",
+    kind: "reshare",
+    network: "hoodi-stage",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42],
+    newIds: [58, 63, 71, 86, 94, 103, 117],
+    validators: [0, 1],
+    nonce: "65535",
+    withdrawal: "0x5555555555555555555555555555555555555555",
+    amount: null,
+    compounding: true,
+    message: "a62f5cc891366ad8bbfa7e27bd5a81bc169af53741e9159c5d7ac90eec7c6b03",
+    eip191Hash:
+      "40d6222a91adc69e98be173458e73d1d1927017162a58ec5febd377e03618189",
+    bytesSha256:
+      "4d856cebdcc12e84415df8690f660d21605936a993bca9e0582acf21c38b1e22",
+    messageLengths: [9652, 9652],
+  },
+  {
+    id: "reshare-hoodi-4-7-single-0",
+    kind: "reshare",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42],
+    newIds: [58, 63, 71, 86, 94, 103, 117],
+    validators: [0],
+    nonce: "0",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "9aac1ac6ef78e0e3d1e7dd5e160331e691219b623be1df209558fd47f0804b5d",
+    eip191Hash:
+      "c21464862a32af6c5f023a2dc615d8f0adf22c564db74bcb65ee3acf67640ea2",
+    bytesSha256:
+      "e642f10f7d92df2a9c0c914d482e04e110aa3f8b1f5c2255a632ac2c4b0e86a3",
+    messageLengths: [9652],
+  },
+  {
+    id: "reshare-stage-7-4-single-65536",
+    kind: "reshare",
+    network: "hoodi-stage",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42, 58, 63, 71],
+    newIds: [86, 94, 103, 117],
+    validators: [1],
+    nonce: "65536",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "03cf043328154bc59b32f0615b633036c0e84b9189c84582033341f57a9494e9",
+    eip191Hash:
+      "f583bb57eb3bcfa3b7990c5bf0cc54c054603d0d9c4bee86c957503ee9469705",
+    bytesSha256:
+      "93c855b6796a5097b608640b28652a84befaedf227512c8d133b64a09d2bbd91",
+    messageLengths: [11572],
+  },
+  {
+    id: "reshare-hoodi-10-13-bulk-65534",
+    kind: "reshare",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42, 58, 63, 71, 86, 94, 103],
+    newIds: [11, 25, 37, 42, 58, 63, 71, 86, 94, 103, 117, 129, 136],
+    validators: [0, 1, 2],
+    nonce: "65534",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "65bbe1cd10065f9f4367a78cb3fdf82d71dfb7542d9b1d8cb257e6be06c030ca",
+    eip191Hash:
+      "35bc3e9ee64e0110868d30c8893d40d9c4ad3e4d0f541f67b3cc134154aa4190",
+    bytesSha256:
+      "ed2229161f83b4a60dacca1ad8ad3648770b3c5f4965df538f8a787263f5e746",
+    messageLengths: [21028, 21028, 21028],
+  },
+  {
+    id: "reshare-hoodi-13-10-single-1",
+    kind: "reshare",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42, 58, 63, 71, 86, 94, 103, 117, 129, 136],
+    newIds: [42, 58, 63, 71, 86, 94, 103, 117, 129, 136],
+    validators: [2],
+    nonce: "1",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "24b346ebf44232d21551bbdd431351dd61b444d95fb766398d63be064d63e474",
+    eip191Hash:
+      "4f95604fd9f71c3a2bd90bbad34d730bbfca57f31d0ac3ef7bacdedb2eeb04cb",
+    bytesSha256:
+      "9187101d82eeb9da5ab716566ccdc3f226911d0ff96c00820263fb8dd1f85eb1",
+    messageLengths: [22948],
+  },
+  {
+    id: "reshare-hoodi-4-4-bulk-65535",
+    kind: "reshare",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42],
+    newIds: [58, 63, 71, 86],
+    validators: [0, 1],
+    nonce: "65535",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "bb6ec071eb44b277a6adf336b19fff63d88f9abb8f77b8ea532713fc4e0caaa0",
+    eip191Hash:
+      "0b3f8713db660dff3bdbf24a9b0bcf0b173bb285fe59779a6f834acee64094e8",
+    bytesSha256:
+      "bc09fff80f7d3212687a34d4f51aa0ecbec85472e496cff83c497ec1d3535aeb",
+    messageLengths: [7768, 7768],
+  },
+  {
+    id: "reshare-stage-4-13-single-65537",
+    kind: "reshare",
+    network: "hoodi-stage",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42],
+    newIds: [11, 25, 37, 42, 58, 63, 71, 86, 94, 103, 117, 129, 136],
+    validators: [0],
+    nonce: "65537",
+    withdrawal: "0x5555555555555555555555555555555555555555",
+    amount: null,
+    compounding: false,
+    message: "3d1f968d788c9e49fe0ea90d17e8dc5fba014bc842bb2db28e7c63db6b6ee67c",
+    eip191Hash:
+      "9e98c7d48561d1e10b2662ca19ce384c4ca6f4cafdea6de2d8a5ccc20d9276ac",
+    bytesSha256:
+      "50fcfab7730ab795931eb76dad89d75759550dc30f785bf59f7febd7682dfbec",
+    messageLengths: [13420],
+  },
+  {
+    id: "reshare-hoodi-7-7-single-max-safe",
+    kind: "reshare",
+    network: "hoodi",
+    owner: "0x09Cc787ddadbdb8267167c2Ad850AD3bbAc6C624",
+    ownerKind: "eoa",
+    oldIds: [11, 25, 37, 42, 58, 63, 71],
+    newIds: [37, 42, 58, 63, 71, 86, 94],
+    validators: [0],
+    nonce: "9007199254740991",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "c1393667fea612f30fca38f5fb32e10c97c50f90f8bac54b4d4307641035b543",
+    eip191Hash:
+      "bc516d0207b16ef063cf2c0a208d8ce946d2b3881e85b68358b04ef6261b7883",
+    bytesSha256:
+      "084664325c5c2fcb2e0902d3eb6762af91fc18c9da9431a9a03f1283acc7ef1f",
+    messageLengths: [13456],
+  },
+  {
+    id: "reshare-contract-hoodi-4-7-single-2",
+    kind: "reshare",
+    network: "hoodi",
+    owner: "0x68c672248a51a03371b6dd21b0233b6851988023",
+    ownerKind: "contract",
+    oldIds: [11, 25, 37, 42],
+    newIds: [58, 63, 71, 86, 94, 103, 117],
+    validators: [0],
+    nonce: "2",
+    withdrawal: "0x4444444444444444444444444444444444444444",
+    amount: null,
+    compounding: false,
+    message: "57957449aefccb2aa8798fd4fd53490ac666870b62f366db6b1cb00f437c503c",
+    eip191Hash:
+      "0f69139bb09b2c0c726b66d96a4184ad2024897b34c5b66242bb8f2d7f11f8d3",
+    bytesSha256:
+      "595e5675b23e01539a56b3f8aa4124c42e73f8e9df2441d003e3b159a0fa08a8",
+    messageLengths: [9652],
+  },
+] as const;
+
+/** The request the page signs today, for the fixed inputs of the legacy tests. */
+const LEGACY = {
+  resign: "a0aee29cfe423aeef1f88d6856939dff8009d9ba674ab3a61b2f6e63c26d5019",
+  reshare: "decc17567d6e43bceade31304a875c81bbdc0667d1fdc270e909f3b59de56ce8",
+  bulk: "3ac026f957490d1c3e94b4650a7a87503337d7195fe5615825d44e9989b8f523",
+  mainnet: "dde21a5a7cda4d694e91bf8d430a969b040a0704a4ad60919e51cdd45eea156b",
+};
+
+const operatorRecord = (id: number) => ({
+  id,
+  public_key: OPERATOR_KEYS[id],
+  dkg_address: `https://dkg-${id}.example:3030`,
+});
+
+type ProofJson = {
+  proof: {
+    validator: string;
+    encrypted_share: string;
+    share_pub: string;
+    owner: string;
+  };
+  signature: string;
+};
+
+/** The proofs of validator `v` made by the given operators, in ID order. */
+const proofsOf = (owner: "eoa" | "contract", v: number, ids: number[]) => {
+  const all = owner === "eoa" ? PROOFS_EOA : PROOFS_CONTRACT;
+  return [...ids]
+    .sort((a, b) => a - b)
+    .map((id) => {
+      const proof = all[v][PROOF_OPERATORS.indexOf(id)];
+      if (!proof) throw new Error(`no fixture proof for ${owner} ${v} ${id}`);
+      return structuredClone(proof) as ProofJson;
+    });
+};
+
+type Case = (typeof TOOL_CASES)[number];
+
+/** The request input of a case, exactly as the tool's command was given it. */
+const inputOf = (c: Case) => ({
+  kind: c.kind as "resign" | "reshare",
+  network: c.network as Network,
+  chainId: HOODI_CHAIN_ID,
+  registry: REGISTRY[c.network as Network] as Address,
+  owner: getAddress(c.owner),
+  nonce: BigInt(c.nonce),
+  withdrawalAddress: getAddress(c.withdrawal),
+  amount: c.amount === null ? undefined : BigInt(c.amount),
+  compounding: c.compounding,
+  operators: c.oldIds.map(operatorRecord),
+  newOperators: c.newIds === null ? undefined : c.newIds.map(operatorRecord),
+  validators: c.validators.map((v) => {
+    const proofs = proofsOf(c.ownerKind as "eoa" | "contract", v, [
+      ...c.oldIds,
+    ]);
+    return { publicKey: `0x${proofs[0].proof.validator}`, proofs };
+  }),
+});
+type RequestInput = ReturnType<typeof inputOf>;
+
+const sha256Hex = (chunks: Uint8Array[]) => {
+  const h = createHash("sha256");
+  for (const c of chunks) h.update(c);
+  return h.digest("hex");
+};
+
+const caseById = (id: string) => {
+  const c = TOOL_CASES.find((x) => x.id === id);
+  if (!c) throw new Error(`no case ${id}`);
+  return c;
+};
+
+const refusal = (fn: () => unknown) => {
+  try {
+    fn();
+  } catch (error) {
+    return (error as { reason?: string }).reason ?? "no reason";
+  }
+  return null;
+};
+
+// ---------------------------------------------------------------------------
+// Today's request (mainnet and Hoodi before the fork)
+// ---------------------------------------------------------------------------
+
+describe("today's request", () => {
+  const legacyOperator = (id: number) => ({ id, public_key: `key-${id}` });
+  const legacyProof = (v: string, o: string, i: number) => ({
+    proof: {
+      validator: v,
+      encrypted_share: (i + 1).toString(16).padStart(2, "0").repeat(256),
+      share_pub: "cd".repeat(48),
+      owner: o,
+    },
+    signature: "ef".repeat(256),
+  });
+  const v = "ab".repeat(48);
+  const o = "1111111111111111111111111111111111111111";
+  const base = {
+    publicKey: `0x${v}`,
+    oldOperators: [1, 2, 3, 4].map(legacyOperator),
+    chainId: "0x10000910",
+    withdrawalCredentials: `0x${"44".repeat(20)}`,
+    ownerAddress: `0x${o}`,
+    nonce: 7,
+    amount: 32000000000,
+  };
+  const proofs = [0, 1, 2, 3].map((i) => legacyProof(v, o, i));
+
+  it("legacy: the resign, reshare and bulk messages and the mainnet fork stay as today", () => {
+    const sign = (items: unknown[]) =>
+      dkg.getSignaturePayload(
+        items as Parameters<DkgModule["getSignaturePayload"]>[0],
+      );
+    expect(sign([{ messageData: base, proofs }])).toBe(LEGACY.resign);
+    expect(
+      sign([
+        {
+          messageData: {
+            ...base,
+            newOperators: [5, 6, 7, 8, 9, 10, 11].map(legacyOperator),
+          },
+          proofs,
+        },
+      ]),
+    ).toBe(LEGACY.reshare);
+    expect(
+      sign([
+        { messageData: base, proofs },
+        { messageData: { ...base, nonce: 8 }, proofs },
+      ]),
+    ).toBe(LEGACY.bulk);
+    expect(
+      sign([{ messageData: { ...base, chainId: "0x00000000" }, proofs }]),
+    ).toBe(LEGACY.mainnet);
+    expect(dkg.FORKS[1]).toBe("0x00000000");
+    expect(dkg.FORKS[560048]).toBe("0x10000910");
+    expect(dkg.DEFAULT_AMOUNT).toBe(32000000000);
+  });
+
+  it("legacy: the resign and reshare commands keep today's image, syntax and nonce", async () => {
+    const cmd = keyshares.generateSSVKeysDockerCMD;
+    const ops = [42, 11, 37, 25].map((id) => ({
+      id,
+      public_key: `key${id}`,
+      dkg_address: `https://dkg-${id}.example:3030`,
+    })) as never[];
+    const resign = cmd({
+      operators: ops,
+      nonce: 7,
+      account: "0x1111111111111111111111111111111111111111",
+      withdrawalAddress: "0x4444444444444444444444444444444444444444",
+      chainId: 560048,
+      os: "mac",
+      signatures: "0xabcd",
+      isReshare: false,
+      newOperators: [],
+    });
+    const info = (ids: number[]) =>
+      JSON.stringify(
+        ids.map((id) => ({
+          id,
+          public_key: `key${id}`,
+          ip: `https://dkg-${id}.example:3030`,
+        })),
+      );
+    expect(resign).toBe(
+      `docker pull ssvlabs/ssv-dkg:v3.1.1 && docker run --rm -v "$(pwd)":/ssv-dkg/data -it "ssvlabs/ssv-dkg:v3.1.1" resign --withdrawAddress 0x4444444444444444444444444444444444444444 --owner 0x1111111111111111111111111111111111111111 --nonce 7 --network hoodi --operatorIDs 11,25,37,42 --operatorsInfo '${info([11, 25, 37, 42])}' --proofsFilePath ./data/proofs.json --signatures abcd --outputPath ./data --logLevel info --logFormat json --logLevelFormat capitalColor --logFilePath ./data/debug.log --tlsInsecure`,
+    );
+    const reshare = cmd({
+      operators: ops,
+      nonce: 7,
+      account: "0x1111111111111111111111111111111111111111",
+      withdrawalAddress: "0x4444444444444444444444444444444444444444",
+      chainId: 1,
+      os: "windows",
+      signatures: "0xabcd",
+      isReshare: true,
+      newOperators: [
+        {
+          id: 58,
+          public_key: "key58",
+          dkg_address: "https://dkg-58.example:3030",
+        },
+      ] as never[],
+    });
+    expect(reshare).toBe(
+      `docker pull ssvlabs/ssv-dkg:v3.1.1 && docker run --rm -v %cd%:/ssv-dkg/data -it "ssvlabs/ssv-dkg:v3.1.1" reshare --withdrawAddress 0x4444444444444444444444444444444444444444 --owner 0x1111111111111111111111111111111111111111 --nonce 7 --network mainnet --operatorIDs 11,25,37,42 --operatorsInfo "${info([11, 25, 37, 42, 58]).replace(/"/g, '\\"')}" --newOperatorIDs 58 --proofsFilePath ./data/proofs.json --signatures abcd --outputPath ./data --logLevel info --logFormat json --logLevelFormat capitalColor --logFilePath ./data/debug.log --tlsInsecure`,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The request against the ceremony tool
+// ---------------------------------------------------------------------------
+
+describe("ceremony request", () => {
+  it("covers single and ordered bulk requests, both deployments, both owners and every operator count", () => {
+    const counts = new Set(
+      TOOL_CASES.flatMap((c) => [
+        c.oldIds.length,
+        ...(c.newIds ? [c.newIds.length] : []),
+      ]),
+    );
+    expect([...counts].sort((a, b) => a - b)).toEqual([4, 7, 10, 13]);
+    const nonces = new Set<string>(TOOL_CASES.map((c) => c.nonce));
+    for (const n of [
+      "0",
+      "1",
+      "65535",
+      "65536",
+      "65537",
+      "9007199254740991",
+      "9007199254740993",
+      "18446744073709551615",
+    ]) {
+      expect(nonces.has(n)).toBe(true);
+    }
+    expect(
+      TOOL_CASES.some(
+        (c) =>
+          c.validators.length > 1 &&
+          BigInt(c.nonce) <= 65535n &&
+          BigInt(c.nonce) + BigInt(c.validators.length - 1) >= 65536n,
+      ),
+    ).toBe(true);
+    expect(
+      new Set(TOOL_CASES.map((c) => `${c.kind} ${c.network} ${c.ownerKind}`))
+        .size,
+    ).toBe(7);
+  });
+
+  for (const c of TOOL_CASES) {
+    it(`gives the tool's own message, bytes and hash for ${c.id}`, () => {
+      const request = dkg.buildCeremonyRequest(inputOf(c));
+      const bytes = dkg.ceremonyMessageBytes(request);
+      expect(bytes.length).toBe(c.validators.length);
+      expect(bytes.map((b) => b.length)).toEqual(c.messageLengths);
+      expect(sha256Hex(bytes)).toBe(c.bytesSha256);
+      const message = dkg.ceremonySigningMessage(request);
+      expect(message).toBe(c.message);
+      expect(hashMessage(message)).toBe(`0x${c.eip191Hash}`);
+    });
+  }
+
+  it("ends both requests with the chain ID and the deployment's registry, and signs 0x01 credentials", () => {
+    for (const id of [
+      "resign-hoodi-4-single-0",
+      "reshare-hoodi-4-7-single-0",
+    ]) {
+      const c = caseById(id);
+      const request = dkg.buildCeremonyRequest(inputOf(c));
+      expect(request.chainId).toBe(HOODI_CHAIN_ID);
+      expect(request.registry).toBe(REGISTRY.hoodi);
+      expect(request.fork).toBe("0x10000910");
+      expect(request.withdrawalCredentials).toBe(
+        `0x01${"00".repeat(11)}4444444444444444444444444444444444444444`,
+      );
+      expect(request.amount).toBe(DEFAULT_AMOUNT);
+      const [bytes] = dkg.ceremonyMessageBytes(request);
+      const hex = Buffer.from(bytes).toString("hex");
+      // the fixed tail of the request: nonce, amount, chain ID, registry
+      const tail =
+        Buffer.from(new BigUint64Array([BigInt(c.nonce)]).buffer).toString(
+          "hex",
+        ) +
+        Buffer.from(new BigUint64Array([DEFAULT_AMOUNT]).buffer).toString(
+          "hex",
+        ) +
+        Buffer.from(
+          new BigUint64Array([BigInt(HOODI_CHAIN_ID)]).buffer,
+        ).toString("hex") +
+        REGISTRY.hoodi.slice(2).toLowerCase();
+      expect(hex.includes(tail)).toBe(true);
+    }
+  });
+
+  it("signs 0x02 credentials for a compounding validator, as the tool does with its compounding flag", () => {
+    for (const id of [
+      "resign-hoodi-4-single-9-compounding",
+      "reshare-stage-4-7-bulk-65535-compounding",
+    ]) {
+      const c = caseById(id);
+      expect(c.compounding).toBe(true);
+      const request = dkg.buildCeremonyRequest(inputOf(c));
+      expect(request.compounding).toBe(true);
+      expect(request.withdrawalCredentials).toBe(
+        `0x02${"00".repeat(11)}${c.withdrawal.slice(2).toLowerCase()}`,
+      );
+      expect(dkg.ceremonySigningMessage(request)).toBe(c.message);
+      expect(
+        dkg.ceremonySigningMessage(
+          dkg.buildCeremonyRequest({ ...inputOf(c), compounding: false }),
+        ),
+      ).not.toBe(c.message);
+    }
+    expect(
+      refusal(() =>
+        dkg.buildCeremonyRequest({
+          ...inputOf(caseById("resign-hoodi-4-single-0")),
+          compounding: "yes" as never,
+        }),
+      ),
+    ).toBe("withdrawal-address");
+  });
+
+  it("refuses to sign today's request on Hoodi with proofs: it lacks the trailing chain ID and registry", () => {
+    for (const c of TOOL_CASES.filter((x) => x.ownerKind === "eoa")) {
+      const input = inputOf(c);
+      const legacy = dkg.getSignaturePayload(
+        input.validators.map((v, i) => ({
+          messageData: {
+            publicKey: v.publicKey,
+            oldOperators: input.operators as never[],
+            ...(input.newOperators
+              ? { newOperators: input.newOperators as never[] }
+              : {}),
+            chainId: "0x10000910",
+            withdrawalCredentials: input.withdrawalAddress,
+            ownerAddress: input.owner,
+            nonce: Number(input.nonce) + i,
+            amount: 32000000000,
+          },
+          proofs: v.proofs,
+        })),
+      );
+      expect(legacy).not.toBe(c.message);
+    }
+  });
+
+  it("keeps the full 64-bit nonce of each validator without rounding", () => {
+    for (const id of [
+      "resign-hoodi-4-bulk-max-safe",
+      "resign-stage-4-bulk-above-safe",
+      "resign-hoodi-4-single-max-uint64",
+      "reshare-hoodi-7-7-single-max-safe",
+    ]) {
+      const c = caseById(id);
+      const request = dkg.buildCeremonyRequest(inputOf(c));
+      expect(typeof request.nonce).toBe("bigint");
+      expect(request.nonce).toBe(BigInt(c.nonce));
+      expect(dkg.ceremonySigningMessage(request)).toBe(c.message);
+    }
+    // a safe number nonce is the same request as the same bigint
+    const c = caseById("resign-hoodi-4-bulk-max-safe");
+    const asNumber = dkg.buildCeremonyRequest({
+      ...inputOf(c),
+      nonce: Number.MAX_SAFE_INTEGER,
+    });
+    expect(dkg.ceremonySigningMessage(asNumber)).toBe(c.message);
+  });
+
+  it("gives the thresholds the tool uses, and none for other operator counts", () => {
+    for (const [n, t] of Object.entries(THRESHOLDS))
+      expect(dkg.ceremonyThreshold(Number(n))).toBe(t);
+    for (const n of [0, 1, 3, 5, 6, 8, 9, 11, 12, 14, 4.5, Number.NaN]) {
+      expect(() => dkg.ceremonyThreshold(n)).toThrow();
+    }
+    const request = dkg.buildCeremonyRequest(
+      inputOf(caseById("reshare-hoodi-10-13-bulk-65534")),
+    );
+    expect(request.oldThreshold).toBe(7);
+    expect(request.newThreshold).toBe(9);
+  });
+});
+
+describe("unrepresentable and invalid requests", () => {
+  const base = () => inputOf(caseById("resign-hoodi-4-bulk-65534"));
+  const reshare = () => inputOf(caseById("reshare-hoodi-4-7-single-0"));
+  const reason = (input: unknown) =>
+    refusal(() => dkg.buildCeremonyRequest(input as RequestInput));
+
+  it("refuses a nonce the request cannot carry exactly, never rounding it", () => {
+    for (const nonce of [
+      -1,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      2 ** 53,
+      2 ** 64,
+      "7",
+      null,
+      undefined,
+      -1n,
+    ]) {
+      expect(reason({ ...base(), nonce })).toBe("nonce");
+    }
+    // the last validator's nonce must fit in 64 bits as well
+    expect(reason({ ...base(), nonce: MAX_UINT64 })).toBe("nonce");
+    expect(reason({ ...base(), nonce: MAX_UINT64 - 2n })).toBeNull();
+    expect(reason({ ...base(), nonce: MAX_UINT64 - 1n })).toBe("nonce");
+    expect(reason({ ...base(), nonce: MAX_UINT64 + 1n })).toBe("nonce");
+  });
+
+  it("refuses amounts outside 32 to 2048 ETH and amounts that are not whole gwei", () => {
+    for (const amount of [
+      31_999_999_999n,
+      2_048_000_000_001n,
+      0n,
+      -1n,
+      32000000000.5,
+      32000000000,
+    ]) {
+      expect(reason({ ...base(), amount })).toBe("amount");
+    }
+    expect(reason({ ...base(), amount: 2_048_000_000_000n })).toBeNull();
+  });
+
+  it("refuses operator sets the tool rejects", () => {
+    const ops = base().operators;
+    expect(reason({ ...base(), operators: ops.slice(0, 3) })).toBe(
+      "operator-count",
+    );
+    expect(reason({ ...base(), operators: [...ops, operatorRecord(58)] })).toBe(
+      "operator-count",
+    );
+    expect(
+      reason({ ...base(), operators: [ops[0], ops[1], ops[2], ops[2]] }),
+    ).toBe("duplicate-operator");
+    for (const id of [0, -4, 1.5, 2 ** 53, Number.NaN]) {
+      expect(
+        reason({
+          ...base(),
+          operators: [...ops.slice(0, 3), { ...ops[3], id }],
+        }),
+      ).toBe("operator-id");
+    }
+    for (const public_key of ["", "not base64!", 7]) {
+      expect(
+        reason({
+          ...base(),
+          operators: [...ops.slice(0, 3), { ...ops[3], public_key }],
+        }),
+      ).toBe("operator-key");
+    }
+    expect(
+      reason({
+        ...reshare(),
+        newOperators: reshare().newOperators!.slice(0, 5),
+      }),
+    ).toBe("operator-count");
+    expect(reason({ ...reshare(), newOperators: reshare().operators })).toBe(
+      "same-operators",
+    );
+    expect(reason({ ...reshare(), newOperators: [] })).toBe("operator-count");
+    expect(reason({ ...base(), newOperators: reshare().newOperators })).toBe(
+      "kind",
+    );
+    expect(reason({ ...reshare(), newOperators: undefined })).toBe("kind");
+    expect(reason({ ...base(), kind: "init" })).toBe("kind");
+  });
+
+  it("refuses a request for another chain, an unknown registry or a registry of the other deployment", () => {
+    expect(reason({ ...base(), chainId: 1 })).toBe("chain");
+    expect(reason({ ...base(), chainId: 17000 })).toBe("chain");
+    expect(reason({ ...base(), registry: "0x123" })).toBe("registry");
+    expect(reason({ ...base(), registry: REGISTRY["hoodi-stage"] })).toBe(
+      "registry",
+    );
+    expect(reason({ ...base(), network: "mainnet" })).toBe("registry");
+    expect(
+      reason({
+        ...base(),
+        network: "hoodi-stage",
+        registry: REGISTRY["hoodi-stage"],
+      }),
+    ).toBeNull();
+  });
+
+  it("refuses an invalid owner or withdrawal address", () => {
+    expect(reason({ ...base(), owner: "0x12" })).toBe("owner");
+    expect(
+      reason({
+        ...base(),
+        owner: "0x0000000000000000000000000000000000000000",
+      }),
+    ).toBe("owner");
+    expect(reason({ ...base(), withdrawalAddress: "0x12" })).toBe(
+      "withdrawal-address",
+    );
+    expect(reason({ ...base(), withdrawalAddress: undefined })).toBe(
+      "withdrawal-address",
+    );
+  });
+
+  it("refuses no validators, more than 100, and proofs that do not belong to the request", () => {
+    const b = base();
+    expect(reason({ ...b, validators: [] })).toBe("validators-count");
+    expect(
+      reason({
+        ...b,
+        validators: Array.from({ length: 101 }, () => b.validators[0]),
+      }),
+    ).toBe("validators-count");
+    expect(
+      reason({
+        ...b,
+        validators: [
+          { ...b.validators[0], proofs: b.validators[0].proofs.slice(0, 3) },
+        ],
+      }),
+    ).toBe("proof-count");
+    expect(
+      reason({
+        ...b,
+        validators: [
+          { ...b.validators[0], publicKey: b.validators[1].publicKey },
+        ],
+      }),
+    ).toBe("proof-validator");
+    expect(
+      reason({
+        ...b,
+        validators: [{ ...b.validators[0], publicKey: "0x1234" }],
+      }),
+    ).toBe("validator-key");
+    const otherOwner = structuredClone(b.validators[0]);
+    otherOwner.proofs[2].proof.owner = otherAccount.address
+      .slice(2)
+      .toLowerCase();
+    expect(reason({ ...b, validators: [otherOwner] })).toBe("proof-owner");
+    for (const field of [
+      "validator",
+      "encrypted_share",
+      "share_pub",
+      "owner",
+    ] as const) {
+      const bad = structuredClone(b.validators[0]);
+      bad.proofs[1].proof[field] = "zz";
+      expect(reason({ ...b, validators: [bad] })).not.toBeNull();
+    }
+    const badSignature = structuredClone(b.validators[0]);
+    badSignature.proofs[1].signature = "ab".repeat(255);
+    expect(reason({ ...b, validators: [badSignature] })).toBe("proof-format");
+    // the resign owner must be the owner the proofs were made for
+    expect(reason({ ...b, owner: otherAccount.address })).toBe("proof-owner");
+  });
+});
+
+describe("a field changed after signing", () => {
+  const original = inputOf(caseById("reshare-hoodi-10-13-bulk-65534"));
+  const message = caseById("reshare-hoodi-10-13-bulk-65534").message;
+  const msg = (input: RequestInput) =>
+    dkg.ceremonySigningMessage(dkg.buildCeremonyRequest(input));
+
+  it("gives another message for every field, so the earlier signature no longer matches", () => {
+    expect(msg(original)).toBe(message);
+    const variants: [string, RequestInput][] = [
+      [
+        "network and registry",
+        {
+          ...original,
+          network: "hoodi-stage",
+          registry: REGISTRY["hoodi-stage"],
+        },
+      ],
+      ["nonce", { ...original, nonce: original.nonce + 1n }],
+      [
+        "withdrawal",
+        {
+          ...original,
+          withdrawalAddress: getAddress(
+            "0x5555555555555555555555555555555555555555",
+          ),
+        },
+      ],
+      ["amount", { ...original, amount: 64_000_000_000n }],
+      ["credential type", { ...original, compounding: true }],
+      [
+        "new operators",
+        { ...original, newOperators: original.newOperators!.slice(3, 13) },
+      ],
+      [
+        "old operators",
+        {
+          ...original,
+          operators: original.operators.slice(0, 7),
+          validators: original.validators.map((v) => ({
+            ...v,
+            proofs: v.proofs.slice(0, 7),
+          })),
+        },
+      ],
+      [
+        "validator order",
+        {
+          ...original,
+          validators: [
+            original.validators[1],
+            original.validators[0],
+            original.validators[2],
+          ],
+        },
+      ],
+      [
+        "validators",
+        { ...original, validators: original.validators.slice(0, 2) },
+      ],
+      [
+        "proof content",
+        {
+          ...original,
+          validators: original.validators.map((v, i) =>
+            i === 1
+              ? {
+                  ...v,
+                  proofs: v.proofs.map((p, j) =>
+                    j === 3
+                      ? {
+                          ...p,
+                          signature: p.signature.replace(
+                            /^../,
+                            p.signature.startsWith("00") ? "01" : "00",
+                          ),
+                        }
+                      : p,
+                  ),
+                }
+              : v,
+          ),
+        },
+      ],
+      [
+        "proof order",
+        {
+          ...original,
+          validators: original.validators.map((v, i) =>
+            i === 0
+              ? {
+                  ...v,
+                  proofs: [v.proofs[1], v.proofs[0], ...v.proofs.slice(2)],
+                }
+              : v,
+          ),
+        },
+      ],
+    ];
+    const seen = new Set<string>([message]);
+    for (const [name, input] of variants) {
+      const m = msg(input);
+      expect(m, name).not.toBe(message);
+      seen.add(m);
+    }
+    expect(seen.size).toBe(variants.length + 1);
+    // and the same message when the field is restored
+    expect(msg({ ...original })).toBe(message);
+  });
+
+  it("gives another message for a different fork, kind, owner and operator set of the same size", () => {
+    const resign = inputOf(caseById("resign-hoodi-4-single-0"));
+    const resignMessage = caseById("resign-hoodi-4-single-0").message;
+    const contract = inputOf(caseById("resign-contract-hoodi-4-single-3"));
+    expect(msg({ ...contract, nonce: 0n })).not.toBe(resignMessage);
+    const asReshare = {
+      ...resign,
+      kind: "reshare" as const,
+      newOperators: [58, 63, 71, 86].map(operatorRecord),
+    };
+    expect(msg(asReshare)).not.toBe(resignMessage);
+    // the fork follows the validator key at the start of the request
+    const request = dkg.buildCeremonyRequest(resign);
+    const bytes = dkg.ceremonyMessageBytes(request)[0];
+    const validator = resign.validators[0].publicKey.slice(2);
+    expect(
+      Buffer.from(bytes).indexOf(Buffer.from(`${validator}10000910`, "hex")),
+    ).toBeGreaterThan(0);
+  });
+});
+
+describe("ceremony proofs", () => {
+  it("accepts every validator's proofs signed by its operators in ID order", async () => {
+    for (const id of [
+      "resign-hoodi-13-single-65536",
+      "reshare-hoodi-10-13-bulk-65534",
+      "resign-contract-stage-7-bulk-65535",
+    ]) {
+      const request = dkg.buildCeremonyRequest(inputOf(caseById(id)));
+      await expect(dkg.verifyCeremonyProofs(request)).resolves.toEqual({
+        ok: true,
+      });
+    }
+  });
+
+  it("refuses proofs in another order, from another operator or changed after signing, naming the first", async () => {
+    const input = inputOf(caseById("resign-hoodi-4-bulk-65534"));
+    const swap = {
+      ...input,
+      validators: input.validators.map((v, i) =>
+        i === 1
+          ? {
+              ...v,
+              proofs: [v.proofs[0], v.proofs[2], v.proofs[1], v.proofs[3]],
+            }
+          : v,
+      ),
+    };
+    await expect(
+      dkg.verifyCeremonyProofs(dkg.buildCeremonyRequest(swap)),
+    ).resolves.toEqual({ ok: false, validator: 1, operator: 37 });
+    const fromOther = structuredClone(input);
+    fromOther.validators[2].proofs[3] = proofsOf("eoa", 2, [58])[0];
+    await expect(
+      dkg.verifyCeremonyProofs(dkg.buildCeremonyRequest(fromOther)),
+    ).resolves.toEqual({ ok: false, validator: 2, operator: 42 });
+    const changed = structuredClone(input);
+    const share = changed.validators[0].proofs[0].proof.encrypted_share;
+    changed.validators[0].proofs[0].proof.encrypted_share =
+      (share.startsWith("00") ? "01" : "00") + share.slice(2);
+    await expect(
+      dkg.verifyCeremonyProofs(dkg.buildCeremonyRequest(changed)),
+    ).resolves.toEqual({ ok: false, validator: 0, operator: 11 });
+    const wrongKey = {
+      ...input,
+      operators: input.operators.map((o, i) =>
+        i === 0 ? { ...o, public_key: OPERATOR_KEYS[136] } : o,
+      ),
+    };
+    await expect(
+      dkg.verifyCeremonyProofs(dkg.buildCeremonyRequest(wrongKey)),
+    ).resolves.toEqual({ ok: false, validator: 0, operator: 11 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The signature
+// ---------------------------------------------------------------------------
+
+describe("owner signature", () => {
+  const c = caseById("resign-hoodi-4-single-0");
+  const message = c.message;
+  const eoaChain = {
+    getCode: async () => "0x" as Hex,
+    isValidSignature: async () => {
+      throw new Error("not a contract");
+    },
+  };
+  const contractChain = (accept: (hash: Hex, sig: Hex) => boolean) => ({
+    getCode: async () => "0x6080" as Hex,
+    isValidSignature: async (hash: Hex, sig: Hex) =>
+      (accept(hash, sig) ? "0x1626ba7e" : "0xffffffff") as Hex,
+  });
+
+  it("accepts the owner's own signature of exactly this message", async () => {
+    const signature = await ownerAccount.signMessage({ message });
+    await expect(
+      dkg.checkCeremonySignature(
+        { message, owner: OWNER, signature },
+        eoaChain,
+      ),
+    ).resolves.toEqual({ ok: true, signer: "eoa" });
+  });
+
+  it("refuses a signature by another account, for another message, or malformed", async () => {
+    const other = await otherAccount.signMessage({ message });
+    await expect(
+      dkg.checkCeremonySignature(
+        { message, owner: OWNER, signature: other },
+        eoaChain,
+      ),
+    ).resolves.toEqual({ ok: false, reason: "wrong-signer" });
+    const otherMessage = await ownerAccount.signMessage({
+      message: caseById("resign-stage-4-single-0").message,
+    });
+    await expect(
+      dkg.checkCeremonySignature(
+        { message, owner: OWNER, signature: otherMessage },
+        eoaChain,
+      ),
+    ).resolves.toEqual({ ok: false, reason: "wrong-signer" });
+    for (const signature of [
+      "",
+      "0x",
+      "0x1234",
+      `0x${"zz".repeat(65)}`,
+      "abcd".repeat(33),
+      `0x${"00".repeat(64)}`,
+    ]) {
+      await expect(
+        dkg.checkCeremonySignature(
+          { message, owner: OWNER, signature: signature as Hex },
+          eoaChain,
+        ),
+      ).resolves.toEqual({ ok: false, reason: "malformed" });
+    }
+  });
+
+  it("asks a contract wallet whether it accepts the signature for the message's EIP-191 hash", async () => {
+    const signature = await walletSigner.signMessage({ message });
+    const seen: [Hex, Hex][] = [];
+    const chain = contractChain((hash, sig) => {
+      seen.push([hash, sig]);
+      return sig === signature;
+    });
+    await expect(
+      dkg.checkCeremonySignature(
+        { message, owner: CONTRACT_WALLET, signature },
+        chain,
+      ),
+    ).resolves.toEqual({ ok: true, signer: "contract" });
+    expect(seen).toEqual([[hashMessage(message), signature]]);
+    await expect(
+      dkg.checkCeremonySignature(
+        {
+          message,
+          owner: CONTRACT_WALLET,
+          signature: await otherAccount.signMessage({ message }),
+        },
+        chain,
+      ),
+    ).resolves.toEqual({ ok: false, reason: "wrong-signer" });
+    // a multisig signature may be longer than one ECDSA signature
+    const long = `${signature}${signature.slice(2)}` as Hex;
+    const longChain = contractChain((_, sig) => sig === long);
+    await expect(
+      dkg.checkCeremonySignature(
+        { message, owner: CONTRACT_WALLET, signature: long },
+        longChain,
+      ),
+    ).resolves.toEqual({ ok: true, signer: "contract" });
+  });
+
+  it("holds when the chain cannot tell which kind of owner it is or what the contract answers", async () => {
+    const signature = await walletSigner.signMessage({ message });
+    const down = {
+      getCode: async () => {
+        throw new Error("down");
+      },
+      isValidSignature: async () => "0x1626ba7e" as Hex,
+    };
+    await expect(
+      dkg.checkCeremonySignature(
+        { message, owner: CONTRACT_WALLET, signature },
+        down,
+      ),
+    ).resolves.toEqual({ ok: false, reason: "unavailable" });
+    const callDown = {
+      getCode: async () => "0x6080" as Hex,
+      isValidSignature: async () => {
+        throw new Error("down");
+      },
+    };
+    await expect(
+      dkg.checkCeremonySignature(
+        { message, owner: CONTRACT_WALLET, signature },
+        callDown,
+      ),
+    ).resolves.toEqual({ ok: false, reason: "unavailable" });
+    const garbled = {
+      getCode: async () => "0x6080" as Hex,
+      isValidSignature: async () => "0x1626ba7e00" as Hex,
+    };
+    await expect(
+      dkg.checkCeremonySignature(
+        { message, owner: CONTRACT_WALLET, signature },
+        garbled,
+      ),
+    ).resolves.toEqual({ ok: false, reason: "wrong-signer" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The command
+// ---------------------------------------------------------------------------
+
+describe("ceremony command", () => {
+  const signedFor = async (id: string) => {
+    const c = caseById(id);
+    const request = dkg.buildCeremonyRequest(inputOf(c));
+    const message = dkg.ceremonySigningMessage(request);
+    const account = c.ownerKind === "eoa" ? ownerAccount : walletSigner;
+    return {
+      c,
+      request,
+      message,
+      signature: await account.signMessage({ message }),
+    };
+  };
+  const words = (command: string) => command.split(" && ")[1];
+  const info = (ids: number[], os: OsName) => {
+    const json = JSON.stringify(
+      [...ids]
+        .sort((a, b) => a - b)
+        .map((id) => ({
+          id,
+          public_key: OPERATOR_KEYS[id],
+          ip: `https://dkg-${id}.example:3030`,
+        })),
+    );
+    return os === "windows" ? `"${json.replace(/"/g, '\\"')}"` : `'${json}'`;
+  };
+
+  it("runs the pinned image with the signed network, owner, first nonce, operators and signature on each system", async () => {
+    for (const id of [
+      "resign-hoodi-4-single-0",
+      "resign-stage-13-bulk-65535",
+      "resign-hoodi-4-single-9-compounding",
+      "reshare-stage-4-7-bulk-65535-compounding",
+      "reshare-hoodi-4-7-single-0",
+      "reshare-stage-4-13-single-65537",
+      "resign-hoodi-4-single-max-uint64",
+      "resign-contract-hoodi-4-single-3",
+    ]) {
+      const signed = await signedFor(id);
+      const { c } = signed;
+      for (const os of SYSTEMS) {
+        const command = commandFor(signed, os);
+        const mount = os === "windows" ? "%cd%" : '"$(pwd)"';
+        const all = [...new Set([...c.oldIds, ...(c.newIds ?? [])])];
+        expect(command).toBe(
+          [
+            `docker pull ${DKG_POP_IMAGE} && docker run --rm -v ${mount}:/ssv-dkg/data -it "${DKG_POP_IMAGE}" ${c.kind}`,
+            `--operatorIDs ${[...c.oldIds].sort((a, b) => a - b).join(",")}`,
+            ...(c.newIds
+              ? [
+                  `--newOperatorIDs ${[...c.newIds].sort((a, b) => a - b).join(",")}`,
+                ]
+              : []),
+            `--withdrawAddress ${getAddress(c.withdrawal)}`,
+            `--owner ${getAddress(c.owner)}`,
+            `--nonce ${c.nonce}`,
+            `--network ${c.network}`,
+            ...(c.compounding ? ["--compounding"] : []),
+            `--proofsFilePath ./data/proofs.json`,
+            `--operatorsInfo ${info(all, os)}`,
+            `--signatures ${signed.signature.slice(2)}`,
+            "--outputPath ./data --logLevel info --logFormat json --logLevelFormat capitalColor --logFilePath ./data/debug.log --tlsInsecure",
+          ].join(" "),
+        );
+      }
+    }
+  });
+
+  it("never names the other deployment, today's image or a rounded nonce", async () => {
+    const signed = await signedFor("resign-stage-4-bulk-above-safe");
+    const command = commandFor(signed, "linux");
+    expect(command).toContain("--nonce 9007199254740993 ");
+    expect(command).toContain("--network hoodi-stage ");
+    expect(words(command)).not.toMatch(/--network hoodi /);
+    expect(command).not.toContain("v3.1.1");
+  });
+
+  it("refuses to build a command without a well-formed signature or with an unusable endpoint", async () => {
+    const signed = await signedFor("resign-hoodi-4-single-0");
+    for (const signature of ["", "0x", "0x12", `0x${"zz".repeat(65)}`]) {
+      expect(
+        refusal(() =>
+          commandFor({ ...signed, signature: signature as Hex }, "mac"),
+        ),
+      ).toBe("signature");
+    }
+    for (const dkg_address of [
+      "",
+      "http://dkg.example:3030",
+      "https://dkg.example:3030/'; rm -rf /",
+      undefined,
+    ]) {
+      const request = dkg.buildCeremonyRequest({
+        ...inputOf(signed.c),
+        operators: inputOf(signed.c).operators.map((o, i) =>
+          i === 2 ? { ...o, dkg_address } : o,
+        ),
+      });
+      expect(refusal(() => commandFor({ ...signed, request }, "mac"))).toBe(
+        "operator-address",
+      );
+    }
+    // the command must be the request that was signed
+    const other = dkg.buildCeremonyRequest({ ...inputOf(signed.c), nonce: 1n });
+    expect(
+      refusal(() => commandFor({ ...signed, request: other }, "mac")),
+    ).toBe("message");
+    // it runs only the image of a reviewed proof release
+    for (const dkgVersion of [
+      "",
+      "3.1.1",
+      "4.0.0",
+      "4.0.0-hoodi.1",
+      `v${DKG_POP_VERSION}`,
+    ]) {
+      expect(
+        refusal(() => dkg.ceremonyCommandFor({ ...signed, dkgVersion }, "mac")),
+        dkgVersion,
+      ).toBe("dkg-version");
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The signing step: empty → prepared → awaiting signature → signed command
+// ---------------------------------------------------------------------------
+
+type Inputs = {
+  contextKey: string | null;
+  owner: string;
+  withdrawal: string;
+  operators: number[];
+  newOperators: number[];
+  proofs: string;
+};
+const INPUTS: Inputs = {
+  contextKey: "hoodi|560048|registry|views|api|owner|pop",
+  owner: OWNER,
+  withdrawal: "0x4444444444444444444444444444444444444444",
+  operators: [11, 25, 37, 42],
+  newOperators: [],
+  proofs: "proofs-1",
+};
+const keyOf = (i: Inputs) => dkg.ceremonyInputsKey(i) as string;
+
+/** Field changes after signing (each one invalidates), and their restore. */
+const CHANGES: Record<string, (i: Inputs) => Inputs> = {
+  deployment: (i) => ({
+    ...i,
+    contextKey: "hoodi-stage|560048|registry2|views2|api2|owner|pop",
+  }),
+  mode: (i) => ({
+    ...i,
+    contextKey: (i.contextKey ?? "none").replace("|pop", "|hold"),
+  }),
+  owner: (i) => ({
+    ...i,
+    owner: otherAccount.address,
+    contextKey: (i.contextKey ?? "none").replace("|owner|", "|other|"),
+  }),
+  disconnect: (i) => ({ ...i, contextKey: null }),
+  withdrawal: (i) => ({
+    ...i,
+    withdrawal: "0x5555555555555555555555555555555555555555",
+  }),
+  operators: (i) => ({ ...i, operators: [11, 25, 37, 58] }),
+  newOperators: (i) => ({ ...i, newOperators: [58, 63, 71, 86] }),
+  proofs: (i) => ({ ...i, proofs: "proofs-2" }),
+};
+
+type Model = {
+  current: string | null;
+  step: "empty" | "prepared" | "awaiting" | "signed";
+  id: number | null;
+  inputs: string | null;
+  nextId: number;
+};
+type Event =
+  | { type: "inputs"; inputs: string | null }
+  | { type: "prepare"; inputs: string | null }
+  | { type: "request"; id: "current" | "stale" }
+  | { type: "signature"; id: "current" | "stale" }
+  | { type: "failed"; id: "current" | "stale" }
+  | { type: "reset" };
+
+/** The transition table, written from the rules (not from the code). */
+const expected = (m: Model, e: Event): Model => {
+  const idOf = (which: "current" | "stale") =>
+    which === "current" ? m.id : (m.id ?? 0) - 1;
+  switch (e.type) {
+    case "inputs":
+      // any change of an input discards what was prepared or signed
+      if (e.inputs === m.current) return m;
+      return { ...m, current: e.inputs, step: "empty", id: null, inputs: null };
+    case "prepare":
+      // only for the inputs shown now, and never over a signed command
+      if (e.inputs !== m.current || m.current === null) return m;
+      if (m.step === "signed") return m;
+      return {
+        ...m,
+        step: "prepared",
+        id: m.nextId,
+        inputs: e.inputs,
+        nextId: m.nextId + 1,
+      };
+    case "request":
+      if (m.step !== "prepared" || idOf(e.id) !== m.id) return m;
+      return { ...m, step: "awaiting" };
+    case "signature":
+      // a completion counts only for the request still prepared or awaited
+      if (
+        (m.step !== "prepared" && m.step !== "awaiting") ||
+        idOf(e.id) !== m.id
+      )
+        return m;
+      if (m.inputs !== m.current) return m;
+      return { ...m, step: "signed" };
+    case "failed":
+      if (m.step !== "awaiting" || idOf(e.id) !== m.id) return m;
+      return { ...m, step: "prepared" };
+    case "reset":
+      return { ...m, step: "empty", id: null, inputs: null };
+  }
+};
+
+describe("signing step", () => {
+  const request = () =>
+    dkg.buildCeremonyRequest(inputOf(caseById("resign-hoodi-4-single-0")));
+  const apply = (
+    state: ReturnType<DkgModule["initialCeremonyState"]>,
+    e: Event,
+  ) => {
+    const step = state.step;
+    const id = "id" in step ? step.id : 0;
+    const idOf = (which: "current" | "stale") =>
+      which === "current" ? id : id - 1;
+    switch (e.type) {
+      case "inputs":
+        return dkg.ceremonyReducer(state, { type: "inputs", inputs: e.inputs });
+      case "prepare": {
+        const r = request();
+        return dkg.ceremonyReducer(state, {
+          type: "prepare",
+          inputs: e.inputs as string,
+          contextKey: "ctx",
+          request: r,
+          message: dkg.ceremonySigningMessage(r),
+        });
+      }
+      case "request":
+        return dkg.ceremonyReducer(state, { type: "request", id: idOf(e.id) });
+      case "signature":
+        return dkg.ceremonyReducer(state, {
+          type: "signature",
+          id: idOf(e.id),
+          signature: `0x${"11".repeat(65)}`,
+        });
+      case "failed":
+        return dkg.ceremonyReducer(state, { type: "failed", id: idOf(e.id) });
+      case "reset":
+        return dkg.ceremonyReducer(state, { type: "reset" });
+    }
+  };
+  const observe = (s: ReturnType<DkgModule["initialCeremonyState"]>) => ({
+    current: s.inputs,
+    step: s.step.status,
+    id: "id" in s.step ? s.step.id : null,
+    inputs: "inputs" in s.step ? s.step.inputs : null,
+    nextId: s.nextId,
+  });
+  const invariants = (s: ReturnType<DkgModule["initialCeremonyState"]>) => {
+    // nothing prepared or signed outlives a change of the inputs
+    if (s.step.status !== "empty") {
+      expect(s.step.inputs).toBe(s.inputs);
+      expect(s.inputs).not.toBeNull();
+    }
+    if (s.step.status === "signed")
+      expect(s.step.signature).toMatch(/^0x[0-9a-f]+$/);
+  };
+
+  it("gives a different inputs key for every field and the same key for the same inputs", () => {
+    const k = keyOf(INPUTS);
+    expect(keyOf({ ...INPUTS })).toBe(k);
+    const keys = new Set([k]);
+    for (const [name, change] of Object.entries(CHANGES)) {
+      const changed = keyOf(change(INPUTS));
+      expect(changed, name).not.toBe(k);
+      keys.add(changed);
+    }
+    expect(keys.size).toBe(Object.keys(CHANGES).length + 1);
+  });
+
+  it("matches the transition table for every state and event pair", () => {
+    const k = keyOf(INPUTS);
+    const starts: Event[][] = [
+      [],
+      [{ type: "prepare", inputs: k }],
+      [
+        { type: "prepare", inputs: k },
+        { type: "request", id: "current" },
+      ],
+      [
+        { type: "prepare", inputs: k },
+        { type: "request", id: "current" },
+        { type: "signature", id: "current" },
+      ],
+    ];
+    const events: Event[] = [
+      { type: "inputs", inputs: k },
+      ...Object.values(CHANGES).map((c) => ({
+        type: "inputs" as const,
+        inputs: keyOf(c(INPUTS)),
+      })),
+      { type: "prepare", inputs: k },
+      { type: "prepare", inputs: keyOf(CHANGES.proofs(INPUTS)) },
+      { type: "request", id: "current" },
+      { type: "request", id: "stale" },
+      { type: "signature", id: "current" },
+      { type: "signature", id: "stale" },
+      { type: "failed", id: "current" },
+      { type: "failed", id: "stale" },
+      { type: "reset" },
+    ];
+    let pairs = 0;
+    for (const start of starts) {
+      for (const e of events) {
+        let s = dkg.initialCeremonyState(k);
+        let m: Model = {
+          current: k,
+          step: "empty",
+          id: null,
+          inputs: null,
+          nextId: 1,
+        };
+        for (const p of [...start, e]) {
+          s = apply(s, p);
+          m = expected(m, p);
+          expect(observe(s)).toEqual(m);
+          invariants(s);
+        }
+        pairs += 1;
+      }
+    }
+    expect(pairs).toBe(starts.length * events.length);
+  });
+
+  it("matches the transition table after every step of 32 seeded traces per target, and no signature survives a change", () => {
+    const targets = [
+      "resign hoodi",
+      "resign hoodi-stage",
+      "reshare hoodi",
+      "reshare hoodi-stage",
+    ];
+    const seeds: number[] = [];
+    targets.forEach((target, index) => {
+      for (let trace = 0; trace < 32; trace += 1) {
+        const seed = SEED + index * 1000 + trace;
+        seeds.push(seed);
+        const random = prng(seed);
+        let start: Inputs = {
+          ...INPUTS,
+          newOperators: target.startsWith("reshare")
+            ? [58, 63, 71, 86, 94, 103, 117]
+            : [],
+        };
+        if (target.endsWith("stage")) start = CHANGES.deployment(start);
+        let inputs = start;
+        let s = dkg.initialCeremonyState(keyOf(inputs));
+        let m: Model = {
+          current: keyOf(inputs),
+          step: "empty",
+          id: null,
+          inputs: null,
+          nextId: 1,
+        };
+        let signedFor: string | null = null;
+        const length = 1 + Math.floor(random() * 12);
+        for (let a = 0; a < length; a += 1) {
+          const r = random();
+          let e: Event;
+          if (r < 0.25) {
+            const names = Object.keys(CHANGES);
+            const name = names[Math.floor(random() * names.length)];
+            // a change, or the restore of every change made so far
+            inputs = random() < 0.6 ? CHANGES[name](inputs) : start;
+            e = { type: "inputs", inputs: keyOf(inputs) };
+          } else if (r < 0.45) e = { type: "prepare", inputs: keyOf(inputs) };
+          else if (r < 0.6)
+            e = { type: "request", id: random() < 0.8 ? "current" : "stale" };
+          else if (r < 0.8)
+            e = { type: "signature", id: random() < 0.8 ? "current" : "stale" };
+          else if (r < 0.9)
+            e = { type: "failed", id: random() < 0.7 ? "current" : "stale" };
+          else e = { type: "reset" };
+          const before = observe(s);
+          s = apply(s, e);
+          m = expected(m, e);
+          expect(observe(s), `seed ${seed} step ${a}`).toEqual(m);
+          invariants(s);
+          if (s.step.status === "signed") {
+            if (before.step !== "signed") signedFor = s.step.inputs;
+            expect(s.step.inputs, `seed ${seed}`).toBe(signedFor);
+            expect(s.inputs, `seed ${seed}`).toBe(signedFor);
+          } else signedFor = null;
+        }
+      }
+    });
+    expect(seeds.length).toBe(128);
+  });
+
+  it("needs a fresh signature after a field is changed and restored", () => {
+    const k = keyOf(INPUTS);
+    for (const change of Object.values(CHANGES)) {
+      let s = dkg.initialCeremonyState(k);
+      s = apply(s, { type: "prepare", inputs: k });
+      s = apply(s, { type: "signature", id: "current" });
+      expect(s.step.status).toBe("signed");
+      s = apply(s, { type: "inputs", inputs: keyOf(change(INPUTS)) });
+      expect(s.step.status).toBe("empty");
+      s = apply(s, { type: "inputs", inputs: k });
+      expect(s.step.status).toBe("empty");
+      // a late completion of the earlier request does not bring it back
+      s = apply(s, { type: "signature", id: "current" });
+      expect(s.step.status).toBe("empty");
+      s = apply(s, { type: "prepare", inputs: k });
+      s = apply(s, { type: "signature", id: "current" });
+      expect(s.step.status).toBe("signed");
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Copy and Next: decided on inputs that are still current when they act
+// ---------------------------------------------------------------------------
+
+describe("copy and Next of the signed command", () => {
+  const CONTEXT = "hoodi|ctx|pop";
+  const setup = async () => {
+    const c = caseById("resign-hoodi-10-single-65535");
+    const request = dkg.buildCeremonyRequest(inputOf(c));
+    const message = dkg.ceremonySigningMessage(request);
+    const signature = await ownerAccount.signMessage({ message });
+    const inputs = "inputs-1";
+    let state = dkg.initialCeremonyState(inputs);
+    state = dkg.ceremonyReducer(state, {
+      type: "prepare",
+      inputs,
+      contextKey: CONTEXT,
+      request,
+      message,
+    });
+    const id = (state.step as { id: number }).id;
+    state = dkg.ceremonyReducer(state, { type: "signature", id, signature });
+    const command = commandFor({ request, message, signature }, "mac");
+    return { request, state, id, command, inputs };
+  };
+  const account = (nonce: number, contextKey = CONTEXT) => ({
+    ok: true as const,
+    contextKey,
+    owner: OWNER,
+    nonce,
+    exists: true,
+  });
+
+  it("copies and goes on with exactly the shown command when everything is unchanged and the health reply is current", async () => {
+    const { state, id, command, inputs } = await setup();
+    const health = { passed: true, receivedAt: 1000 };
+    expect(
+      dkg.decideCeremonyStep({
+        effect: "copy",
+        started: { id, command },
+        state,
+        inputsNow: inputs,
+        account: account(65535),
+        health,
+        effectAt: 1500,
+        shownNow: command,
+        copiedNow: null,
+      }),
+    ).toEqual({ action: "go", text: command });
+    expect(
+      dkg.decideCeremonyStep({
+        effect: "next",
+        started: { id, command },
+        state,
+        inputsNow: inputs,
+        account: account(65535),
+        health,
+        effectAt: 1500,
+        shownNow: command,
+        copiedNow: command,
+      }),
+    ).toEqual({ action: "go", text: command });
+  });
+
+  it("holds for each reason, before anything is copied or the page goes on", async () => {
+    const { state, id, command, inputs, request } = await setup();
+    const ok = {
+      effect: "copy" as const,
+      started: { id, command },
+      state,
+      inputsNow: inputs,
+      account: account(65535),
+      health: { passed: true, receivedAt: 1000 },
+      effectAt: 1500,
+      shownNow: command,
+      copiedNow: command,
+    };
+    const hold = (patch: Partial<Record<keyof typeof ok, unknown>>) =>
+      dkg.decideCeremonyStep({ ...ok, ...patch } as never);
+    expect(
+      hold({ account: { ok: false, reason: "unavailable" } as never }),
+    ).toEqual({ action: "hold", reason: "unavailable" });
+    expect(hold({ account: account(65535, "hoodi-stage|ctx|pop") })).toEqual({
+      action: "hold",
+      reason: "context-changed",
+    });
+    expect(hold({ account: account(65536) })).toEqual({
+      action: "hold",
+      reason: "nonce-changed",
+    });
+    expect(hold({ account: account(65534) })).toEqual({
+      action: "hold",
+      reason: "nonce-changed",
+    });
+    expect(hold({ inputsNow: "inputs-2" })).toEqual({
+      action: "hold",
+      reason: "inputs-changed",
+    });
+    const changed = dkg.ceremonyReducer(state, {
+      type: "inputs",
+      inputs: "inputs-2",
+    });
+    expect(hold({ state: changed, inputsNow: "inputs-2" })).toEqual({
+      action: "hold",
+      reason: "not-signed",
+    });
+    const restored = dkg.ceremonyReducer(changed, { type: "inputs", inputs });
+    expect(hold({ state: restored })).toEqual({
+      action: "hold",
+      reason: "not-signed",
+    });
+    expect(hold({ started: { id: id + 1, command } })).toEqual({
+      action: "hold",
+      reason: "not-signed",
+    });
+    expect(hold({ health: { passed: false, receivedAt: 1000 } })).toEqual({
+      action: "hold",
+      reason: "not-ready",
+    });
+    expect(hold({ health: false })).toEqual({
+      action: "hold",
+      reason: "not-ready",
+    });
+    expect(
+      hold({ effectAt: 1000 + keyshares.FURTHER_CHECK_FRESH_MS + 1 }),
+    ).toEqual({ action: "hold", reason: "aged" });
+    expect(hold({ effectAt: undefined })).toEqual({
+      action: "hold",
+      reason: "aged",
+    });
+    expect(hold({ effectAt: 999 })).toEqual({ action: "hold", reason: "aged" });
+    expect(hold({ shownNow: null })).toEqual({
+      action: "hold",
+      reason: "changed",
+    });
+    expect(
+      hold({ shownNow: command.replace("--nonce 65535", "--nonce 65536") }),
+    ).toEqual({ action: "hold", reason: "changed" });
+    expect(hold({ effect: "next", copiedNow: null })).toEqual({
+      action: "hold",
+      reason: "not-copied",
+    });
+    expect(hold({ effect: "next", copiedNow: `${command} ` })).toEqual({
+      action: "hold",
+      reason: "not-copied",
+    });
+    // a command for another request than the one signed is never given out
+    const other = dkg.buildCeremonyRequest({
+      ...inputOf(caseById("resign-hoodi-10-single-65535")),
+      nonce: 65536n,
+    });
+    expect(
+      refusal(() =>
+        commandFor(
+          {
+            request: other,
+            message: dkg.ceremonySigningMessage(request),
+            signature: (state.step as { signature: Hex }).signature,
+          },
+          "mac",
+        ),
+      ),
+    ).toBe("message");
+    expect(hold({ effectAt: 1000 + keyshares.FURTHER_CHECK_FRESH_MS })).toEqual(
+      { action: "go", text: command },
+    );
+  });
+
+  it("holds on every seeded combination where any input is not current, and goes only when all are", async () => {
+    const { state, id, command, inputs } = await setup();
+    const random = prng(SEED);
+    let goes = 0;
+    for (let i = 0; i < 400; i += 1) {
+      const pick = <T>(xs: T[]) => xs[Math.floor(random() * xs.length)];
+      const a = pick([
+        account(65535),
+        account(65536),
+        account(65535, "other"),
+        { ok: false, reason: "unavailable" } as never,
+      ]);
+      const inputsNow = pick([inputs, "inputs-2"]);
+      const receivedAt = pick([1000, Number.NaN]);
+      const passed = pick([true, false]);
+      const effectAt = pick([
+        1500,
+        1000 + keyshares.FURTHER_CHECK_FRESH_MS + 5,
+        undefined,
+      ]);
+      const shownNow = pick([command, null]);
+      const effect = pick(["copy", "next"] as const);
+      const copiedNow = pick([command, null]);
+      const d = dkg.decideCeremonyStep({
+        effect,
+        started: { id, command },
+        state,
+        inputsNow,
+        account: a,
+        health: { passed, receivedAt },
+        effectAt,
+        shownNow,
+        copiedNow,
+      });
+      const allCurrent =
+        a === undefined
+          ? false
+          : (a as { ok: boolean }).ok &&
+            (a as { nonce: number }).nonce === 65535 &&
+            (a as { contextKey: string }).contextKey === CONTEXT &&
+            inputsNow === inputs &&
+            passed &&
+            receivedAt === 1000 &&
+            effectAt === 1500 &&
+            shownNow === command &&
+            (effect === "copy" || copiedNow === command);
+      expect(d.action, `seed ${SEED} combination ${i}`).toBe(
+        allCurrent ? "go" : "hold",
+      );
+      if (d.action === "go") goes += 1;
+    }
+    expect(goes).toBeGreaterThan(0);
+  });
+});
+
+describe("signing mode for the registration context", () => {
+  const ctx = (mode: "legacy" | "hold" | "pop", deployment = "hoodi") => ({
+    ok: true as const,
+    context: { key: `${deployment}|${mode}`, deployment, mode },
+  });
+
+  it("signs with proofs only on an active proof deployment, never during the hold, and today's way otherwise", () => {
+    expect(dkg.ceremonyKindFor(ctx("pop") as never)).toBe("pop");
+    expect(dkg.ceremonyKindFor(ctx("pop", "hoodi-stage") as never)).toBe("pop");
+    expect(dkg.ceremonyKindFor(ctx("hold") as never)).toBe("hold");
+    expect(dkg.ceremonyKindFor(ctx("legacy") as never)).toBe("legacy");
+    expect(dkg.ceremonyKindFor(ctx("legacy", "mainnet") as never)).toBe(
+      "legacy",
+    );
+    expect(dkg.ceremonyKindFor(ctx("pop", "mainnet") as never)).toBe("legacy");
+    for (const reason of [
+      "disconnected",
+      "wrong-chain",
+      "registry-mismatch",
+      "stalled-head",
+      "context-changed",
+    ]) {
+      expect(dkg.ceremonyKindFor({ ok: false, reason } as never)).toBeNull();
+    }
+  });
+});
+
+/** Deterministic PRNG (mulberry32), so failures name a reproducible seed. */
+function prng(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const SEED = 560048;
+
+// ---------------------------------------------------------------------------
+// A contract owner's signature that is not one 65-byte signature
+// ---------------------------------------------------------------------------
+//
+// EIP-1271 leaves the signature's form to the wallet contract: a multisig may
+// aggregate several owners or use another scheme. The ceremony tool reads the
+// owner's signature from its flag as plain hex (no 0x prefix, an even number
+// of digits in either case, not empty), passes a contract owner's signature
+// unchanged to the wallet's isValidSignature, and refuses a signed request
+// whose signature is longer than 2048 bytes; an account's own signature is
+// one 65-byte signature. The stand-in wallet below approves, besides its
+// signer's 65-byte signature, a signature of any other length whose byte i is
+// byte (i mod 32) of the message hash XOR 0x5a, so each signature is bound to
+// one message.
+
+const SIGNATURE_MAX_BYTES = 2048;
+const anyLengthSignature = (message: string, length: number) => {
+  const hash = toBytes(hashMessage(message));
+  let hex = "";
+  for (let i = 0; i < length; i += 1)
+    hex += (hash[i % 32] ^ 0x5a).toString(16).padStart(2, "0");
+  return `0x${hex}` as Hex;
+};
+const anyLengthWallet = (signer: Address) => {
+  const asked: Hex[] = [];
+  return {
+    asked,
+    chain: {
+      getCode: async () => "0x6080" as Hex,
+      isValidSignature: async (hash: Hex, signature: Hex) => {
+        asked.push(signature);
+        const bytes = toBytes(signature);
+        let ok = false;
+        if (bytes.length === 65) {
+          const { recoverAddress } = await import("viem");
+          ok = await recoverAddress({ hash, signature })
+            .then((a) => a === signer)
+            .catch(() => false);
+        } else if (bytes.length > 0) {
+          const h = toBytes(hash);
+          ok = bytes.every((b, i) => b === (h[i % 32] ^ 0x5a));
+        }
+        return (ok ? "0x1626ba7e" : "0xffffffff") as Hex;
+      },
+    },
+  };
+};
+
+describe("a contract owner's signature of another length", () => {
+  const signedContract = async () => {
+    const c = caseById("resign-contract-hoodi-4-single-3");
+    const request = dkg.buildCeremonyRequest(inputOf(c));
+    const message = dkg.ceremonySigningMessage(request);
+    return { c, request, message };
+  };
+
+  it("accepts 1 to 2048 bytes the wallet contract approves and gives the tool exactly those bytes", async () => {
+    const { request, message } = await signedContract();
+    const full = await walletSigner.signMessage({ message });
+    for (const length of [1, 2, 64, 66, 130, 200, SIGNATURE_MAX_BYTES]) {
+      const signature = anyLengthSignature(message, length);
+      const wallet = anyLengthWallet(walletSigner.address);
+      await expect(
+        dkg.checkCeremonySignature(
+          { message, owner: CONTRACT_WALLET, signature },
+          wallet.chain,
+        ),
+        `${length} bytes`,
+      ).resolves.toEqual({ ok: true, signer: "contract" });
+      expect(wallet.asked).toEqual([signature]);
+      // the signed step keeps the signature and whose it is
+      let state = dkg.initialCeremonyState("inputs-1");
+      state = dkg.ceremonyReducer(state, {
+        type: "prepare",
+        inputs: "inputs-1",
+        contextKey: "ctx",
+        request,
+        message,
+      });
+      const id = (state.step as { id: number }).id;
+      state = dkg.ceremonyReducer(state, { type: "request", id });
+      state = dkg.ceremonyReducer(state, {
+        type: "signature",
+        id,
+        signature,
+        signer: "contract",
+      });
+      expect(state.step.status).toBe("signed");
+      expect((state.step as { signature: Hex }).signature).toBe(signature);
+      expect((state.step as { signer?: string }).signer).toBe("contract");
+      for (const os of SYSTEMS) {
+        const reference = commandFor(
+          { request, message, signature: full, signer: "contract" },
+          os,
+        );
+        const command = commandFor(
+          { request, message, signature, signer: "contract" },
+          os,
+        );
+        expect(command, `${length} bytes on ${os}`).toBe(
+          reference.replace(
+            `--signatures ${full.slice(2)} `,
+            `--signatures ${signature.slice(2)} `,
+          ),
+        );
+      }
+    }
+  });
+
+  it("keeps one 65-byte signature for an account owner", async () => {
+    const c = caseById("resign-hoodi-4-single-0");
+    const request = dkg.buildCeremonyRequest(inputOf(c));
+    const message = dkg.ceremonySigningMessage(request);
+    const own = await ownerAccount.signMessage({ message });
+    const eoaChain = {
+      getCode: async () => "0x" as Hex,
+      isValidSignature: async () => {
+        throw new Error("not a contract");
+      },
+    };
+    for (const signature of [
+      anyLengthSignature(message, 2),
+      anyLengthSignature(message, 64),
+      `${own}00` as Hex,
+      own.slice(0, -2) as Hex,
+    ]) {
+      await expect(
+        dkg.checkCeremonySignature(
+          { message, owner: OWNER, signature },
+          eoaChain,
+        ),
+      ).resolves.toEqual({ ok: false, reason: "malformed" });
+      for (const signer of ["eoa", undefined] as const) {
+        expect(
+          refusal(() =>
+            commandFor({ request, message, signature, signer }, "mac"),
+          ),
+        ).toBe("signature");
+      }
+    }
+    expect(
+      commandFor({ request, message, signature: own, signer: "eoa" }, "mac"),
+    ).toContain(`--signatures ${own.slice(2)} `);
+  });
+
+  it("reads the signature forms the tool reads and refuses the ones it refuses", async () => {
+    const two = "abCD";
+    const longest = "ab".repeat(SIGNATURE_MAX_BYTES);
+    for (const [text, read] of [
+      [`0x${two}`, `0x${two}`],
+      [two, `0x${two}`],
+      [`  0x${two}\n`, `0x${two}`],
+      [`0X${two}`, `0x${two}`],
+      ["0x00", "0x00"],
+      [`0x${longest}`, `0x${longest}`],
+      [longest, `0x${longest}`],
+    ] as const) {
+      expect(dkg.parseCeremonySignature(text), JSON.stringify(text)).toBe(read);
+    }
+    for (const text of [
+      "",
+      "   ",
+      "0x",
+      "0X",
+      "0x123",
+      "123",
+      "0xzz",
+      "0x12 34",
+      "0x0x12",
+      "0x12\n0x34",
+      `0x${longest}ab`,
+      `${longest}ab`,
+    ]) {
+      expect(dkg.parseCeremonySignature(text), JSON.stringify(text)).toBeNull();
+    }
+    const { request, message } = await signedContract();
+    for (const signature of ["0x", "0x123", "1234", "0xzz", `0x${longest}ab`]) {
+      const wallet = anyLengthWallet(walletSigner.address);
+      await expect(
+        dkg.checkCeremonySignature(
+          { message, owner: CONTRACT_WALLET, signature: signature as Hex },
+          wallet.chain,
+        ),
+        signature.slice(0, 12),
+      ).resolves.toEqual({ ok: false, reason: "malformed" });
+      expect(wallet.asked).toEqual([]);
+      expect(
+        refusal(() =>
+          commandFor(
+            {
+              request,
+              message,
+              signature: signature as Hex,
+              signer: "contract",
+            },
+            "mac",
+          ),
+        ),
+      ).toBe("signature");
+    }
+  });
+
+  it("binds a contract signature of another length to the request it was made for", async () => {
+    const { c, request, message } = await signedContract();
+    const signature = anyLengthSignature(message, 2);
+    const other = dkg.buildCeremonyRequest({ ...inputOf(c), nonce: 4n });
+    const otherMessage = dkg.ceremonySigningMessage(other);
+    expect(otherMessage).not.toBe(message);
+    await expect(
+      dkg.checkCeremonySignature(
+        { message: otherMessage, owner: CONTRACT_WALLET, signature },
+        anyLengthWallet(walletSigner.address).chain,
+      ),
+    ).resolves.toEqual({ ok: false, reason: "wrong-signer" });
+    expect(
+      refusal(() =>
+        commandFor(
+          { request: other, message, signature, signer: "contract" },
+          "mac",
+        ),
+      ),
+    ).toBe("message");
+    // a change of the inputs discards it with the request
+    let state = dkg.initialCeremonyState("inputs-1");
+    state = dkg.ceremonyReducer(state, {
+      type: "prepare",
+      inputs: "inputs-1",
+      contextKey: "ctx",
+      request,
+      message,
+    });
+    const id = (state.step as { id: number }).id;
+    state = dkg.ceremonyReducer(state, {
+      type: "signature",
+      id,
+      signature,
+      signer: "contract",
+    });
+    state = dkg.ceremonyReducer(state, { type: "inputs", inputs: "inputs-2" });
+    expect(state.step.status).toBe("empty");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A copy whose clipboard write takes effect after its checks
+// ---------------------------------------------------------------------------
+//
+// The browser decides when a clipboard write takes effect. What the copy acts
+// on must still be current when the write has taken effect: the signed
+// request and the inputs it was signed for, the click's account read for the
+// same context and nonce, a passed health reply no older than the further
+// check limit, and the command still shown. Otherwise the copy does not count
+// and the command does not stay on the clipboard.
+
+describe("a copy whose clipboard write takes effect later", () => {
+  const CONTEXT = "hoodi|ctx|pop";
+  const BEFORE = "clipboard before the copy";
+  const HEALTH_AT = 1000;
+  const setup = async () => {
+    const c = caseById("resign-hoodi-10-single-65535");
+    const request = dkg.buildCeremonyRequest(inputOf(c));
+    const message = dkg.ceremonySigningMessage(request);
+    const signature = await ownerAccount.signMessage({ message });
+    let state = dkg.initialCeremonyState("inputs-1");
+    state = dkg.ceremonyReducer(state, {
+      type: "prepare",
+      inputs: "inputs-1",
+      contextKey: CONTEXT,
+      request,
+      message,
+    });
+    const id = (state.step as { id: number }).id;
+    state = dkg.ceremonyReducer(state, { type: "signature", id, signature });
+    const command = commandFor({ request, message, signature }, "mac");
+    return { state, id, command };
+  };
+  const account = {
+    ok: true as const,
+    contextKey: CONTEXT,
+    owner: OWNER,
+    nonce: 65535,
+    exists: true,
+  };
+  type Change = "none" | "inputs" | "reset" | "shown" | "health-failed";
+
+  /**
+   * One copy click: decided when the health reply came (`HEALTH_AT`), with a
+   * clipboard whose write of the command takes `delayMs`, through the
+   * ClipboardItem path (`item`) or the text-only path, while `change`
+   * happens during the write.
+   */
+  const copyOnce = async ({
+    delayMs,
+    item,
+    change = "none",
+    clearRefused = false,
+    itemRefused = false,
+    decideHold = false,
+  }: {
+    delayMs: number;
+    item: boolean;
+    change?: Change;
+    clearRefused?: boolean;
+    itemRefused?: boolean;
+    decideHold?: boolean;
+  }) => {
+    const { state, id, command } = await setup();
+    const clock = { now: HEALTH_AT };
+    const page = {
+      state,
+      inputs: "inputs-1",
+      shown: command as string | null,
+      health: { passed: true, receivedAt: HEALTH_AT },
+    };
+    const during = () => {
+      if (change === "inputs") {
+        page.inputs = "inputs-2";
+        page.state = dkg.ceremonyReducer(page.state, {
+          type: "inputs",
+          inputs: "inputs-2",
+        });
+        page.shown = null;
+      } else if (change === "reset") {
+        page.state = dkg.ceremonyReducer(page.state, { type: "reset" });
+        page.shown = null;
+      } else if (change === "shown") {
+        page.shown = command.replace("--nonce 65535", "--nonce 65536");
+      } else if (change === "health-failed") {
+        page.health = { passed: false, receivedAt: HEALTH_AT };
+      }
+    };
+    const decideAt = (at: number) =>
+      dkg.decideCeremonyStep({
+        effect: "copy",
+        started: { id, command },
+        state: page.state,
+        inputsNow: page.inputs,
+        account,
+        health: page.health,
+        effectAt: at,
+        shownNow: page.shown,
+        copiedNow: null,
+      });
+    const clip = { content: BEFORE, writes: [] as string[] };
+    let delayed = false;
+    const slow = async (text: string) => {
+      // the first write of the command is the slow one; it changes the page meanwhile
+      if (!delayed && text !== "") {
+        delayed = true;
+        during();
+        clock.now += delayMs;
+      }
+      clip.content = text;
+      clip.writes.push(text === "" ? "cleared" : "command");
+    };
+    const clipboard = {
+      writeLater: item
+        ? async (text: Promise<string>) => {
+            const t = await text;
+            if (itemRefused) throw new Error("refused");
+            await slow(t);
+          }
+        : undefined,
+      writeText: async (text: string) => {
+        if (text === "" && clearRefused) throw new Error("refused");
+        await slow(text);
+      },
+    };
+    const decided = Promise.resolve(
+      decideHold
+        ? ({ action: "hold", reason: "not-ready" } as const)
+        : decideAt(clock.now),
+    );
+    const outcome = await dkg.copyCeremonyCommand({
+      decided,
+      clipboard,
+      atEffect: () => decideAt(clock.now),
+    });
+    return { outcome, clip, command, clock };
+  };
+
+  it("copies when the write takes effect while every check is still current", async () => {
+    for (const item of [true, false]) {
+      for (const delayMs of [0, 2000, keyshares.FURTHER_CHECK_FRESH_MS]) {
+        const { outcome, clip, command } = await copyOnce({ delayMs, item });
+        expect(outcome, `${item ? "item" : "text"} ${delayMs} ms`).toEqual({
+          status: "copied",
+        });
+        expect(clip.content).toBe(command);
+      }
+    }
+  });
+
+  it("does not leave the command copied when the write takes effect after the health reply aged, on either path", async () => {
+    for (const item of [true, false]) {
+      const { outcome, clip } = await copyOnce({
+        delayMs: keyshares.FURTHER_CHECK_FRESH_MS + 1000,
+        item,
+      });
+      expect(outcome, item ? "item" : "text").toEqual({
+        status: "withdrawn",
+        decision: { action: "hold", reason: "aged" },
+      });
+      expect(clip.content).toBe("");
+      expect(clip.writes).toEqual(["command", "cleared"]);
+    }
+    // nothing counts as copied, so Next holds
+    const { state, id, command } = await setup();
+    expect(
+      dkg.decideCeremonyStep({
+        effect: "next",
+        started: { id, command },
+        state,
+        inputsNow: "inputs-1",
+        account,
+        health: { passed: true, receivedAt: HEALTH_AT },
+        effectAt: HEALTH_AT + 10,
+        shownNow: command,
+        copiedNow: null,
+      }),
+    ).toEqual({ action: "hold", reason: "not-copied" });
+  });
+
+  it("decides again when the write takes effect, for every input of the copy", async () => {
+    for (const [change, reason] of [
+      ["inputs", "not-signed"],
+      ["reset", "not-signed"],
+      ["shown", "changed"],
+      ["health-failed", "not-ready"],
+    ] as const) {
+      for (const item of [true, false]) {
+        const { outcome, clip } = await copyOnce({
+          delayMs: 50,
+          item,
+          change,
+        });
+        expect(outcome, `${change} ${item ? "item" : "text"}`).toEqual({
+          status: "withdrawn",
+          decision: { action: "hold", reason },
+        });
+        expect(clip.content).toBe("");
+      }
+    }
+  });
+
+  it("never reports a copy when the browser refuses to clear a write that came too late", async () => {
+    for (const item of [true, false]) {
+      const { outcome, clip, command } = await copyOnce({
+        delayMs: keyshares.FURTHER_CHECK_FRESH_MS + 1000,
+        item,
+        clearRefused: true,
+      });
+      expect(outcome).toEqual({
+        status: "stuck",
+        decision: { action: "hold", reason: "aged" },
+      });
+      expect(clip.content).toBe(command);
+    }
+  });
+
+  it("writes nothing for a held click, and tells a refused write apart", async () => {
+    for (const item of [true, false]) {
+      const { outcome, clip } = await copyOnce({
+        delayMs: 0,
+        item,
+        decideHold: true,
+      });
+      expect(outcome).toEqual({
+        status: "held",
+        decision: { action: "hold", reason: "not-ready" },
+      });
+      expect(clip.content).toBe(BEFORE);
+      expect(clip.writes).toEqual([]);
+    }
+    // a browser that refuses the item gets the text, checked the same way
+    const { outcome: fallback, clip: written } = await copyOnce({
+      delayMs: 0,
+      item: true,
+      itemRefused: true,
+    });
+    expect(fallback).toEqual({ status: "copied" });
+    expect(written.writes).toEqual(["command"]);
+    const { outcome: fallbackLate, clip: cleared } = await copyOnce({
+      delayMs: keyshares.FURTHER_CHECK_FRESH_MS + 1000,
+      item: true,
+      itemRefused: true,
+    });
+    expect(fallbackLate).toEqual({
+      status: "withdrawn",
+      decision: { action: "hold", reason: "aged" },
+    });
+    expect(cleared.content).toBe("");
+    const { state, id, command } = await setup();
+    const refused = await dkg.copyCeremonyCommand({
+      decided: Promise.resolve({ action: "go", text: command } as const),
+      clipboard: {
+        writeText: async () => {
+          throw new Error("refused");
+        },
+      },
+      atEffect: () =>
+        dkg.decideCeremonyStep({
+          effect: "copy",
+          started: { id, command },
+          state,
+          inputsNow: "inputs-1",
+          account,
+          health: { passed: true, receivedAt: HEALTH_AT },
+          effectAt: HEALTH_AT,
+          shownNow: command,
+          copiedNow: null,
+        }),
+    });
+    expect(refused).toEqual({ status: "refused" });
+    const aged = await dkg.copyCeremonyCommand({
+      decided: Promise.resolve({ action: "go", text: command } as const),
+      clipboard: {
+        writeText: async () => {
+          throw new Error("must not be written");
+        },
+      },
+      atEffect: () => ({ action: "hold", reason: "aged" }) as const,
+    });
+    expect(aged).toEqual({
+      status: "held",
+      decision: { action: "hold", reason: "aged" },
+    });
+  });
+
+  it("on seeded delays and changes during the write, keeps the command only when all is current at the effect", async () => {
+    const random = prng(SEED);
+    let copied = 0;
+    for (let i = 0; i < 160; i += 1) {
+      const pick = <T>(xs: readonly T[]) =>
+        xs[Math.floor(random() * xs.length)];
+      const delayMs = pick([
+        0,
+        1500,
+        keyshares.FURTHER_CHECK_FRESH_MS - 10,
+        keyshares.FURTHER_CHECK_FRESH_MS + 10,
+        11000,
+        30000,
+      ]);
+      const item = pick([true, false]);
+      const change = pick([
+        "none",
+        "none",
+        "inputs",
+        "reset",
+        "shown",
+        "health-failed",
+      ] as const);
+      const { outcome, clip, command } = await copyOnce({
+        delayMs,
+        item,
+        change,
+      });
+      const current =
+        change === "none" && delayMs <= keyshares.FURTHER_CHECK_FRESH_MS;
+      const label = `seed ${SEED} case ${i}: ${delayMs} ms ${item ? "item" : "text"} ${change}`;
+      expect(outcome.status, label).toBe(current ? "copied" : "withdrawn");
+      expect(clip.content === command, label).toBe(current);
+      if (current) copied += 1;
+    }
+    expect(copied).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// What the page tells after a copy, and what it leaves on the clipboard
+// ---------------------------------------------------------------------------
+//
+// The page cannot read the clipboard; it knows what its own writes did. Each
+// outcome of a copy leaves the clipboard in one of four states: as it was
+// before (nothing written), holding the command that was current when the
+// write took effect (copied), empty (a late write cleared at once), or
+// holding a command that was no longer current when it was written and that
+// the browser did not let the page clear (stale). What the page shows must be
+// true for that state:
+// - Copied, and Next, only for a command that is on the clipboard and was
+//   current when it got there;
+// - "nothing was copied" (a hold) or "the browser did not let it be copied"
+//   (a refused write) only while the clipboard holds no stale command;
+// - while it holds one, only the warning that it does and must not be run,
+//   with a way to remove it, and the reason of the hold kept behind it;
+// - a clear the browser allows, made from that warning, removes the stale
+//   command; one it refuses keeps the warning.
+// A newer copy click is in charge of what the page shows, but a write of an
+// older click that changed the clipboard (copied, cleared or left stale) is
+// still applied, so the page never shows Copied for what is no longer there.
+
+describe("what the page tells after a copy, and the clipboard it leaves", () => {
+  const COMMAND = "the signed ceremony command";
+  type Clip = "before" | "current" | "empty" | "stale";
+  type View = { copied: string | null; stale: boolean };
+  type Notice =
+    | { kind: "none" }
+    | { kind: "hold"; decision: { action: "hold"; reason: string } }
+    | { kind: "refused" }
+    | { kind: "stale"; behind: Notice; clearRefused: boolean };
+  const AGED = { action: "hold", reason: "aged" } as const;
+  const NOT_READY = { action: "hold", reason: "not-ready" } as const;
+  const OUTCOMES = [
+    { status: "copied" },
+    { status: "held", decision: NOT_READY },
+    { status: "refused" },
+    { status: "withdrawn", decision: AGED },
+    { status: "stuck", decision: AGED },
+  ] as const;
+  type Outcome = (typeof OUTCOMES)[number];
+
+  /** What each outcome does to the clipboard, from the copy's own rules. */
+  const clipAfter = (clip: Clip, o: Outcome): Clip =>
+    o.status === "copied"
+      ? "current"
+      : o.status === "withdrawn"
+        ? "empty"
+        : o.status === "stuck"
+          ? "stale"
+          : clip;
+
+  /**
+   * What the page must show after the outcome, written from the rules above:
+   * null when the page stays as it is (an older click that wrote nothing,
+   * or an older click's copy while the page shows no stale command).
+   */
+  const expected = (
+    o: Outcome,
+    latest: boolean,
+    before: View,
+  ): { view: View; notice: Notice } | null => {
+    if (o.status === "copied") {
+      if (!latest && !before.stale) return null;
+      return {
+        view: { copied: COMMAND, stale: false },
+        notice: { kind: "none" },
+      };
+    }
+    if (o.status === "withdrawn") {
+      return {
+        view: { copied: null, stale: false },
+        notice: { kind: "hold", decision: o.decision },
+      };
+    }
+    if (o.status === "stuck") {
+      return {
+        view: { copied: null, stale: true },
+        notice: {
+          kind: "stale",
+          behind: { kind: "hold", decision: o.decision },
+          clearRefused: false,
+        },
+      };
+    }
+    if (!latest) return null;
+    const own: Notice =
+      o.status === "held"
+        ? { kind: "hold", decision: o.decision }
+        : { kind: "refused" };
+    return {
+      view: { copied: null, stale: before.stale },
+      notice: before.stale
+        ? { kind: "stale", behind: own, clearRefused: false }
+        : own,
+    };
+  };
+
+  /** No combination the page shows may contradict the clipboard it describes. */
+  const consistent = (
+    view: View,
+    notice: Notice,
+    clip: Clip,
+    label: string,
+  ) => {
+    expect(view.stale, `${label}: stale warning exactly when stale`).toBe(
+      clip === "stale",
+    );
+    expect(notice.kind === "stale", `${label}: warning shown`).toBe(view.stale);
+    if (notice.kind === "stale") {
+      expect(notice.behind.kind, `${label}: one warning`).not.toBe("stale");
+    }
+    if (notice.kind === "hold" || notice.kind === "refused") {
+      expect(
+        clip,
+        `${label}: "nothing was copied" with a stale command`,
+      ).not.toBe("stale");
+    }
+    if (view.copied !== null) {
+      expect(clip, `${label}: Copied`).toBe("current");
+      expect(notice, `${label}: Copied with a notice`).toEqual({
+        kind: "none",
+      });
+    }
+  };
+
+  const START: View = { copied: null, stale: false };
+
+  it("shows for every outcome of the latest or an older click only what is true of the clipboard", () => {
+    const befores: [View, Clip, Notice][] = [
+      [START, "before", { kind: "none" }],
+      [{ copied: COMMAND, stale: false }, "current", { kind: "none" }],
+      [
+        { copied: null, stale: false },
+        "empty",
+        { kind: "hold", decision: AGED },
+      ],
+      [
+        { copied: null, stale: true },
+        "stale",
+        {
+          kind: "stale",
+          behind: { kind: "hold", decision: AGED },
+          clearRefused: false,
+        },
+      ],
+    ];
+    let checked = 0;
+    for (const [before, clipBefore, noticeBefore] of befores) {
+      for (const o of OUTCOMES) {
+        for (const latest of [true, false]) {
+          const label = `${o.status} ${latest ? "latest" : "older"} click after ${clipBefore}`;
+          const got = dkg.ceremonyCopyResult({
+            view: before,
+            outcome: o as never,
+            latest,
+            command: COMMAND,
+          });
+          const want = expected(o, latest, before);
+          expect(got, label).toEqual(want);
+          const shown = got ?? { view: before, notice: noticeBefore };
+          consistent(
+            shown.view as View,
+            shown.notice as Notice,
+            clipAfter(clipBefore, o),
+            label,
+          );
+          checked += 1;
+        }
+      }
+    }
+    expect(checked).toBe(40);
+  });
+
+  it("keeps the warning, never Copied or Next, until the stale command is removed or replaced by a current copy", () => {
+    const stuck = dkg.ceremonyCopyResult({
+      view: START,
+      outcome: { status: "stuck", decision: AGED } as never,
+      latest: true,
+      command: COMMAND,
+    })!;
+    expect(stuck.view).toEqual({ copied: null, stale: true });
+    expect(stuck.notice).toEqual({
+      kind: "stale",
+      behind: { kind: "hold", decision: AGED },
+      clearRefused: false,
+    });
+    // Next holds: nothing counts as copied
+    expect(stuck.view.copied).toBeNull();
+    // a clear the browser refuses keeps the warning, and says it was refused again
+    const refused = dkg.ceremonyClearResult({
+      view: stuck.view,
+      notice: stuck.notice,
+      cleared: false,
+    });
+    expect(refused).toEqual({
+      view: { copied: null, stale: true },
+      notice: {
+        kind: "stale",
+        behind: { kind: "hold", decision: AGED },
+        clearRefused: true,
+      },
+    });
+    // a clear it allows removes it; the reason of the hold is shown again
+    const cleared = dkg.ceremonyClearResult({
+      view: refused.view,
+      notice: refused.notice,
+      cleared: true,
+    });
+    expect(cleared).toEqual({
+      view: { copied: null, stale: false },
+      notice: { kind: "hold", decision: AGED },
+    });
+    // a held or refused copy meanwhile wrote nothing: the warning stays
+    for (const o of [
+      { status: "held", decision: NOT_READY },
+      { status: "refused" },
+    ] as const) {
+      const r = dkg.ceremonyCopyResult({
+        view: stuck.view,
+        outcome: o as never,
+        latest: true,
+        command: COMMAND,
+      })!;
+      expect(r.view, o.status).toEqual({ copied: null, stale: true });
+      expect(r.notice.kind, o.status).toBe("stale");
+    }
+    // a current copy replaces it: Copied, no notice
+    expect(
+      dkg.ceremonyCopyResult({
+        view: stuck.view,
+        outcome: { status: "copied" } as never,
+        latest: true,
+        command: COMMAND,
+      }),
+    ).toEqual({
+      view: { copied: COMMAND, stale: false },
+      notice: { kind: "none" },
+    });
+  });
+
+  it("on seeded sequences of copies, older writes and clears, never contradicts the clipboard", () => {
+    const random = prng(SEED);
+    let staleSeen = 0;
+    let refusedClears = 0;
+    for (let trace = 0; trace < 64; trace += 1) {
+      let view: View = START;
+      let notice: Notice = { kind: "none" };
+      let clip: Clip = "before";
+      const steps = 1 + Math.floor(random() * 12);
+      for (let i = 0; i < steps; i += 1) {
+        const label = `seed ${SEED} trace ${trace} step ${i}`;
+        if (notice.kind === "stale" && random() < 0.4) {
+          const ok = random() < 0.5;
+          const r = dkg.ceremonyClearResult({
+            view,
+            notice: notice as never,
+            cleared: ok,
+          });
+          view = r.view as View;
+          notice = r.notice as Notice;
+          if (ok) clip = "empty";
+          else refusedClears += 1;
+          consistent(
+            view,
+            notice,
+            clip,
+            `${label} clear ${ok ? "allowed" : "refused"}`,
+          );
+          continue;
+        }
+        const o = OUTCOMES[Math.floor(random() * OUTCOMES.length)];
+        const latest = random() < 0.6;
+        const r = dkg.ceremonyCopyResult({
+          view,
+          outcome: o as never,
+          latest,
+          command: COMMAND,
+        });
+        expect(r, `${label} ${o.status}`).toEqual(expected(o, latest, view));
+        if (r) {
+          view = r.view as View;
+          notice = r.notice as Notice;
+        }
+        clip = clipAfter(clip, o);
+        if (view.stale) staleSeen += 1;
+        consistent(
+          view,
+          notice,
+          clip,
+          `${label} ${o.status} ${latest ? "latest" : "older"}`,
+        );
+      }
+    }
+    expect(staleSeen).toBeGreaterThan(0);
+    expect(refusedClears).toBeGreaterThan(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Two copy clicks whose writes overlap
+// ---------------------------------------------------------------------------
+//
+// The owner clicks Copy, and again before the first click's slow write has
+// taken effect. The second write takes effect at once, while everything is
+// current: Copied. The first write then takes effect after the health reply
+// it was checked with has aged: it does not count and is cleared at once,
+// which also removes what the second click copied. The page must then show
+// neither Copied nor Next, and tell why; if the browser refuses the clear,
+// it must warn that the clipboard holds a command that is no longer current.
+
+describe("two copy clicks whose writes overlap", () => {
+  const CONTEXT = "hoodi|ctx|pop";
+  const HEALTH_AT = 1000;
+  const account = {
+    ok: true as const,
+    contextKey: CONTEXT,
+    owner: OWNER,
+    nonce: 65535,
+    exists: true,
+  };
+  const setup = async () => {
+    const c = caseById("resign-hoodi-10-single-65535");
+    const request = dkg.buildCeremonyRequest(inputOf(c));
+    const message = dkg.ceremonySigningMessage(request);
+    const signature = await ownerAccount.signMessage({ message });
+    let state = dkg.initialCeremonyState("inputs-1");
+    state = dkg.ceremonyReducer(state, {
+      type: "prepare",
+      inputs: "inputs-1",
+      contextKey: CONTEXT,
+      request,
+      message,
+    });
+    const id = (state.step as { id: number }).id;
+    state = dkg.ceremonyReducer(state, { type: "signature", id, signature });
+    const command = commandFor({ request, message, signature }, "mac");
+    return { state, id, command };
+  };
+  const deferred = () => {
+    let release: () => void = () => undefined;
+    const done = new Promise<void>((r) => {
+      release = r;
+    });
+    return { done, release };
+  };
+
+  const overlap = async ({
+    item,
+    clearRefused = false,
+  }: {
+    item: boolean;
+    clearRefused?: boolean;
+  }) => {
+    const { state, id, command } = await setup();
+    const clock = { now: HEALTH_AT };
+    const health = { passed: true, receivedAt: HEALTH_AT };
+    const decideAt = (at: number, healthNow: typeof health) =>
+      dkg.decideCeremonyStep({
+        effect: "copy",
+        started: { id, command },
+        state,
+        inputsNow: "inputs-1",
+        account,
+        health: healthNow,
+        effectAt: at,
+        shownNow: command,
+        copiedNow: null,
+      });
+    const clip = { content: "before", writes: [] as string[] };
+    const write = (text: string) => {
+      clip.content = text;
+      clip.writes.push(text === "" ? "cleared" : "command");
+    };
+    // the first click's write of the command waits for `slow`
+    const slow = deferred();
+    const clipboardFor = (wait: Promise<void> | null) => {
+      let first = true;
+      const once = async (text: string) => {
+        if (first && text !== "" && wait) {
+          first = false;
+          await wait;
+        }
+        if (text === "" && clearRefused) throw new Error("refused");
+        write(text);
+      };
+      return {
+        writeLater: item
+          ? async (text: Promise<string>) => once(await text)
+          : undefined,
+        writeText: once,
+      };
+    };
+    let view = { copied: null as string | null, stale: false };
+    let notice: unknown = { kind: "none" };
+    let clicks = 0;
+    const apply = (click: number, outcome: unknown) => {
+      const r = dkg.ceremonyCopyResult({
+        view,
+        outcome: outcome as never,
+        latest: click === clicks,
+        command,
+      });
+      if (r) {
+        view = r.view;
+        notice = r.notice;
+      }
+    };
+    // first click: decided on the health reply received at HEALTH_AT
+    const first = ++clicks;
+    const firstHealth = { ...health };
+    const firstDone = dkg
+      .copyCeremonyCommand({
+        decided: Promise.resolve(decideAt(clock.now, firstHealth)),
+        clipboard: clipboardFor(slow.done),
+        atEffect: () => decideAt(clock.now, firstHealth),
+      })
+      .then((o) => apply(first, o));
+    // second click a second later, on its own fresh reply: copied at once
+    clock.now += 1000;
+    const second = ++clicks;
+    const secondHealth = { passed: true, receivedAt: clock.now };
+    await dkg
+      .copyCeremonyCommand({
+        decided: Promise.resolve(decideAt(clock.now, secondHealth)),
+        clipboard: clipboardFor(null),
+        atEffect: () => decideAt(clock.now, secondHealth),
+      })
+      .then((o) => apply(second, o));
+    const afterSecond = { view: { ...view }, clip: clip.content };
+    // the first write takes effect 11 s after its health reply
+    clock.now = HEALTH_AT + keyshares.FURTHER_CHECK_FRESH_MS + 1000;
+    slow.release();
+    await firstDone;
+    const nextNow = dkg.decideCeremonyStep({
+      effect: "next",
+      started: { id, command },
+      state,
+      inputsNow: "inputs-1",
+      account,
+      health: { passed: true, receivedAt: clock.now },
+      effectAt: clock.now,
+      shownNow: command,
+      copiedNow: view.copied,
+    });
+    return { afterSecond, view, notice, clip, command, nextNow };
+  };
+
+  it("withdraws the newer copy too when the older write lands late, and holds Next with the reason", async () => {
+    for (const item of [true, false]) {
+      const label = item ? "item" : "text";
+      const r = await overlap({ item });
+      // the second click was copied while everything was current
+      expect(r.afterSecond, label).toEqual({
+        view: { copied: r.command, stale: false },
+        clip: r.command,
+      });
+      // the older write landed late and was cleared, with what the newer one copied
+      expect(r.clip.content, label).toBe("");
+      expect(r.clip.writes, label).toEqual(["command", "command", "cleared"]);
+      expect(r.view, label).toEqual({ copied: null, stale: false });
+      expect(r.notice, label).toEqual({
+        kind: "hold",
+        decision: { action: "hold", reason: "aged" },
+      });
+      expect(r.nextNow, label).toEqual({
+        action: "hold",
+        reason: "not-copied",
+      });
+    }
+  });
+
+  it("warns that the clipboard holds a command no longer current when the browser refuses that clear", async () => {
+    for (const item of [true, false]) {
+      const label = item ? "item" : "text";
+      const r = await overlap({ item, clearRefused: true });
+      expect(r.clip.content, label).toBe(r.command);
+      expect(r.view, label).toEqual({ copied: null, stale: true });
+      expect(r.notice, label).toEqual({
+        kind: "stale",
+        behind: { kind: "hold", decision: { action: "hold", reason: "aged" } },
+        clearRefused: false,
+      });
+      expect(r.nextNow, label).toEqual({
+        action: "hold",
+        reason: "not-copied",
+      });
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// A clear asked for from the warning, and the copies around it
+// ---------------------------------------------------------------------------
+//
+// The owner selects Retry on the warning that the clipboard holds a stale
+// command: the page asks the browser to clear the clipboard, and the browser
+// decides when that clear takes effect. A copy whose decision is in while
+// that clear is still pending must not write before it, or the clear would
+// remove the command the copy just wrote. And when the clear takes effect,
+// what it means is judged on what the page shows at that moment, not when
+// it was asked for: a clear the browser allowed leaves the clipboard empty,
+// so a command shown as Copied meanwhile is no longer there; a clear it
+// refused changed nothing, so it warns again only if a stale command is
+// still there.
+
+describe("a clear asked for from the warning, and the copies around it", () => {
+  const COMMAND = "the signed ceremony command";
+  const GO = { action: "go", text: COMMAND } as const;
+  const AGED = { action: "hold", reason: "aged" } as const;
+  const NOT_READY = { action: "hold", reason: "not-ready" } as const;
+  type Clip = "before" | "current" | "empty" | "stale";
+  type View = { copied: string | null; stale: boolean };
+  type Own =
+    | { kind: "none" }
+    | { kind: "hold"; decision: { action: "hold"; reason: string } }
+    | { kind: "refused" }
+    | { kind: "cleared" };
+  type Notice = Own | { kind: "stale"; behind: Own; clearRefused: boolean };
+  const deferred = () => {
+    let release: () => void = () => undefined;
+    const done = new Promise<void>((r) => {
+      release = r;
+    });
+    return { done, release };
+  };
+  const flush = async () => {
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+  };
+
+  it("writes a copy only once a clear asked for before its decision was in has taken effect, on both paths", async () => {
+    for (const item of [true, false]) {
+      const label = item ? "item" : "text";
+      const clip = { content: "stale command", writes: [] as string[] };
+      const clearLands = deferred();
+      const write = (text: string) => {
+        clip.content = text;
+        clip.writes.push(text === "" ? "cleared" : "command");
+      };
+      const clipboard = {
+        writeLater: item
+          ? async (text: Promise<string>) => write(await text)
+          : undefined,
+        writeText: async (text: string) => {
+          if (text === "") await clearLands.done;
+          write(text);
+        },
+      };
+      // the clears the page has asked for; none pending when the copy is clicked
+      let pending: Promise<unknown> = Promise.resolve();
+      const decision = deferred();
+      const copied = dkg.copyCeremonyCommand({
+        decided: decision.done.then(() => GO),
+        clipboard,
+        atEffect: () => GO,
+        before: () => pending,
+      } as never);
+      // the owner selects Retry while the copy's checks are made
+      pending = clipboard.writeText("");
+      decision.release();
+      await flush();
+      expect(clip.writes, `${label}: nothing written before the clear`).toEqual(
+        [],
+      );
+      clearLands.release();
+      const outcome = await copied;
+      expect(outcome, label).toEqual({ status: "copied" });
+      expect(clip.writes, label).toEqual(["cleared", "command"]);
+      expect(clip.content, label).toBe(COMMAND);
+    }
+  });
+
+  it("a held copy writes nothing and does not wait for a pending clear", async () => {
+    const writes: string[] = [];
+    const never = new Promise<void>(() => undefined);
+    const outcome = await dkg.copyCeremonyCommand({
+      decided: Promise.resolve(NOT_READY),
+      clipboard: {
+        writeText: async (t: string) => {
+          writes.push(t);
+        },
+      },
+      atEffect: () => NOT_READY,
+      before: () => never,
+    } as never);
+    expect(outcome).toEqual({ status: "held", decision: NOT_READY });
+    expect(writes).toEqual([]);
+  });
+
+  it("judges a clear on what the page shows when it takes effect", () => {
+    const staleOf = (behind: Own, clearRefused = false): Notice => ({
+      kind: "stale",
+      behind,
+      clearRefused,
+    });
+    const cases: {
+      label: string;
+      view: View;
+      notice: Notice;
+      cleared: boolean;
+      want: { view: View; notice: Notice };
+    }[] = [
+      {
+        label: "allowed after a copy took effect meanwhile",
+        view: { copied: COMMAND, stale: false },
+        notice: { kind: "none" },
+        cleared: true,
+        want: {
+          view: { copied: null, stale: false },
+          notice: { kind: "cleared" },
+        },
+      },
+      {
+        label: "refused after a copy took effect meanwhile",
+        view: { copied: COMMAND, stale: false },
+        notice: { kind: "none" },
+        cleared: false,
+        want: {
+          view: { copied: COMMAND, stale: false },
+          notice: { kind: "none" },
+        },
+      },
+      {
+        label: "allowed after a late copy was cleared meanwhile",
+        view: { copied: null, stale: false },
+        notice: { kind: "hold", decision: AGED },
+        cleared: true,
+        want: {
+          view: { copied: null, stale: false },
+          notice: { kind: "hold", decision: AGED },
+        },
+      },
+      {
+        label: "refused after a late copy was cleared meanwhile",
+        view: { copied: null, stale: false },
+        notice: { kind: "hold", decision: AGED },
+        cleared: false,
+        want: {
+          view: { copied: null, stale: false },
+          notice: { kind: "hold", decision: AGED },
+        },
+      },
+      {
+        label: "allowed while the warning now has a newer hold behind it",
+        view: { copied: null, stale: true },
+        notice: staleOf({ kind: "hold", decision: NOT_READY }),
+        cleared: true,
+        want: {
+          view: { copied: null, stale: false },
+          notice: { kind: "hold", decision: NOT_READY },
+        },
+      },
+      {
+        label: "refused while the warning now has a newer hold behind it",
+        view: { copied: null, stale: true },
+        notice: staleOf({ kind: "hold", decision: NOT_READY }),
+        cleared: false,
+        want: {
+          view: { copied: null, stale: true },
+          notice: staleOf({ kind: "hold", decision: NOT_READY }, true),
+        },
+      },
+    ];
+    for (const c of cases) {
+      expect(
+        dkg.ceremonyClearResult({
+          view: c.view,
+          notice: c.notice as never,
+          cleared: c.cleared,
+        }),
+        c.label,
+      ).toEqual(c.want);
+    }
+  });
+
+  it("on seeded sequences of copies and clears that take effect later, never contradicts the clipboard", () => {
+    const OUTCOMES = [
+      { status: "copied" },
+      { status: "held", decision: NOT_READY },
+      { status: "refused" },
+      { status: "withdrawn", decision: AGED },
+      { status: "stuck", decision: AGED },
+    ] as const;
+    const clipAfter = (clip: Clip, status: string): Clip =>
+      status === "copied"
+        ? "current"
+        : status === "withdrawn"
+          ? "empty"
+          : status === "stuck"
+            ? "stale"
+            : clip;
+    const consistent = (view: View, notice: Notice, clip: Clip, l: string) => {
+      expect(view.stale, `${l}: stale warning exactly when stale`).toBe(
+        clip === "stale",
+      );
+      expect(notice.kind === "stale", `${l}: warning shown`).toBe(view.stale);
+      if (notice.kind !== "none" && notice.kind !== "stale") {
+        expect(clip, `${l}: ${notice.kind} with a stale command`).not.toBe(
+          "stale",
+        );
+      }
+      if (view.copied !== null) {
+        expect(clip, `${l}: Copied`).toBe("current");
+        expect(notice, `${l}: Copied with a notice`).toEqual({ kind: "none" });
+      }
+    };
+    const random = prng(SEED);
+    let landedAfterCopy = 0;
+    let refusedLanded = 0;
+    for (let trace = 0; trace < 96; trace += 1) {
+      let view: View = { copied: null, stale: false };
+      let notice: Notice = { kind: "none" };
+      let clip: Clip = "before";
+      // clears asked for and not yet taken effect, oldest first: allowed or refused
+      const pending: boolean[] = [];
+      const steps = 2 + Math.floor(random() * 14);
+      for (let i = 0; i < steps; i += 1) {
+        const l = `seed ${SEED} trace ${trace} step ${i}`;
+        const r = random();
+        if (pending.length && r < 0.3) {
+          const ok = pending.shift()!;
+          if (ok && view.copied !== null) landedAfterCopy += 1;
+          if (!ok) refusedLanded += 1;
+          const got = dkg.ceremonyClearResult({
+            view,
+            notice: notice as never,
+            cleared: ok,
+          });
+          view = got.view as View;
+          notice = got.notice as Notice;
+          if (ok) clip = "empty";
+          consistent(
+            view,
+            notice,
+            clip,
+            `${l} clear ${ok ? "allowed" : "refused"}`,
+          );
+          continue;
+        }
+        if (notice.kind === "stale" && r < 0.55) {
+          pending.push(random() < 0.6);
+          continue;
+        }
+        const o = OUTCOMES[Math.floor(random() * OUTCOMES.length)];
+        const latest = random() < 0.6;
+        const got = dkg.ceremonyCopyResult({
+          view,
+          outcome: o as never,
+          latest,
+          command: COMMAND,
+        });
+        if (got) {
+          view = got.view as View;
+          notice = got.notice as Notice;
+        }
+        clip = clipAfter(clip, o.status);
+        consistent(
+          view,
+          notice,
+          clip,
+          `${l} ${o.status} ${latest ? "latest" : "older"}`,
+        );
+      }
+    }
+    expect(landedAfterCopy).toBeGreaterThan(0);
+    expect(refusedLanded).toBeGreaterThan(0);
+  });
+});

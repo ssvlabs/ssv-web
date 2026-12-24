@@ -28,7 +28,18 @@ export const EthFundingMigrationBanner: FC = () => {
           variant="body-2-medium"
           className="text-white text-center"
         >
-          ETH fees are now active. Switch to ETH to regain full cluster management capabilities. <Link data-testid="eth-funding-migration-banner-read-more-link" className={"text-[#7F35BA] underline"} target={"_blank"} to={'http://docs.ssv.network/stakers/cluster-management/migrating-to-eth-clusters'}>Read more.</Link>
+          ETH fees are now active. Switch to ETH to regain full cluster
+          management capabilities.{" "}
+          <Link
+            data-testid="eth-funding-migration-banner-read-more-link"
+            className={"text-[#7F35BA] underline"}
+            target={"_blank"}
+            to={
+              "http://docs.ssv.network/stakers/cluster-management/migrating-to-eth-clusters"
+            }
+          >
+            Read more.
+          </Link>
         </Text>
       </div>
       <button

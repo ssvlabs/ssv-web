@@ -1,5 +1,10 @@
 import { describe, it, expect } from "vitest";
-import { toWithdrawalCredentials } from "@/lib/utils/dkg";
+import {
+  ceremonyOperatorUnion,
+  ceremonyInputsKey,
+  parseCeremonyWithdrawal,
+  toWithdrawalCredentials,
+} from "@/lib/utils/dkg";
 
 const ADDR = "0xb345fd7d214bB22fAF2d12F67b3a79317A6C40D8" as const;
 
@@ -83,4 +88,53 @@ describe("util:dkg - toWithdrawalCredentials", () => {
       expect(result).toBe(result.toLowerCase());
     });
   });
+});
+
+describe("Hoodi ceremony inputs", () => {
+  it.each([false, true])(
+    "keeps the existing withdrawal address and compounding flag (%s)",
+    (compounding) => {
+      const raw = toWithdrawalCredentials(ADDR, "3.1.1", compounding);
+      const parsed = parseCeremonyWithdrawal(raw);
+      expect(parsed?.address.toLowerCase()).toBe(ADDR.toLowerCase());
+      expect(parsed?.compounding).toBe(compounding);
+    },
+  );
+
+  it.each([
+    undefined,
+    null,
+    "",
+    ADDR,
+    "0x" + "00".repeat(32),
+    "0x02" + "11".repeat(31),
+  ])("refuses missing or unsupported credentials (%#)", (raw) => {
+    expect(parseCeremonyWithdrawal(raw)).toBeNull();
+  });
+
+  const one = { id: 1, dkg_address: "first", public_key: "one" };
+  const two = { id: 2, dkg_address: "second", public_key: "two" };
+  it("checks a shared operator once and keeps leaving operators", () => {
+    expect(ceremonyOperatorUnion([two, one], [{ ...one }])).toEqual([one, two]);
+  });
+  it.each([
+    { ...one, dkg_address: "other" },
+    { ...one, public_key: "other" },
+  ])(
+    "rejects conflicting records and invalidates a prior signature (%#)",
+    (changed) => {
+      expect(ceremonyOperatorUnion([one], [changed])).toEqual([]);
+      const inputs = {
+        contextKey: null,
+        owner: ADDR,
+        withdrawal: ADDR,
+        operators: [1],
+        newOperators: [],
+        proofs: "file",
+      };
+      expect(
+        ceremonyInputsKey({ ...inputs, checkedOperators: [one] }),
+      ).not.toBe(ceremonyInputsKey({ ...inputs, checkedOperators: [changed] }));
+    },
+  );
 });

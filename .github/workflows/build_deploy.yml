@@ -16,22 +16,11 @@ jobs:
       pull-requests: write
     runs-on: ubuntu-latest
 
-    # Hoodi is temporarily removed from PROD_SSV_NETWORKS (app.ssv.network and
-    # preview.app.ssv.network) until the web app supports the Glamsterdam fork.
-    # To restore it, add this entry back after the mainnet one:
-    # {
-    #   \"networkId\": 560048,
-    #   \"apiVersion\": \"v4\",
-    #   \"apiNetwork\": \"hoodi\",
-    #   \"api\": \"https://api.ssv.network/api\",
-    #   \"explorerUrl\": \"https://explorer.ssv.network/\",
-    #   \"insufficientBalanceUrl\": \"https://faucet.ssv.network\",
-    #   \"googleTagSecret\": \"${{ secrets.STAGE_GOOGLE_TAG_SECRET }}\",
-    #   \"tokenAddress\": \"0x9F5d4Ec84fC4785788aB44F9de973cF34F7A038e\",
-    #   \"setterContractAddress\": \"0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2\",
-    #   \"getterContractAddress\": \"0x1CF2b0faf2137CeEfC308D79b0f5ed5EF8025D64\"
-    # }
     env:
+      # The Hoodi deployments (registry, views and API) are also pinned in
+      # REVIEWED_DEPLOYMENTS in src/lib/registration/context.ts. Change both
+      # together: the app refuses a Hoodi build whose addresses or API differ
+      # from that list, and the "Run tests" step fails when they do.
       STAGE_SETTER_CONTRACT_ADDRESS: "0xA1563c18f5d95E82c5BA0512416722EA8243Ae27"
       STAGE_GETTER_CONTRACT_ADDRESS: "0xC3FB0e84883C0634E5B34186880F697a969DF58D"
       PROD_SSV_NETWORKS: >
@@ -48,7 +37,19 @@ jobs:
              \"tokenAddress\": \"0x9D65fF81a3c488d585bBfb0Bfe3c7707c7917f54\",
              \"setterContractAddress\": \"0xDD9BC35aE942eF0cFa76930954a156B3fF30a4E1\",
              \"getterContractAddress\": \"0xafE830B6Ee262ba11cce5F32fDCd760FFE6a66e4\"
-          }
+          },
+          {
+            \"networkId\": 560048,
+            \"apiVersion\": \"v4\",
+            \"apiNetwork\": \"hoodi\",
+            \"api\": \"https://api.hoodi.ssv.network/api\",
+            \"explorerUrl\": \"https://explorer.hoodi.ssv.network/\",
+            \"insufficientBalanceUrl\": \"https://faucet.ssv.network\",
+            \"googleTagSecret\": \"${{ secrets.STAGE_GOOGLE_TAG_SECRET }}\",
+            \"tokenAddress\": \"0x9F5d4Ec84fC4785788aB44F9de973cF34F7A038e\",
+            \"setterContractAddress\": \"0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2\",
+            \"getterContractAddress\": \"0x1CF2b0faf2137CeEfC308D79b0f5ed5EF8025D64\"
+           }
         ]
 
     steps:
@@ -77,8 +78,11 @@ jobs:
       - name: Run lint
         run: pnpm lint
 
-      # - name: Run tests
-      #   run: pnpm run test:run
+      # The tests need a network config to load the app's modules. They read
+      # the stage and production configs to check from this file itself.
+      - name: Run tests
+        run: |
+          VITE_SSV_NETWORKS="${{ env.PROD_SSV_NETWORKS }}" pnpm run test:run
 
       # - name: Run semantic-release
       #   if: github.event_name == 'push' && (github.ref == 'refs/heads/stage' || github.ref == 'refs/heads/main')

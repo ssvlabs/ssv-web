@@ -113,6 +113,7 @@
     "react-router-dom": "^6.30.3",
     "react-use": "^17.5.1",
     "sonner": "^1.5.0",
+    "ssv-sdk-hoodi": "npm:@ssv-labs/ssv-sdk@2.0.0-hoodi.0",
     "tailwind-merge": "^2.3.0",
     "tailwindcss-animate": "^1.0.7",
     "url-join": "^5.0.0",

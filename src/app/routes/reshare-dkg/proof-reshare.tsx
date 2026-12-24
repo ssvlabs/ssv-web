@@ -473,6 +473,30 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const account = registration.account;
   const accountRef = useRef(account);
   accountRef.current = account;
+  // The page's account read as it was when the read for a request was started
+  // at a click: older than that read, so it does not speak against it.
+  const olderRead = useRef<{ id: number; account: typeof account } | null>(
+    null,
+  );
+  // The signatures an account read for their context gives another nonce for.
+  const outdated =
+    progress === "ceremony" && account.status === "ready"
+      ? steps.filter(
+          ({ step }) =>
+            step.status === "signed" &&
+            account.contextKey === step.contextKey &&
+            (!Number.isSafeInteger(account.nonce) ||
+              BigInt(account.nonce) !== step.request.nonce),
+        )
+      : [];
+  const accountIsOlder =
+    outdated.length > 0 &&
+    outdated.every(
+      ({ step }) =>
+        step.status === "signed" &&
+        olderRead.current?.id === step.id &&
+        olderRead.current.account === account,
+    );
   if (
     (progress === "ceremony" || withdrawalChanged || contextChanged) &&
     steps.some((s) => s.inputs !== inputsKey)
@@ -492,23 +516,20 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     }
   }
   // An account read for this context with another nonce than the one signed
-  // (the owner registered meanwhile) discards the signature as well.
-  else if (
-    progress === "ceremony" &&
-    account.status === "ready" &&
-    steps.some(
-      ({ step }) =>
-        step.status === "signed" &&
-        account.contextKey === step.contextKey &&
-        (!Number.isSafeInteger(account.nonce) ||
-          BigInt(account.nonce) !== step.request.nonce),
-    )
-  ) {
+  // (the owner registered meanwhile) discards the signature as well, unless
+  // the read is older than the one the signature was made with.
+  else if (outdated.length > 0 && !accountIsOlder) {
     send({ type: "reset" });
     setNoticeState({ text: NOTICE.changedAfterSign });
     setCopiedState(null);
     copiedRef.current = null;
   }
+  // The older read is replaced, so the page does not keep a nonce that the
+  // click's own read has passed. A new read that gives another nonce than the
+  // one signed discards the signature (above).
+  useEffect(() => {
+    if (accountIsOlder) void requestAccount();
+  }, [accountIsOlder, requestAccount]);
 
   const awaiting = state.step.status === "awaiting";
 
@@ -580,6 +601,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     if (!withdrawalAddress || !proofs.data || !allOperators.length) return null;
     // decided again from the context, whatever the page offered
     if (manual && manualScopeFor(ctx)?.key !== manual.key) return null;
+    const known = accountRef.current;
     const account: AccountReadResult = await readRegistrationAccount(ctx, {
       isCurrent: (c) => contextRef.current?.key === c.key,
     }).catch(() => ({ ok: false, reason: "unavailable" }) as const);
@@ -632,6 +654,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       ...(manual ? { manual: true } : {}),
     });
     if (next.step.status !== "prepared") return null;
+    olderRead.current = { id: next.step.id, account: known };
     return { id: next.step.id, request, message };
   }, [
     form,

@@ -636,6 +636,40 @@ describe("resign and reshare with credentials from the API", () => {
       expect(command()).toBeNull();
       expect(button(/^Sign$/)).toBeTruthy();
     });
+
+    it("keeps a signature made for a newer nonce than the page's own account read, and asks for the account again", async () => {
+      const view = page.open();
+      await ready();
+      // the page read the account before the owner registered elsewhere
+      const old = { status: "ready", contextKey: "context", nonce: 7 };
+      view.learn({ account: old });
+      api.account.mockResolvedValue({
+        ok: true,
+        contextKey: "context",
+        nonce: 8,
+      });
+      const asked = api.requestAccount.mock.calls.length;
+      const text = await signed();
+      await quiet();
+      expect(text).toContain(" --nonce 8 ");
+      expect(command()).toBe(text);
+      expect(shown()).not.toMatch(CHANGED);
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+      // the old read is replaced, so that it is not held against the next one
+      expect(api.requestAccount.mock.calls.length).toBeGreaterThan(asked);
+      // the read that replaces it agrees with what was signed
+      view.learn({
+        account: { status: "ready", contextKey: "context", nonce: 8 },
+      });
+      await quiet();
+      expect(command()).toBe(text);
+      // a read made after the signature that disagrees still discards it
+      view.learn({
+        account: { status: "ready", contextKey: "context", nonce: 9 },
+      });
+      await page.waitFor(() => expect(shown()).toMatch(CHANGED));
+      expect(command()).toBeNull();
+    });
   });
 
   describe("a contract wallet's signature", () => {

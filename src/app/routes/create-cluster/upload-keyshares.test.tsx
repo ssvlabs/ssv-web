@@ -32,6 +32,7 @@ import type {
 } from "@/lib/registration/context";
 import type { AccountState } from "@/lib/registration/context-session";
 import type { Capacity } from "@/lib/registration/selection";
+import type * as SdkExports from "@/lib/registration/sdk";
 
 const HOODI_CHAIN_ID = 560048;
 /**
@@ -98,6 +99,8 @@ const world = vi.hoisted(() => {
     wizard: null as unknown,
     requestAccount: vi.fn(async () => undefined),
     capacityAsked: vi.fn(),
+    /** The proof SDK's chunk does not load. */
+    sdkFails: false,
     navigate: vi.fn(),
     fetch: vi.fn(),
   };
@@ -109,6 +112,20 @@ vi.mock("@/hooks/use-registration-context", async () => {
   return {
     useRegistrationContext: () =>
       (useSyncExternalStore(store.subscribe, store.get) as World).registration,
+  };
+});
+vi.mock("@/lib/registration/sdk", async (original) => {
+  const real = await original<typeof SdkExports>();
+  return {
+    ...real,
+    validateProofShares: (
+      ...args: Parameters<typeof real.validateProofShares>
+    ) =>
+      world.sdkFails
+        ? Promise.reject(
+            new TypeError("Failed to fetch dynamically imported module"),
+          )
+        : real.validateProofShares(...args),
   };
 });
 vi.mock("@/hooks/keyshares/use-operators-usability", async () => {
@@ -402,6 +419,7 @@ describe("uploading a keyshares file with proofs", () => {
     world.store.now = { registration: account(NONCE), capacity: room };
     world.requestAccount.mockClear();
     world.capacityAsked.mockClear();
+    world.sdkFails = false;
     world.navigate.mockReset();
     world.fetch.mockReset();
     apiWith();
@@ -650,6 +668,28 @@ describe("uploading a keyshares file with proofs", () => {
       operatorsRead(),
       ...items.map(lookupOf),
     ]);
+    expect(rows()).toEqual(items.map((item) => [keyOf(item), true]));
+  });
+
+  it("ends the check with a Retry when the proof SDK does not load, and checks the file again on Retry", async () => {
+    world.sdkFails = true;
+    page.open();
+    choose(good);
+    await eventually(() =>
+      expect(shown()).toContain(
+        "could not be checked, because a part of this app did not load",
+      ),
+    );
+    await quiet();
+    expect(shown()).not.toContain("Validating keyshares...");
+    expect(button(/^Next$/)).toBeNull();
+    expect(rows()).toEqual([]);
+    expect(world.fetch).not.toHaveBeenCalled();
+    nothingHandedOn();
+
+    world.sdkFails = false;
+    click(/^Retry$/);
+    await nextOffered();
     expect(rows()).toEqual(items.map((item) => [keyOf(item), true]));
   });
 

@@ -3000,6 +3000,56 @@ describe("the page's wiring, held by the functions the page calls", () => {
     expect(calls.length).toBe(3);
   });
 
+  it("a run whose check breaks ends with a refusal that offers Retry, and Retry runs it again", async () => {
+    const bytes = utf8("a file whose check breaks");
+    let state = readState(bytes);
+    const cluster = idsFor(4);
+    const outcomes: (() => Promise<ImportExports.ImportOutcome>)[] = [
+      // the proof SDK's chunk did not load
+      () =>
+        Promise.reject(
+          new TypeError("Failed to fetch dynamically imported module"),
+        ),
+      async () => ({ ok: false, reason: "metadata" }),
+    ];
+    let calls = 0;
+    const runner = sel.createImportRunner(
+      (e) => {
+        state = imp.importReducer(state, e);
+      },
+      { run: () => outcomes[calls++]() },
+    );
+    const m = modelOf(state, cluster);
+    runner.see(m);
+    runner.sync(m, state);
+    expect(state.run.status).toBe("running");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(state.run).toMatchObject({
+      status: "done",
+      key: m.run!.key,
+      outcome: { ok: false, reason: "check-failed" },
+    });
+    const refused = modelOf(state, cluster);
+    expect(refused.phase).toBe("refused");
+    expect(refused.notice).toEqual({
+      kind: "error",
+      text: imp.describeImportRefusal("check-failed"),
+      retry: "import",
+    });
+    expect(refused.notice!.text).toMatch(/could not be checked.*try again/);
+    expect(refused.canProceed).toBe(false);
+    // it is not run again by itself, only by Retry
+    runner.sync(refused, state);
+    expect(calls).toBe(1);
+    runner.retry(refused, state);
+    expect(calls).toBe(2);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(state.run).toMatchObject({
+      status: "done",
+      outcome: { ok: false, reason: "metadata" },
+    });
+  });
+
   it("a run cut short while the context was blocked starts again when the same context comes back", async () => {
     const bytes = utf8("blip file");
     let state = readState(bytes);

@@ -746,8 +746,19 @@ export const createImportRunner = (
           isCurrent,
         },
       )
-      .then((outcome) =>
-        dispatch({ type: "run-finished", runId, key: run.key, outcome }),
+      .then(
+        (outcome) =>
+          dispatch({ type: "run-finished", runId, key: run.key, outcome }),
+        // The check itself broke, such as when the proof SDK's chunk does not
+        // load (a network error, an old tab after a deploy). The run ends
+        // with a refusal that offers Retry instead of never ending.
+        () =>
+          dispatch({
+            type: "run-finished",
+            runId,
+            key: run.key,
+            outcome: { ok: false, reason: "check-failed" },
+          }),
       );
   };
   return {

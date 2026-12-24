@@ -15,6 +15,7 @@ import { Link } from "react-router-dom";
 import {
   DockerInstructions,
   LegacyDockerInstructions,
+  useInitForm,
 } from "@/components/offline-generation/docker-instructions";
 import {
   LegacySSVKeysInstructions,
@@ -290,6 +291,11 @@ const ContextDistributeOffline: FC = () => {
     operators: shownOperators,
     readHealth: health.readFresh,
   });
+  // The init form lives here, above the instructions: they leave the page
+  // while one health reply names an operator as not ready, or while the
+  // context gives no command (a head that looks too old after a wake), and
+  // what the owner entered must still be there when they come back.
+  const init = useInitForm("hoodi");
   const isPop = offline.kind === "pop";
   // A proof ceremony needs every operator on the same reviewed proof release,
   // and a complete health reply for the selection.
@@ -343,6 +349,7 @@ const ContextDistributeOffline: FC = () => {
         <DockerInstructions
           operators={operators.data ?? []}
           offline={offline}
+          init={init}
           target={dkgTarget}
           pending={dkgPending}
         />
@@ -398,6 +405,7 @@ const ContextDistributeOffline: FC = () => {
       <DockerInstructions
         operators={shownOperators}
         offline={offline}
+        init={init}
         dkgVersion={popCheck?.ok ? popCheck.version : undefined}
         target={held ? null : dkgTarget}
         pending={

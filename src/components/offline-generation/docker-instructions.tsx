@@ -86,7 +86,13 @@ const StepBadge: FC<{ step: number }> = ({ step }) => (
   </div>
 );
 
-const useInitForm = (network: "mainnet" | "hoodi") => {
+/**
+ * What the owner enters for an init ceremony. The Hoodi page holds it above
+ * the instructions, so the values and the selected tab survive the
+ * instructions leaving the page for a moment (an operator not ready in one
+ * health reply, a context with no command for now).
+ */
+export const useInitForm = (network: "mainnet" | "hoodi") => {
   const { dkgCeremonyState } = useRegisterValidatorContext();
   const [selectedTab, setTab] = useState<Tab>("compounding");
   const tab = supportsCompounding ? selectedTab : "regular";
@@ -107,6 +113,8 @@ const useInitForm = (network: "mainnet" | "hoodi") => {
 
   return { form, dkgCeremonyState, isCompounding, tab, setTab };
 };
+
+export type InitForm = ReturnType<typeof useInitForm>;
 
 export const LegacyDockerInstructions: FC<LegacyDockerInstructionsProps> = ({
   operators,
@@ -195,6 +203,8 @@ LegacyDockerInstructions.displayName = "LegacyDockerInstructions";
 interface DockerInstructionsProps {
   operators: Operator[];
   offline: OfflineCommandState;
+  /** The form, held by the page (`useInitForm("hoodi")`). */
+  init: InitForm;
   /** Null while the account is read; `pending` is shown in its place. */
   target: OfflineCommandTarget | null;
   pending: ReactNode;
@@ -205,13 +215,13 @@ interface DockerInstructionsProps {
 export const DockerInstructions: FC<DockerInstructionsProps> = ({
   operators,
   offline,
+  init,
   target,
   pending,
   dkgVersion,
 }) => {
   const navigate = useNavigate();
 
-  const init = useInitForm("hoodi");
   const { dkgCeremonyState, form, isCompounding } = init;
   const values = form.watch();
   const { validators, withdrawalAddress, effectiveBalance } = values;
@@ -327,7 +337,7 @@ const InitInstructions = ({
   showAuditNotice,
   children,
 }: {
-  init: ReturnType<typeof useInitForm>;
+  init: InitForm;
   submit: FormEventHandler<HTMLFormElement>;
   command?: string;
   copied: boolean;

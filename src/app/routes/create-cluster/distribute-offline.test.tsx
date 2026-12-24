@@ -70,6 +70,8 @@ const api = vi.hoisted(() => ({
 const stage = vi.hoisted(() => ({
   result: {} as object,
   account: {} as object,
+  /** Renders the open page again with the values above. */
+  renders: new Set<() => void>(),
   ceremony: {
     dkgCeremonyState: {
       validatorsAmount: 1,
@@ -78,13 +80,24 @@ const stage = vi.hoisted(() => ({
     },
   },
 }));
-vi.mock("@/hooks/use-registration-context", () => ({
-  useRegistrationContext: () => ({
-    result: stage.result,
-    account: stage.account,
-    requestAccount: api.requestAccount,
-  }),
-}));
+vi.mock("@/hooks/use-registration-context", async () => {
+  const { useEffect, useReducer } = await import("react");
+  return {
+    useRegistrationContext: () => {
+      // lets a test change the context or the account under an open page
+      const [, render] = useReducer((count: number) => count + 1, 0);
+      useEffect(() => {
+        stage.renders.add(render);
+        return () => void stage.renders.delete(render);
+      }, []);
+      return {
+        result: stage.result,
+        account: stage.account,
+        requestAccount: api.requestAccount,
+      };
+    },
+  };
+});
 vi.mock("@/lib/registration/context-account", () => ({
   readRegistrationAccount: api.account,
 }));
@@ -358,6 +371,18 @@ describe("the offline command for a Hoodi registration", () => {
     click(/^Copy$/);
     await page.waitFor(() => expect(button(/^Copied$/)).toBeTruthy());
   };
+  /** The context hook reports something else to the open page. */
+  const report = (change: { result?: object; account?: object }) =>
+    page.act(() => {
+      Object.assign(stage, change);
+      stage.renders.forEach((render) => render());
+    });
+  const input = (name: string) =>
+    document.querySelector<HTMLInputElement>(`input[name="${name}"]`);
+  const tab = (name: RegExp) => page.screen.getByRole("tab", { name });
+  const selectTab = (name: RegExp) => page.fireEvent.mouseDown(tab(name));
+  const selected = (name: RegExp) =>
+    tab(name).getAttribute("data-state") === "active";
   /** What the health service was asked: exactly the selected operators. */
   const asked = [
     operators.map(({ id, dkg_address }) => ({
@@ -517,6 +542,33 @@ describe("the offline command for a Hoodi registration", () => {
       expect(field()?.value).toBe(withdrawal);
     });
 
+    it("keeps what the owner entered, and the selected tab, when one reply names an operator that the next finds healthy", async () => {
+      page.open();
+      await page.waitFor(() => expect(input("validators")).toBeTruthy());
+      selectTab(/^Regular Withdrawals$/);
+      page.fireEvent.input(input("validators")!, { target: { value: "3" } });
+      await enter();
+      const text = await page.waitFor(() => {
+        expect(command()).toBeTruthy();
+        return command()!;
+      });
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
+      api.health.mockResolvedValueOnce(health({ 25: { isHealthy: false } }));
+      page.act(() => page.comeBack());
+      await page.waitFor(() => expect(shown()).toMatch(/DKG Disabled/));
+      expect(document.querySelector("form")).toBeNull();
+      clock.mockReturnValue(now + 120_000);
+      page.act(() => page.comeBack());
+      await page.waitFor(() => expect(command()).toBe(text));
+      expect(text).toContain("--validators 3");
+      expect(text).not.toContain("--compounding");
+      expect(selected(/^Regular Withdrawals$/)).toBe(true);
+      expect(input("validators")?.value).toBe("3");
+      expect(field()?.value).toBe(withdrawal);
+      expect(button(/^Confirmed$/)).toBeTruthy();
+    });
+
     it("shows the operators that are not ready when the new reply names one", async () => {
       await stale();
       api.health.mockResolvedValue(health({ 25: { isHealthy: false } }));
@@ -524,6 +576,39 @@ describe("the offline command for a Hoodi registration", () => {
       await page.waitFor(() => expect(shown()).toMatch(/DKG Disabled/));
       expect(command()).toBeUndefined();
     });
+  });
+
+  it("keeps what the owner entered, and the selected tab, when the context gives no command for a moment", async () => {
+    page.open();
+    await page.waitFor(() => expect(input("validators")).toBeTruthy());
+    selectTab(/^Regular Withdrawals$/);
+    page.fireEvent.input(input("validators")!, { target: { value: "3" } });
+    await enter();
+    const text = await page.waitFor(() => {
+      expect(command()).toBeTruthy();
+      return command()!;
+    });
+    await copied();
+    // the first chain read after a long sleep fails: the head looks too old
+    report({ result: { ok: false, reason: "stalled-head" }, account: idle });
+    expect(shown()).toMatch(/latest block of the network looks too old/);
+    expect(command()).toBeUndefined();
+    expect(document.querySelector("form")).toBeNull();
+    // the same context is back; its account is read again
+    report({
+      result: { ok: true, context },
+      account: { status: "loading", requestId: 2, contextKey: context.key },
+    });
+    expect(command()).toBeUndefined();
+    expect(button(/^Next$/)).toHaveProperty("disabled", true);
+    report({ account: { status: "ready", contextKey: context.key, nonce: 7 } });
+    expect(command()).toBe(text);
+    expect(text).toContain("--validators 3");
+    expect(text).not.toContain("--compounding");
+    expect(selected(/^Regular Withdrawals$/)).toBe(true);
+    expect(input("validators")?.value).toBe("3");
+    expect(input("withdrawalAddress")?.value).toBe(withdrawal);
+    expect(button(/^Confirmed$/)).toBeTruthy();
   });
 
   it("does not go on before the shown command is copied", async () => {

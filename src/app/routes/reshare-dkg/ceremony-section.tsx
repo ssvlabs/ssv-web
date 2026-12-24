@@ -36,6 +36,9 @@ const CeremonySection = ({
   activateStep,
   copyState,
   copy,
+  copyBlocked,
+  checkingCredentials,
+  retryCredentials,
 }: {
   isEnabled: boolean;
   isCompletedStep: boolean;
@@ -49,6 +52,10 @@ const CeremonySection = ({
   activateStep: (step: ReshareSteps, callback?: () => void) => void;
   copyState: CopyToClipboardState;
   copy: (value: string) => void;
+  /** The withdrawal credentials are not confirmed now: nothing is copied. */
+  copyBlocked: boolean;
+  checkingCredentials: boolean;
+  retryCredentials: () => void;
 }) => {
   const account = useAccount();
   const ssvAccount = useSSVAccount();
@@ -154,6 +161,21 @@ const CeremonySection = ({
                         </AlertDescription>
                       </Alert>
                     )}
+                    {copyBlocked && !checkingCredentials && (
+                      <Alert variant="error">
+                        <AlertDescription>
+                          We could not confirm the withdrawal credentials again,
+                          so the command cannot be copied yet.{" "}
+                          <Button
+                            type="button"
+                            variant="link"
+                            onClick={retryCredentials}
+                          >
+                            Retry
+                          </Button>
+                        </AlertDescription>
+                      </Alert>
+                    )}
                   </div>
                 )}
                 <div>
@@ -213,6 +235,7 @@ const CeremonySection = ({
                       size="sm"
                       className="h-8"
                       variant={copyState.value ? "success" : "secondary"}
+                      disabled={copyBlocked}
                       onClick={() => copy(cmd.data ?? "")}
                     >
                       <Text>{copyState.value ? "Copied" : "Copy"}</Text>

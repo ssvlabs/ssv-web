@@ -130,9 +130,29 @@ export const legacyWithdrawalState = (
       : checkWithdrawal(null, operators)),
     // Reset any signature and command when the chain, selection or credentials change.
     key: JSON.stringify([credentials.queryKey, checked.withdrawal]),
+    // The chain and the selection the credentials are read for.
+    scope: JSON.stringify(credentials.queryKey),
+    // A failed read says nothing about the credentials, until the next good one.
+    readFailed: credentials.isError,
     confirm: () => confirmWithdrawal(checked.withdrawal, credentials),
   };
 };
+
+type PageKey = Pick<ReturnType<typeof legacyWithdrawalState>, "key" | "scope">;
+
+/**
+ * The key the page keeps its signature, command and form under. It changes
+ * for another chain or selection, and for a good read with other credentials.
+ * A failed read keeps it: the page stays as it is, and Sign and Copy wait for
+ * the next good read.
+ */
+export const legacyPageKey = (
+  kept: PageKey,
+  now: PageKey & { readFailed: boolean },
+): PageKey =>
+  now.scope !== kept.scope || (!now.readFailed && now.key !== kept.key)
+    ? { key: now.key, scope: now.scope }
+    : kept;
 
 export const useGetWithdrawCredentials = (operators: OperatorVersions) => {
   const { proofsQuery } = useReshareDkg();

@@ -293,14 +293,20 @@ const ContextDistributeOffline: FC = () => {
   const isPop = offline.kind === "pop";
   // A proof ceremony needs every operator on the same reviewed proof release,
   // and a complete health reply for the selection.
+  //
+  // A reply already on the page stays in use while it is asked for again, and
+  // when asking again fails: swapping the instructions out would reset what
+  // the owner entered (address, count, withdrawal type). A Copy or a Next
+  // never relies on this reply; each reads a fresh one first.
+  const popReply =
+    health.isSuccess || health.isRefetchError ? health.reply : undefined;
   const popCheck = isPop
-    ? checkPopDkgOperators(
-        operators.data ?? [],
-        health.isSuccess ? health.reply : undefined,
-      )
+    ? checkPopDkgOperators(operators.data ?? [], popReply)
     : null;
   const popChecking =
-    isPop && (operators.isLoading || health.isLoading || health.isFetching);
+    isPop &&
+    (operators.isLoading ||
+      (health.reply === undefined && (health.isLoading || health.isFetching)));
 
   const held = offline.health;
 

@@ -134,9 +134,15 @@ const loadPage = async () => {
   const { QueryClient, QueryClientProvider } = await import(
     "@tanstack/react-query"
   );
+  const { focusManager } = await import("@tanstack/react-query");
   const { DistributeOffline } = await import("./distribute-offline");
   return {
     ...testing,
+    /** The owner comes back to the tab, which asks again for stale replies. */
+    comeBack: () => {
+      focusManager.setFocused(false);
+      focusManager.setFocused(true);
+    },
     /** Opens the page with DKG ("new") or ssv-keys ("existing") selected. */
     open: (method: "new" | "existing" = "new") => {
       const client = new QueryClient({
@@ -448,6 +454,76 @@ describe("the offline command for a Hoodi registration", () => {
     expect(writes).toEqual([]);
     await copied();
     expect(writes).toEqual([text]);
+  });
+
+  describe("when the owner comes back to the tab after the health reply went stale", () => {
+    const field = () =>
+      document.querySelector<HTMLInputElement>(
+        'input[name="withdrawalAddress"]',
+      );
+    /** The page with the form filled in, and its health reply stale. */
+    const stale = async () => {
+      const text = await withCommand();
+      const now = Date.now();
+      vi.spyOn(Date, "now").mockImplementation(() => now + 60_000);
+      return text;
+    };
+    afterEach(() => vi.restoreAllMocks());
+
+    it("keeps what the owner entered, and the command, while the health is asked again", async () => {
+      const text = await stale();
+      const again = deferred<object>();
+      api.health.mockReturnValueOnce(again.promise);
+      const before = api.health.mock.calls.length;
+      page.act(() => page.comeBack());
+      await page.waitFor(() =>
+        expect(api.health.mock.calls.length).toBe(before + 1),
+      );
+      await quiet();
+      // asked again and not answered yet: nothing on the page is reset
+      expect(shown()).not.toMatch(/Checking the selected operators/);
+      expect(field()?.value).toBe(withdrawal);
+      expect(button(/^Confirmed$/)).toBeTruthy();
+      expect(command()).toBe(text);
+      await page.act(async () => {
+        again.resolve(health());
+        await again.promise;
+      });
+      await quiet();
+      expect(field()?.value).toBe(withdrawal);
+      expect(button(/^Confirmed$/)).toBeTruthy();
+      expect(command()).toBe(text);
+    });
+
+    it("keeps what the owner entered when asking again fails, and a Copy still needs a fresh reply", async () => {
+      const text = await stale();
+      api.health.mockRejectedValue(new Error("503"));
+      const before = api.health.mock.calls.length;
+      page.act(() => page.comeBack());
+      await page.waitFor(() =>
+        expect(api.health.mock.calls.length).toBe(before + 1),
+      );
+      await quiet();
+      expect(field()?.value).toBe(withdrawal);
+      expect(button(/^Confirmed$/)).toBeTruthy();
+      expect(command()).toBe(text);
+      // the old reply shows the command, and is not enough to copy it
+      click(/^Copy$/);
+      await page.waitFor(() => expect(button(/^Retry$/)).toBeTruthy());
+      expect(shown()).toMatch(
+        /could not check the selected operators' DKG nodes/,
+      );
+      expect(writes).toEqual([]);
+      expect(field()?.value).toBe(withdrawal);
+    });
+
+    it("shows the operators that are not ready when the new reply names one", async () => {
+      await stale();
+      api.health.mockResolvedValue(health({ 25: { isHealthy: false } }));
+      page.act(() => page.comeBack());
+      await page.waitFor(() => expect(shown()).toMatch(/DKG Disabled/));
+      expect(command()).toBeUndefined();
+    });
   });
 
   it("does not go on before the shown command is copied", async () => {

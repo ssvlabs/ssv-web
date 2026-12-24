@@ -78,6 +78,7 @@ import {
   readSubmissionCapacity,
   readSubmissionCluster,
   readSubmissionFile,
+  registrationAccountKey,
   runFinalCheck,
   runRegistrationCheck,
   sendFromOwner,
@@ -97,6 +98,7 @@ import {
   latestAttempt,
   markOutcomeShown,
   markTodaySent,
+  minedNonceFloor,
   outcomeShown,
   readReceiptBlock,
   submissionSession,
@@ -424,6 +426,8 @@ const finalCheckIo = (page: {
     }),
   readKeyshares: () => readSubmissionFile(page.chosenKeyshares()),
   pageCluster: page.pageCluster,
+  minedNonce: (context) =>
+    minedNonceFloor(submissionSession.get(), registrationAccountKey(context)),
 });
 
 /** Hoodi before the hold: today's page, its request decided at the click. */

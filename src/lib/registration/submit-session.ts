@@ -10,6 +10,7 @@
  */
 import type {
   NonceDetail,
+  RequestAccount,
   SubmissionDecision,
   SubmissionIntent,
   SubmissionRefusal,
@@ -48,6 +49,11 @@ export interface Attempt {
   reorg: boolean;
   /** The registration context the click was decided for, when it had one. */
   contextKey: string | null;
+  /**
+   * In proof mode, once the click's check allowed the request: the owner's
+   * account on the deployment and the nonce of the request's first validator.
+   */
+  account: RequestAccount | null;
 }
 
 export interface SubmissionState {
@@ -77,7 +83,7 @@ export type SubmissionEvent =
       reason: SubmissionRefusal;
       nonce?: NonceDetail;
     }
-  | { type: "wallet"; id: number }
+  | { type: "wallet"; id: number; account?: RequestAccount }
   | { type: "hash"; id: number; hash: string }
   | { type: "wallet-error"; id: number; kind?: WalletErrorKind }
   | {
@@ -113,6 +119,29 @@ export const latestAttempt = (
   scope: string,
 ): Attempt | null =>
   [...state.attempts].reverse().find((a) => a.scope === scope) ?? null;
+
+/**
+ * The nonce an owner's account has reached on a deployment, as far as this
+ * page session knows: past the validators of each of its registrations that
+ * was mined (and not seen reorganized since). Null when it knows of none.
+ *
+ * The API learns of a mined registration from its indexer, which may be
+ * late. Until its nonce reaches this one, a click is refused as "nonce
+ * behind"; nothing here expires, and nothing needs to: a read at or above
+ * this nonce passes. Another owner or deployment has its own.
+ */
+export const minedNonceFloor = (
+  state: SubmissionState,
+  accountKey: string,
+): number | null => {
+  let floor: number | null = null;
+  for (const a of state.attempts) {
+    if (a.phase !== "mined" || a.account?.key !== accountKey) continue;
+    const reached = a.account.nonce + a.validators;
+    if (floor === null || reached > floor) floor = reached;
+  }
+  return floor;
+};
 
 const update = (
   state: SubmissionState,
@@ -150,6 +179,7 @@ export const submissionReducer = (
         indexed: null,
         reorg: false,
         contextKey: event.contextKey ?? null,
+        account: null,
       };
       return {
         nextId: state.nextId + 1,
@@ -169,7 +199,9 @@ export const submissionReducer = (
       );
     case "wallet":
       return update(state, event.id, (a) =>
-        a.phase === "checking" ? { ...a, phase: "awaiting-wallet" } : null,
+        a.phase === "checking"
+          ? { ...a, phase: "awaiting-wallet", account: event.account ?? null }
+          : null,
       );
     case "hash":
       // one hash per attempt: a second report, or another hash, changes nothing
@@ -467,7 +499,7 @@ export const createSubmitter = (io: SubmitterIo) => {
       report(id);
       return { sent: false, reason: decision.reason };
     }
-    session.dispatch({ type: "wallet", id });
+    session.dispatch({ type: "wallet", id, account: decision.account });
     let sending: Promise<SentReceipt>;
     try {
       sending = io.send(decision.request, (hash) =>

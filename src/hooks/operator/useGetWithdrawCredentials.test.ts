@@ -92,7 +92,8 @@ describe("legacy resign and reshare withdrawal credentials", () => {
       expect(read().withdrawal).not.toBeNull();
       expect(await read().confirm()).toBe(true);
     } else {
-      expect(read().error).toBe("unavailable");
+      // only a read that failed asks for a Retry
+      expect(read().error).toBe(raw === null ? "unavailable" : "missing");
     }
   });
 
@@ -179,7 +180,7 @@ describe("legacy resign and reshare withdrawal credentials", () => {
       operators,
     );
     expect(result.withdrawal).toBeNull();
-    expect(result.error).toBe("unavailable");
+    expect(result.error).toBe("missing");
   });
 
   it("checks each distinct validator and accepts equal bytes with different casing", async () => {
@@ -224,7 +225,10 @@ describe("legacy resign and reshare withdrawal credentials", () => {
       .mockRejectedValueOnce(new Error("unavailable"));
     const keys = ["first", "second"];
     await expect(getSharedWithdrawal(keys)).rejects.toThrow("unavailable");
-    expect(checkWithdrawal(undefined, operators).withdrawal).toBeNull();
+    expect(checkWithdrawal(undefined, operators)).toEqual({
+      withdrawal: null,
+      error: "unavailable",
+    });
     expect(await getSharedWithdrawal(keys)).toMatchObject({
       compounding: false,
     });

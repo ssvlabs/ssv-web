@@ -109,19 +109,19 @@ describe("proof resign and reshare withdrawal credentials", () => {
     ["mixed types", regular, compound, withdrawalErrors.mixed],
     ["reversed types", compound, regular, withdrawalErrors.mixed],
     ["mixed addresses", regular, other, withdrawalErrors.mixed],
-    ["empty second", regular, "", withdrawalErrors.unavailable],
-    ["empty first", "", compound, withdrawalErrors.unavailable],
+    ["empty second", regular, "", withdrawalErrors.missing],
+    ["empty first", "", compound, withdrawalErrors.missing],
     [
       "unsupported prefix",
       regular,
       `0x03${regular.slice(4)}`,
-      withdrawalErrors.unavailable,
+      withdrawalErrors.missing,
     ],
     [
       "short credential",
       regular.slice(0, -2),
       regular,
-      withdrawalErrors.unavailable,
+      withdrawalErrors.missing,
     ],
     ["matching pair", regular, regular, null],
   ] as const)(
@@ -244,35 +244,46 @@ describe("the lookup where a manual entry may be offered", () => {
     lookup.mockResolvedValue(reply(body));
     const result = (await mount()).query.getCurrentResult();
     expect(isEmptyWithdrawal(result)).toBe(false);
+    // a good read without usable credentials: the message does not offer a
+    // Retry as the way out
     expect(checkProofWithdrawal(result)).toEqual({
       withdrawal: null,
-      error: withdrawalErrors.unavailable,
+      error: withdrawalErrors.missing,
     });
     expect(members).not.toHaveBeenCalled();
   });
 
-  it.each<[string, () => void]>([
-    ["a failed lookup", () => lookup.mockRejectedValue(new Error("404"))],
-    ["a failed membership", () => members.mockRejectedValue(new Error("500"))],
+  // a read that failed may be tried again; one that answered may not help
+  it.each<[string, () => void, "unavailable" | "missing"]>([
+    [
+      "a failed lookup",
+      () => lookup.mockRejectedValue(new Error("404")),
+      "unavailable",
+    ],
+    [
+      "a failed membership",
+      () => members.mockRejectedValue(new Error("500")),
+      "unavailable",
+    ],
     [
       "another member only",
       () => members.mockResolvedValue(cluster(`0x${"cd".repeat(48)}`)),
+      "missing",
     ],
-    ["no member", () => members.mockResolvedValue(cluster())],
+    ["no member", () => members.mockResolvedValue(cluster()), "missing"],
     [
       "a malformed membership",
       () => members.mockResolvedValue({ type: "", data: publicKey } as never),
+      "missing",
     ],
-  ])("blocks on %s, also after an empty reply", async (_, change) => {
+  ])("blocks on %s, also after an empty reply", async (_, change, error) => {
     const { query } = await mount();
     const shown = query.getCurrentResult();
     change();
     expect(await confirmEmptyWithdrawal(shown)).toBe(false);
     const result = query.getCurrentResult();
     expect(isEmptyWithdrawal(result)).toBe(false);
-    expect(checkProofWithdrawal(result).error).toBe(
-      withdrawalErrors.unavailable,
-    );
+    expect(checkProofWithdrawal(result).error).toBe(withdrawalErrors[error]);
   });
 
   it("ends when credentials appear, and gives them as the API's", async () => {
@@ -311,9 +322,7 @@ describe("the lookup where a manual entry may be offered", () => {
     const query = new QueryObserver(new QueryClient(), strict);
     const result = await query.refetch();
     expect(result.data).toBeNull();
-    expect(checkProofWithdrawal(result).error).toBe(
-      withdrawalErrors.unavailable,
-    );
+    expect(checkProofWithdrawal(result).error).toBe(withdrawalErrors.missing);
     expect(members).not.toHaveBeenCalled();
   });
 });

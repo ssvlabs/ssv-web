@@ -287,6 +287,10 @@ const operatorsInfo = (os: OsName, operators: Operator[]) => {
   return os === "windows" ? `"${json.replace(/"/g, '\\"')}"` : `'${json}'`;
 };
 
+/** The folder the command is run in, mounted at `path`, quoted for the system's shell. */
+const mountOf = (os: OsName, path: string) =>
+  os === "windows" ? `"%cd%:${path}"` : `"$(pwd)":${path}`;
+
 /** The ceremony command the page shows today, new and outdated client. */
 const legacyDkg = (
   os: OsName,
@@ -297,16 +301,15 @@ const legacyDkg = (
   nonce: number,
   validators: number,
 ) => {
-  const dir = os === "windows" ? "%cd%" : '"$(pwd)"';
   const ids = sortedPairs(operators)
     .map((o) => o.id)
     .join(",");
-  const mount = version === "3.1.1" ? "/ssv-dkg/data" : "/data";
+  const mount = mountOf(os, version === "3.1.1" ? "/ssv-dkg/data" : "/data");
   const tail =
     version === "3.1.1"
       ? "--logFilePath ./data/debug.log --outputPath ./data --tlsInsecure"
       : "--logFilePath /data/debug.log --outputPath /data";
-  return `docker pull ssvlabs/ssv-dkg:v${version} && docker run --rm -v ${dir}:${mount} -it "ssvlabs/ssv-dkg:v${version}" init --owner ${owner} --nonce ${nonce} --withdrawAddress ${WITHDRAWAL} --operatorIDs ${ids} --operatorsInfo ${operatorsInfo(os, operators)} --network ${chain} --validators ${validators} ${tail}`;
+  return `docker pull ssvlabs/ssv-dkg:v${version} && docker run --rm -v ${mount} -it "ssvlabs/ssv-dkg:v${version}" init --owner ${owner} --nonce ${nonce} --withdrawAddress ${WITHDRAWAL} --operatorIDs ${ids} --operatorsInfo ${operatorsInfo(os, operators)} --network ${chain} --validators ${validators} ${tail}`;
 };
 
 const popDkg = (
@@ -317,11 +320,10 @@ const popDkg = (
   nonce: number,
   validators: number,
 ) => {
-  const dir = os === "windows" ? "%cd%" : '"$(pwd)"';
   const ids = sortedPairs(operators)
     .map((o) => o.id)
     .join(",");
-  return `docker pull ${DKG_POP_IMAGE} && docker run --rm -v ${dir}:/ssv-dkg/data -it "${DKG_POP_IMAGE}" init --owner ${owner} --nonce ${nonce} --withdrawAddress ${WITHDRAWAL} --operatorIDs ${ids} --operatorsInfo ${operatorsInfo(os, operators)} --network ${network} --validators ${validators} --logFilePath ./data/debug.log --outputPath ./data --tlsInsecure`;
+  return `docker pull ${DKG_POP_IMAGE} && docker run --rm -v ${mountOf(os, "/ssv-dkg/data")} -it "${DKG_POP_IMAGE}" init --owner ${owner} --nonce ${nonce} --withdrawAddress ${WITHDRAWAL} --operatorIDs ${ids} --operatorsInfo ${operatorsInfo(os, operators)} --network ${network} --validators ${validators} --logFilePath ./data/debug.log --outputPath ./data --tlsInsecure`;
 };
 
 // ----- reading a command the way the tools read it ----------------------------
@@ -1015,6 +1017,63 @@ describe("ceremony command", () => {
         });
       }
     }
+  });
+
+  it("mounts a folder with a space, and a drive root, as one argument on Windows", async () => {
+    const k = await loadFor("windows");
+    const result = okContext(STAGE_HOODI, "pop");
+    const command = k.dkgInitCommandFor(targetOf(result, ready(result, 7)), {
+      dkgVersion: "4.0.0-hoodi.0",
+      operators: OPERATORS.slice(0, 4),
+      withdrawalAddress: WITHDRAWAL,
+      validatorsCount: 1,
+      os: "windows",
+    });
+    const plain = readDkgCommand("windows", command);
+    // `cmd` puts the folder in place of %cd% before docker splits the line
+    for (const folder of ["C:\\Users\\Jo Doe\\my keys", "C:\\", "D:\\keys"]) {
+      const read = readDkgCommand(
+        "windows",
+        command.replace("%cd%", () => folder),
+      );
+      expect(read.volume).toBe(`${folder}:/ssv-dkg/data`);
+      expect(read.image).toBe(plain.image);
+      expect(read.options).toEqual(plain.options);
+    }
+  });
+
+  it("says when a Windows command is too long for Command Prompt, and only then", async () => {
+    const k = await loadFor("windows");
+    const result = okContext(STAGE_HOODI, "pop");
+    // operator keys of the real length: base64 of an RSA-2048 public key PEM
+    const realistic = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        ...OPERATORS[i % OPERATORS.length],
+        id: i + 1,
+        public_key: String(i).padStart(2, "0") + "A".repeat(610),
+      }));
+    const commandFor = (count: number, os: "windows" | "linux") =>
+      k.dkgInitCommandFor(targetOf(result, ready(result, 7)), {
+        dkgVersion: "4.0.0-hoodi.0",
+        operators: realistic(count),
+        withdrawalAddress: WITHDRAWAL,
+        validatorsCount: 1,
+        os,
+      });
+    expect(k.CMD_MAX_COMMAND_LENGTH).toBe(8191);
+    for (const count of [4, 7, 10]) {
+      expect(k.exceedsCmdLimit(commandFor(count, "windows"), "windows")).toBe(
+        false,
+      );
+    }
+    const long = commandFor(13, "windows");
+    expect(long.length).toBeGreaterThan(8191);
+    expect(k.exceedsCmdLimit(long, "windows")).toBe(true);
+    // the limit is Command Prompt's: the other systems' commands are not held to it
+    expect(k.exceedsCmdLimit(commandFor(13, "linux"), "linux")).toBe(false);
+    expect(k.exceedsCmdLimit("x".repeat(8191), "windows")).toBe(false);
+    expect(k.exceedsCmdLimit("x".repeat(8192), "windows")).toBe(true);
+    expect(k.exceedsCmdLimit(undefined, "windows")).toBe(false);
   });
 
   it("counts validators per ceremony from 1 to 100, separately from registration transaction limits", async () => {

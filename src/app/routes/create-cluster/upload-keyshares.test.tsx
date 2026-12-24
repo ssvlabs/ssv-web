@@ -32,8 +32,26 @@ import type {
 } from "@/lib/registration/context";
 import type { AccountState } from "@/lib/registration/context-session";
 import type { Capacity } from "@/lib/registration/selection";
+import type * as SdkExports from "@/lib/registration/sdk";
 
 const HOODI_CHAIN_ID = 560048;
+/**
+ * Production Hoodi, whichever networks the build is configured with
+ * (`VITE_SSV_NETWORKS`): the files below are made for its registry, and the
+ * page rightly refuses them on any other deployment.
+ */
+const PROD_HOODI = {
+  networkId: HOODI_CHAIN_ID,
+  apiVersion: "v4",
+  apiNetwork: "hoodi",
+  api: "https://api.hoodi.ssv.network/api",
+  explorerUrl: "https://explorer.hoodi.ssv.network/",
+  insufficientBalanceUrl: "https://faucet.ssv.network",
+  googleTagSecret: "",
+  tokenAddress: "0x9F5d4Ec84fC4785788aB44F9de973cF34F7A038e",
+  setterContractAddress: "0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2",
+  getterContractAddress: "0x1CF2b0faf2137CeEfC308D79b0f5ed5EF8025D64",
+};
 const OWNER_A = "0x1111111111111111111111111111111111111111";
 const OWNER_B = "0x2222222222222222222222222222222222222222";
 const OPERATOR_IDS = [11, 25, 37, 42];
@@ -81,6 +99,9 @@ const world = vi.hoisted(() => {
     wizard: null as unknown,
     requestAccount: vi.fn(async () => undefined),
     capacityAsked: vi.fn(),
+    capacityRetry: vi.fn(),
+    /** The proof SDK's chunk does not load. */
+    sdkFails: false,
     navigate: vi.fn(),
     fetch: vi.fn(),
   };
@@ -94,9 +115,23 @@ vi.mock("@/hooks/use-registration-context", async () => {
       (useSyncExternalStore(store.subscribe, store.get) as World).registration,
   };
 });
+vi.mock("@/lib/registration/sdk", async (original) => {
+  const real = await original<typeof SdkExports>();
+  return {
+    ...real,
+    validateProofShares: (
+      ...args: Parameters<typeof real.validateProofShares>
+    ) =>
+      world.sdkFails
+        ? Promise.reject(
+            new TypeError("Failed to fetch dynamically imported module"),
+          )
+        : real.validateProofShares(...args),
+  };
+});
 vi.mock("@/hooks/keyshares/use-operators-usability", async () => {
   const { useSyncExternalStore } = await import("react");
-  const { store, capacityAsked } = world;
+  const { store, capacityAsked, capacityRetry } = world;
   return {
     useOperatorsUsability: () => ({ data: undefined }),
     // like the real one, it has no answer for a file that is not imported
@@ -106,7 +141,10 @@ vi.mock("@/hooks/keyshares/use-operators-usability", async () => {
         store.subscribe,
         store.get,
       ) as World;
-      return input.enabled ? capacity : { status: "loading" };
+      return {
+        ...(input.enabled ? capacity : { status: "loading" }),
+        retry: capacityRetry,
+      };
     },
   };
 });
@@ -248,17 +286,15 @@ const loadPage = async () => {
   vi.resetModules();
   const { createElement, StrictMode } = await import("react");
   const testing = await import("@testing-library/react");
-  const { networks } = await import("@/config/networks");
   const { createRegistrationContext, HOODI_PROOF_ACTIVATION } = await import(
     "@/lib/registration/context"
   );
   const { UploadKeyshares } = await import("./upload-keyshares");
   /** The Hoodi context in proof mode for an owner, as the session builds it. */
   const contextFor = (owner: string) => {
-    const entry = networks.find((n) => n.networkId === HOODI_CHAIN_ID);
     const head = HOODI_PROOF_ACTIVATION + 900;
     const result = createRegistrationContext({
-      entry: entry as never,
+      entry: PROD_HOODI as never,
       walletChainId: HOODI_CHAIN_ID,
       owner,
       isConnected: true,
@@ -387,6 +423,8 @@ describe("uploading a keyshares file with proofs", () => {
     world.store.now = { registration: account(NONCE), capacity: room };
     world.requestAccount.mockClear();
     world.capacityAsked.mockClear();
+    world.capacityRetry.mockClear();
+    world.sdkFails = false;
     world.navigate.mockReset();
     world.fetch.mockReset();
     apiWith();
@@ -638,6 +676,52 @@ describe("uploading a keyshares file with proofs", () => {
     expect(rows()).toEqual(items.map((item) => [keyOf(item), true]));
   });
 
+  it("ends the check with a Retry when the proof SDK does not load, and checks the file again on Retry", async () => {
+    world.sdkFails = true;
+    page.open();
+    choose(good);
+    await eventually(() =>
+      expect(shown()).toContain(
+        "could not be checked, because a part of this app did not load",
+      ),
+    );
+    await quiet();
+    expect(shown()).not.toContain("Validating keyshares...");
+    expect(button(/^Next$/)).toBeNull();
+    expect(rows()).toEqual([]);
+    expect(world.fetch).not.toHaveBeenCalled();
+    nothingHandedOn();
+
+    world.sdkFails = false;
+    click(/^Retry$/);
+    await nextOffered();
+    expect(rows()).toEqual(items.map((item) => [keyOf(item), true]));
+  });
+
+  it("offers a Retry that reads the operators' capacity again when it could not be read", async () => {
+    world.store.now = {
+      registration: account(NONCE),
+      capacity: { status: "failed" },
+    };
+    page.open();
+    choose(good);
+    await eventually(() =>
+      expect(shown()).toContain(
+        "The operators' remaining capacity could not be read",
+      ),
+    );
+    expect(button(/^Next$/)).toHaveProperty("disabled", true);
+    expect(world.capacityRetry).not.toHaveBeenCalled();
+    click(/^Retry$/);
+    expect(world.capacityRetry).toHaveBeenCalledTimes(1);
+    // nothing is selected until the read is in
+    expect(rows()).toEqual(items.map((item) => [keyOf(item), false]));
+    await set({ capacity: room });
+    expect(button(/^Retry$/)).toBeNull();
+    expect(rows()).toEqual(items.map((item) => [keyOf(item), true]));
+    expect(button(/^Next$/)).toHaveProperty("disabled", false);
+  });
+
   it("skips a validator that is already registered and hands on only the others", async () => {
     apiWith([keyOf(items[0])]);
     world.store.now = { registration: account(NONCE + 1), capacity: room };
@@ -753,6 +837,29 @@ describe("uploading a keyshares file with proofs", () => {
     await quiet();
     expect(disk.reads).toBe(2);
     nothingHandedOn();
+  });
+
+  it("no longer says the file changed once the owner removes it and chooses the file again", async () => {
+    page.open();
+    const disk = choose(good);
+    await nextOffered();
+    disk.next = async () => refused.owner;
+    click(/^Next$/);
+    await eventually(() =>
+      expect(shown()).toContain(
+        "The keyshares file changed since it was checked.",
+      ),
+    );
+    page.fireEvent.click(
+      page.screen.getByTestId("json-file-uploader-remove-btn"),
+    );
+    await eventually(() => expect(rows()).toEqual([]));
+    choose(good);
+    await nextOffered();
+    expect(shown()).not.toContain("The keyshares file changed");
+    expect(rows()).toEqual(items.map((item) => [keyOf(item), true]));
+    click(/^Next$/);
+    await eventually(() => expect(world.navigate).toHaveBeenCalledTimes(1));
   });
 
   it("does not move on when the account's nonce changes while Next is checking", async () => {

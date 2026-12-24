@@ -202,6 +202,28 @@ export const generateSSVKeysCMD = ({
   ]);
 };
 
+/** The longest command line Windows Command Prompt (cmd.exe) accepts. */
+export const CMD_MAX_COMMAND_LENGTH = 8191;
+
+/** Whether the command for the selected system is too long for cmd.exe. */
+export const exceedsCmdLimit = (
+  command: string | null | undefined,
+  os: string,
+): boolean =>
+  os === "windows" &&
+  typeof command === "string" &&
+  command.length > CMD_MAX_COMMAND_LENGTH;
+
+/**
+ * The `docker run -v` argument that mounts the folder the command is run in,
+ * quoted so that a folder with a space stays one argument. On Windows (`cmd`)
+ * the quotes go around the whole argument: a quote right after `%cd%` would
+ * be read as escaped by the backslash that ends a drive root (`C:\`).
+ */
+export const dkgMount =
+  (os: ReturnType<typeof getOSName>) => (containerPath: string) =>
+    os === "windows" ? `"%cd%:${containerPath}"` : `"$(pwd)":${containerPath}`;
+
 type GenerateSSVKeysDockerCMDParams = {
   operators: Operator[];
   /** The ceremony client's own network name; by default from the chain. */
@@ -245,7 +267,7 @@ export const generateSSVKeysDockerCMD = ({
     (chainId === 1 ? "mainnet" : getChainName(chainId)?.toLowerCase());
   const sortedOperators = sortOperators(operators);
   const operatorIds = sortedOperators.map((op) => op.id).join(",");
-  const dynamicFullPath = os === "windows" ? "%cd%" : '"$(pwd)"';
+  const mount = dkgMount(os);
 
   const compoundingFlags = clsx([
     "--compounding",
@@ -263,7 +285,7 @@ export const generateSSVKeysDockerCMD = ({
 
     return clsx([
       `docker pull ssvlabs/ssv-dkg:v${ver} &&`,
-      `docker run --rm -v ${dynamicFullPath}:/ssv-dkg/data`,
+      `docker run --rm -v ${mount("/ssv-dkg/data")}`,
       `-it "ssvlabs/ssv-dkg:v${ver}"`,
       isReshare ? "reshare" : "resign",
       `--withdrawAddress ${withdrawalAddress}`,
@@ -292,9 +314,7 @@ export const generateSSVKeysDockerCMD = ({
 
   return clsx([
     `docker pull ssvlabs/ssv-dkg:v${ver} &&`,
-    `docker run --rm -v ${dynamicFullPath}:/${
-      isOldVersion ? "data" : "ssv-dkg/data"
-    }`,
+    `docker run --rm -v ${mount(isOldVersion ? "/data" : "/ssv-dkg/data")}`,
     `-it "ssvlabs/ssv-dkg:v${ver}" init`,
     `--owner ${account}`,
     `--nonce ${nonce}`,

@@ -26,6 +26,7 @@ import {
 import type { AccountReadResult } from "@/lib/registration/context-account";
 import {
   DKG_VERSIONS,
+  dkgMount,
   dkgPopImage,
   isDkgPopVersion,
   isFurtherCheckCurrent,
@@ -924,9 +925,8 @@ export const ceremonyCommandFor = (
   );
   const ids = (operators: readonly CeremonyOperator[]) =>
     operators.map((o) => o.id).join(",");
-  const mount = os === "windows" ? "%cd%" : '"$(pwd)"';
   return [
-    `docker pull ${image} && docker run --rm -v ${mount}:/ssv-dkg/data -it "${image}" ${request.kind}`,
+    `docker pull ${image} && docker run --rm -v ${dkgMount(os)("/ssv-dkg/data")} -it "${image}" ${request.kind}`,
     `--operatorIDs ${ids(request.operators)}`,
     ...(request.newOperators
       ? [`--newOperatorIDs ${ids(request.newOperators)}`]

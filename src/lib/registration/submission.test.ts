@@ -4562,3 +4562,195 @@ describe("the cluster read against the replies the deployment APIs give", () => 
     });
   });
 });
+
+// ===========================================================================
+
+describe("a registration mined in this page session: the account's nonce is past its validators, whatever the API reads", () => {
+  beforeAll(loadAll, 120_000);
+
+  const receipt = (hash: string): SentReceipt => ({
+    transactionHash: hash,
+    status: "success",
+    blockNumber: 1234n,
+    blockHash: `0x${sha("block")}`,
+  });
+  /** A page session with the final check wired to it, as the page wires it. */
+  const page = () => {
+    const session = ses.createSubmissionSession();
+    const sends: {
+      resolve: (r: SentReceipt) => void;
+      onHash: (h: string) => void;
+    }[] = [];
+    let after: SessionExports.AfterMinedResult = {
+      indexed: false,
+      reorg: false,
+    };
+    const click = async (c: ImportCase, apiNonce: number, world?: World) => {
+      const w = world ?? worldFor(c.deployment, c.intent, c.bytes, apiNonce);
+      const submitter = ses.createSubmitter({
+        session,
+        check: (intent) =>
+          sub.runFinalCheck(intent, {
+            ...ioFor(w),
+            minedNonce: (context) =>
+              ses.minedNonceFloor(
+                session.get(),
+                sub.registrationAccountKey(context),
+              ),
+          }),
+        send: (_, onHash) =>
+          new Promise<SentReceipt>((resolve) =>
+            sends.push({ resolve, onHash }),
+          ),
+        afterMined: async () => after,
+        readReceipt: async () => null,
+      });
+      const scope = sub.submissionScope(w.wallet.chainId, w.wallet.address);
+      const result = await submitter.click(c.intent, scope);
+      return {
+        result,
+        attempt: ses.latestAttempt(session.get(), scope)!,
+      };
+    };
+    /** The wallet's request of the latest click is mined. */
+    const mine = async (label: string) => {
+      const hash = `0x${sha(label)}`;
+      const sent = sends[sends.length - 1];
+      sent.onHash(hash);
+      sent.resolve(receipt(hash));
+      await tick();
+      await tick();
+    };
+    return {
+      session,
+      sends,
+      click,
+      mine,
+      setAfter: (a: SessionExports.AfterMinedResult) => (after = a),
+    };
+  };
+  const floorOf = (
+    session: SessionExports.SubmissionSession,
+    context: RegistrationContext,
+  ) => ses.minedNonceFloor(session.get(), sub.registrationAccountKey(context));
+
+  it("the decision refuses a read below the mined nonce as behind, also when it equals the shares' nonce", async () => {
+    const c = await importCase("hoodi", 4, 2, 50);
+    const decideWith = async (apiNonce: number, minedNonce: number | null) => {
+      const world = worldFor(c.deployment, c.intent, c.bytes, apiNonce);
+      return sub.decideSubmission(c.intent, {
+        ...(await freshFor(world, c.intent)),
+        minedNonce,
+      });
+    };
+    expect(await decideWith(50, 52)).toEqual({
+      ok: false,
+      reason: "nonce-behind",
+      nonce: { shares: 50, account: 50, mined: 52 },
+    });
+    expect(refusal(await decideWith(51, 52))).toBe("nonce-behind");
+    expect(refusal(await decideWith(49, 52))).toBe("nonce-behind");
+    // the API has caught up: the shares' own nonce decides again
+    expect(refusal(await decideWith(52, 52))).toBe("nonce-advanced");
+    expect(refusal(await decideWith(53, 52))).toBe("nonce-advanced");
+    // nothing mined, or nothing the read is below
+    for (const mined of [null, 0, 49, 50]) {
+      const sent = await decideWith(50, mined);
+      expect(sent).toMatchObject({
+        ok: true,
+        account: { key: sub.registrationAccountKey(c.context), nonce: 50 },
+      });
+    }
+  });
+
+  it("says that a mined registration is not shown yet, and to try again", () => {
+    const text = sub.submissionRefusalText("nonce-behind", {
+      shares: 50,
+      account: 50,
+      mined: 52,
+    });
+    expect(text).toMatch(/was mined/);
+    expect(text).toMatch(/read as 50/);
+    expect(text).toMatch(/at least 52/);
+    expect(text).toMatch(/Nothing was sent.*again/);
+  });
+
+  it("a second registration gets no wallet request while the API still reads the nonce the mined one used", async () => {
+    const first = await importCase("hoodi", 4, 2, 50);
+    // other validators, whose shares were made for the nonce the API still reads
+    const second = await importCase("hoodi", 4, 1, 50);
+    const p = page();
+    expect(floorOf(p.session, first.context)).toBeNull();
+    expect((await p.click(first, 50)).result).toEqual({ sent: true });
+    // sent and not mined yet: nothing is known about the nonce
+    expect(floorOf(p.session, first.context)).toBeNull();
+    await p.mine("first");
+    expect(
+      ses.latestAttempt(p.session.get(), "560048|" + OWNER_A.toLowerCase()),
+    ).toMatchObject({ phase: "mined", validators: 2 });
+    expect(floorOf(p.session, first.context)).toBe(52);
+
+    // the indexer is late: the API still reads 50, then 51
+    for (const apiNonce of [50, 51]) {
+      const { result, attempt } = await p.click(second, apiNonce);
+      expect(result).toEqual({ sent: false, reason: "nonce-behind" });
+      expect(attempt).toMatchObject({
+        phase: "refused",
+        refusal: "nonce-behind",
+        refusalNonce: { shares: 50, account: apiNonce, mined: 52 },
+      });
+    }
+    expect(p.sends).toHaveLength(1);
+
+    // the API caught up: these shares are for a used nonce
+    expect((await p.click(second, 52)).result).toEqual({
+      sent: false,
+      reason: "nonce-advanced",
+    });
+    expect(p.sends).toHaveLength(1);
+    // and shares made for the current nonce are sent
+    const third = await importCase("hoodi", 4, 1, 52);
+    expect((await p.click(third, 52)).result).toEqual({ sent: true });
+    expect(p.sends).toHaveLength(2);
+    await p.mine("third");
+    expect(floorOf(p.session, first.context)).toBe(53);
+  });
+
+  it("does not hold back another owner or another deployment", async () => {
+    const first = await importCase("hoodi", 4, 2, 50);
+    const p = page();
+    await p.click(first, 50);
+    await p.mine("first");
+    expect(floorOf(p.session, first.context)).toBe(52);
+    expect(floorOf(p.session, contextFor("hoodi-stage"))).toBeNull();
+    expect(floorOf(p.session, { ...first.context, owner: OWNER_B })).toBeNull();
+    // the same owner on the other deployment, whose API reads nonce 50
+    const stage = await importCase("hoodi-stage", 4, 1, 50);
+    expect((await p.click(stage, 50)).result).toEqual({ sent: true });
+    expect(p.sends).toHaveLength(2);
+  });
+
+  it("counts only a registration that was mined and not seen reorganized", async () => {
+    const c = await importCase("hoodi", 4, 2, 50);
+    // a refused click and a request still with the wallet
+    const p = page();
+    expect((await p.click(c, 51)).result.sent).toBe(false);
+    await p.click(c, 50);
+    expect(floorOf(p.session, c.context)).toBeNull();
+    // mined, then seen reorganized
+    await p.mine("c");
+    expect(floorOf(p.session, c.context)).toBe(52);
+    const id = ses.latestAttempt(
+      p.session.get(),
+      "560048|" + OWNER_A.toLowerCase(),
+    )!.id;
+    p.session.dispatch({ type: "reorg", id });
+    expect(floorOf(p.session, c.context)).toBeNull();
+    // a receipt whose block could not be verified
+    const q = page();
+    q.setAfter({ blockUnverified: true });
+    await q.click(c, 50);
+    await q.mine("c");
+    expect(floorOf(q.session, c.context)).toBeNull();
+  });
+});

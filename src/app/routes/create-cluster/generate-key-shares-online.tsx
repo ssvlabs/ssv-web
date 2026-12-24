@@ -38,6 +38,7 @@ import { useForm } from "react-hook-form";
 import { useNavigate } from "react-router-dom";
 import { ref } from "valtio";
 import { useAccount } from "@/hooks/account/use-account";
+import { useAccount as useWalletAccount } from "wagmi";
 import { z } from "zod";
 import { Text } from "@/components/ui/text";
 import { CiLock } from "react-icons/ci";
@@ -70,6 +71,12 @@ const schema = z.object({
 type TargetSource = {
   /** Identity of the registration the shares are for; null when none. */
   contextKey: string | null;
+  /**
+   * The wallet account and network now, for a page whose registration may
+   * only become known while `prepare` waits (the network's latest data being
+   * late); null when no wallet is connected, or when nothing is waited for.
+   */
+  walletKey: string | null;
   /** Shown above the form when no registration can start now. */
   notice: string | null;
   /** Checked before the keystore is opened: a refusal or what to finish. */
@@ -104,10 +111,20 @@ const MainnetKeySharesOnline: FCProps = (props) => {
   return (
     <KeySharesForm
       {...props}
-      source={{ contextKey, notice: null, prepare, checkDeclaredKey: false }}
+      source={{
+        contextKey,
+        walletKey: null,
+        notice: null,
+        prepare,
+        checkDeclaredKey: false,
+      }}
     />
   );
 };
+
+/** A wallet account on a network, as `TargetSource.walletKey` names it. */
+const walletKeyOf = (chainId: number, owner: string) =>
+  `${chainId}|${owner.toLowerCase()}`;
 
 const READY_WAIT_MS = 20_000;
 const READY_POLL_MS = 200;
@@ -135,6 +152,12 @@ const BoundKeySharesOnline: FCProps = (props) => {
   }, [result, account.status, requestAccount]);
 
   const contextKey = result.ok ? result.context.key : null;
+  // the same wallet account and network the registration context is made for
+  const wallet = useWalletAccount();
+  const walletKey =
+    wallet.address && wallet.chainId !== undefined
+      ? walletKeyOf(wallet.chainId, wallet.address)
+      : null;
   const hold = result.ok && result.context.mode === "hold";
   const prepare = useCallback(async () => {
     const until = Date.now() + READY_WAIT_MS;
@@ -164,6 +187,7 @@ const BoundKeySharesOnline: FCProps = (props) => {
       {...props}
       source={{
         contextKey,
+        walletKey,
         notice: hold
           ? describeGenerationError(new ShareGenerationError("hold"))
           : null,
@@ -210,6 +234,8 @@ const KeySharesForm: FC<{ source: TargetSource }> = ({ source }) => {
   const createShares = useCreateShares(source.contextKey);
   const contextKeyRef = useRef(source.contextKey);
   contextKeyRef.current = source.contextKey;
+  const walletKeyRef = useRef(source.walletKey);
+  walletKeyRef.current = source.walletKey;
   const [isGenerating, setGenerating] = useState(false);
 
   const operatorsIds = useSelectedOperatorIds();
@@ -220,13 +246,34 @@ const KeySharesForm: FC<{ source: TargetSource }> = ({ source }) => {
     const selected = operators.data;
     if (!file || !selected) return;
     // the registration the shares are for, fixed before the key is read
-    const contextKey = contextKeyRef.current;
+    const clickedKey = contextKeyRef.current;
+    const clickedWallet = walletKeyRef.current;
+    // The shares are for the keystore of this click only: once the owner
+    // replaces or removes the file, this run makes and hands on nothing, and
+    // has nothing to tell about the file now on the page.
+    const sameFile = () => state.keystoresFile.files?.[0] === file;
     setGenerating(true);
     try {
       const prepared = await source.prepare();
       if (!prepared.ok) throw prepared.error;
       const keys = await extractKeys({ file, password: data.password });
       const target = await prepared.finish();
+      if (!sameFile()) return;
+      // With no registration known at the click (the network's latest data
+      // was late), `prepare` waited for one. It is used only if it is for the
+      // wallet account and network of the click; from here on any change of
+      // it is refused like every other.
+      let contextKey = clickedKey;
+      if (contextKey === null && target.kind === "bound") {
+        if (
+          clickedWallet === null ||
+          clickedWallet !==
+            walletKeyOf(target.context.chainId, target.context.owner)
+        ) {
+          throw new ShareGenerationError("context-changed");
+        }
+        contextKey = target.context.key;
+      }
       const shares = await createShares.generate(
         {
           target,
@@ -239,10 +286,12 @@ const KeySharesForm: FC<{ source: TargetSource }> = ({ source }) => {
         },
         contextKey,
       );
+      if (!sameFile()) return;
       state.shares = [shares.payload];
       state.sharesBinding = shares.binding ? ref(shares.binding) : null;
       navigate("../effective-balance");
     } catch (error) {
+      if (!sameFile()) return;
       form.setValue("password", "");
       form.setError("password", { message: describeGenerationError(error) });
     } finally {

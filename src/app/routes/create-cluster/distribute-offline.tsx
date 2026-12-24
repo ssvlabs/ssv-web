@@ -15,6 +15,7 @@ import { Link } from "react-router-dom";
 import {
   DockerInstructions,
   LegacyDockerInstructions,
+  useInitForm,
 } from "@/components/offline-generation/docker-instructions";
 import {
   LegacySSVKeysInstructions,
@@ -26,6 +27,7 @@ import { NavigateBackBtn } from "@/components/ui/navigate-back-btn";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useRegistrationContext } from "@/hooks/use-registration-context";
 import { readRegistrationAccount } from "@/lib/registration/context-account";
+import type { AccountState } from "@/lib/registration/context-session";
 import type {
   OfflineCommandTarget,
   OfflineCommandTargetResult,
@@ -123,9 +125,29 @@ const useOfflineCommand = ({
     };
   }, [requestAccount]);
 
+  // The account is read again each time the owner comes back to the page.
+  // While that read is out, the account last read for the same context stays
+  // in use, so the command stays on the page and the first click after coming
+  // back is not lost. A Copy or a Next never relies on it: each reads the
+  // account itself at the click. A read that failed or was discarded is not
+  // brought back.
+  const lastAccount = useRef<AccountState | null>(null);
+  if (registration.account.status === "ready") {
+    lastAccount.current = registration.account;
+  } else if (
+    registration.account.status !== "loading" ||
+    registration.account.contextKey !== lastAccount.current?.contextKey
+  ) {
+    lastAccount.current = null;
+  }
+  const account =
+    registration.account.status === "loading" && lastAccount.current
+      ? lastAccount.current
+      : registration.account;
+
   const resolved = resolveOfflineCommandTarget({
     result: registration.result,
-    account: registration.account,
+    account,
   });
 
   // what the copier reads when a click's checks are in or its write has
@@ -290,6 +312,11 @@ const ContextDistributeOffline: FC = () => {
     operators: shownOperators,
     readHealth: health.readFresh,
   });
+  // The init form lives here, above the instructions: they leave the page
+  // while one health reply names an operator as not ready, or while the
+  // context gives no command (a head that looks too old after a wake), and
+  // what the owner entered must still be there when they come back.
+  const init = useInitForm("hoodi");
   const isPop = offline.kind === "pop";
   // A proof ceremony needs every operator on the same reviewed proof release,
   // and a complete health reply for the selection.
@@ -343,6 +370,7 @@ const ContextDistributeOffline: FC = () => {
         <DockerInstructions
           operators={operators.data ?? []}
           offline={offline}
+          init={init}
           target={dkgTarget}
           pending={dkgPending}
         />
@@ -398,6 +426,7 @@ const ContextDistributeOffline: FC = () => {
       <DockerInstructions
         operators={shownOperators}
         offline={offline}
+        init={init}
         dkgVersion={popCheck?.ok ? popCheck.version : undefined}
         target={held ? null : dkgTarget}
         pending={

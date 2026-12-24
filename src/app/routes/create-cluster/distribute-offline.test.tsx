@@ -70,6 +70,8 @@ const api = vi.hoisted(() => ({
 const stage = vi.hoisted(() => ({
   result: {} as object,
   account: {} as object,
+  /** Renders the open page again with the values above. */
+  renders: new Set<() => void>(),
   ceremony: {
     dkgCeremonyState: {
       validatorsAmount: 1,
@@ -78,13 +80,24 @@ const stage = vi.hoisted(() => ({
     },
   },
 }));
-vi.mock("@/hooks/use-registration-context", () => ({
-  useRegistrationContext: () => ({
-    result: stage.result,
-    account: stage.account,
-    requestAccount: api.requestAccount,
-  }),
-}));
+vi.mock("@/hooks/use-registration-context", async () => {
+  const { useEffect, useReducer } = await import("react");
+  return {
+    useRegistrationContext: () => {
+      // lets a test change the context or the account under an open page
+      const [, render] = useReducer((count: number) => count + 1, 0);
+      useEffect(() => {
+        stage.renders.add(render);
+        return () => void stage.renders.delete(render);
+      }, []);
+      return {
+        result: stage.result,
+        account: stage.account,
+        requestAccount: api.requestAccount,
+      };
+    },
+  };
+});
 vi.mock("@/lib/registration/context-account", () => ({
   readRegistrationAccount: api.account,
 }));
@@ -358,6 +371,18 @@ describe("the offline command for a Hoodi registration", () => {
     click(/^Copy$/);
     await page.waitFor(() => expect(button(/^Copied$/)).toBeTruthy());
   };
+  /** The context hook reports something else to the open page. */
+  const report = (change: { result?: object; account?: object }) =>
+    page.act(() => {
+      Object.assign(stage, change);
+      stage.renders.forEach((render) => render());
+    });
+  const input = (name: string) =>
+    document.querySelector<HTMLInputElement>(`input[name="${name}"]`);
+  const tab = (name: RegExp) => page.screen.getByRole("tab", { name });
+  const selectTab = (name: RegExp) => page.fireEvent.mouseDown(tab(name));
+  const selected = (name: RegExp) =>
+    tab(name).getAttribute("data-state") === "active";
   /** What the health service was asked: exactly the selected operators. */
   const asked = [
     operators.map(({ id, dkg_address }) => ({
@@ -418,6 +443,167 @@ describe("the offline command for a Hoodi registration", () => {
     await page.waitFor(() => expect(button(/^Copied$/)).toBeTruthy());
     expect(writes).toEqual([text]);
     expect(api.account).toHaveBeenCalledTimes(1);
+  });
+
+  describe("the values the owner entered", () => {
+    /** The command's validator count and withdrawal type, as written. */
+    const tail = (text: string) =>
+      text.slice(text.indexOf("--validators ")).split(" --logFilePath")[0];
+
+    it("makes a compounding command with the count and the amount entered", async () => {
+      page.open();
+      await page.waitFor(() => expect(input("validators")).toBeTruthy());
+      expect(selected(/^Compounding$/)).toBe(true);
+      page.fireEvent.input(input("validators")!, { target: { value: "5" } });
+      page.fireEvent.input(input("effectiveBalance")!, {
+        target: { value: "100" },
+      });
+      await enter();
+      const text = await page.waitFor(() => {
+        expect(command()).toBeTruthy();
+        return command()!;
+      });
+      // 100 ETH in Gwei
+      expect(tail(text)).toBe(
+        "--validators 5 --compounding --amount 100000000000",
+      );
+      expect(text).toContain(`--withdrawAddress ${withdrawal} `);
+      // and the copy is that command
+      await copied();
+      expect(writes).toEqual([text]);
+    });
+
+    it("makes a regular command with the count entered, and no amount", async () => {
+      page.open();
+      await page.waitFor(() => expect(input("validators")).toBeTruthy());
+      // an amount entered on the other tab is not used
+      page.fireEvent.input(input("effectiveBalance")!, {
+        target: { value: "100" },
+      });
+      selectTab(/^Regular Withdrawals$/);
+      await page.waitFor(() =>
+        expect(selected(/^Regular Withdrawals$/)).toBe(true),
+      );
+      expect(input("effectiveBalance")).toBeNull();
+      page.fireEvent.input(input("validators")!, { target: { value: "12" } });
+      await enter();
+      const text = await page.waitFor(() => {
+        expect(command()).toBeTruthy();
+        return command()!;
+      });
+      expect(tail(text)).toBe("--validators 12");
+      expect(text).not.toContain("--compounding");
+      expect(text).not.toContain("--amount");
+      await copied();
+      expect(writes).toEqual([text]);
+      // back on the first tab, the command is the compounding one again
+      selectTab(/^Compounding$/);
+      await page.waitFor(() =>
+        expect(command() && tail(command()!)).toBe(
+          "--validators 12 --compounding --amount 100000000000",
+        ),
+      );
+      expect(button(/^Copied$/)).toBeNull();
+    });
+  });
+
+  describe("while the account is read again for the page", () => {
+    const loading = {
+      status: "loading",
+      requestId: 2,
+      contextKey: context.key,
+    };
+    /** The owner returns to the window, which starts an account read. */
+    const returnToWindow = () => {
+      const reads = api.requestAccount.mock.calls.length;
+      page.act(() => void window.dispatchEvent(new Event("focus")));
+      expect(api.requestAccount.mock.calls.length).toBeGreaterThan(reads);
+      report({ account: loading });
+    };
+
+    it("keeps the command and its copy, and the first Next click goes on after its own account read", async () => {
+      const text = await withCommand();
+      await copied();
+      returnToWindow();
+      expect(command()).toBe(text);
+      expect(button(/^Copied$/)).toBeTruthy();
+      expect(button(/^Next$/)).toHaveProperty("disabled", false);
+      const account = deferred<object>();
+      api.account.mockReturnValueOnce(account.promise);
+      click(/^Next$/);
+      // the click reads the account itself and waits for that read
+      await page.waitFor(() => expect(api.account).toHaveBeenCalledTimes(2));
+      await quiet();
+      expect(shown()).not.toContain("the ceremony summary page");
+      account.resolve(accountRead());
+      await page.waitFor(() =>
+        expect(shown()).toContain("the ceremony summary page"),
+      );
+      expect(writes).toEqual([text]);
+    });
+
+    it("copies at the first click, after the click's own account read", async () => {
+      const text = await withCommand();
+      returnToWindow();
+      expect(command()).toBe(text);
+      await copied();
+      expect(api.account).toHaveBeenCalledTimes(1);
+      expect(writes).toEqual([text]);
+    });
+
+    it("copies nothing when the click's own read finds another nonce", async () => {
+      const text = await withCommand();
+      returnToWindow();
+      api.account.mockResolvedValue(accountRead(8));
+      click(/^Copy$/);
+      await page.waitFor(() =>
+        expect(shown()).toContain("Your account nonce changed"),
+      );
+      expect(writes).toEqual([]);
+      expect(button(/^Copied$/)).toBeNull();
+      // and the page's read brings the command for the new nonce
+      report({
+        account: { status: "ready", contextKey: context.key, nonce: 8 },
+      });
+      expect(command()).toBe(text.replace("--nonce 7 ", "--nonce 8 "));
+    });
+
+    it("shows the new nonce's command, not copied, once the read is in", async () => {
+      const text = await withCommand();
+      await copied();
+      returnToWindow();
+      report({
+        account: { status: "ready", contextKey: context.key, nonce: 8 },
+      });
+      expect(command()).toBe(text.replace("--nonce 7 ", "--nonce 8 "));
+      expect(button(/^Copied$/)).toBeNull();
+      expect(button(/^Next$/)).toHaveProperty("disabled", true);
+    });
+
+    it.each([
+      [
+        "fails",
+        { status: "failed", contextKey: context.key, reason: "unavailable" },
+        /could not read your account nonce/,
+      ],
+      [
+        "is for another context",
+        { status: "loading", requestId: 3, contextKey: "another context" },
+        /Loading your account nonce/,
+      ],
+      ["is discarded", idle, /Loading your account nonce/],
+    ])("shows no command when the read %s", async (_, account, notice) => {
+      await withCommand();
+      await copied();
+      returnToWindow();
+      report({ account });
+      expect(command()).toBeUndefined();
+      expect(shown()).toMatch(notice);
+      expect(button(/^Next$/)).toHaveProperty("disabled", true);
+      // a later read does not bring the old account back
+      report({ account: loading });
+      expect(command()).toBeUndefined();
+    });
   });
 
   it.each(NOT_CURRENT)(
@@ -517,6 +703,33 @@ describe("the offline command for a Hoodi registration", () => {
       expect(field()?.value).toBe(withdrawal);
     });
 
+    it("keeps what the owner entered, and the selected tab, when one reply names an operator that the next finds healthy", async () => {
+      page.open();
+      await page.waitFor(() => expect(input("validators")).toBeTruthy());
+      selectTab(/^Regular Withdrawals$/);
+      page.fireEvent.input(input("validators")!, { target: { value: "3" } });
+      await enter();
+      const text = await page.waitFor(() => {
+        expect(command()).toBeTruthy();
+        return command()!;
+      });
+      const now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(now + 60_000);
+      api.health.mockResolvedValueOnce(health({ 25: { isHealthy: false } }));
+      page.act(() => page.comeBack());
+      await page.waitFor(() => expect(shown()).toMatch(/DKG Disabled/));
+      expect(document.querySelector("form")).toBeNull();
+      clock.mockReturnValue(now + 120_000);
+      page.act(() => page.comeBack());
+      await page.waitFor(() => expect(command()).toBe(text));
+      expect(text).toContain("--validators 3");
+      expect(text).not.toContain("--compounding");
+      expect(selected(/^Regular Withdrawals$/)).toBe(true);
+      expect(input("validators")?.value).toBe("3");
+      expect(field()?.value).toBe(withdrawal);
+      expect(button(/^Confirmed$/)).toBeTruthy();
+    });
+
     it("shows the operators that are not ready when the new reply names one", async () => {
       await stale();
       api.health.mockResolvedValue(health({ 25: { isHealthy: false } }));
@@ -524,6 +737,39 @@ describe("the offline command for a Hoodi registration", () => {
       await page.waitFor(() => expect(shown()).toMatch(/DKG Disabled/));
       expect(command()).toBeUndefined();
     });
+  });
+
+  it("keeps what the owner entered, and the selected tab, when the context gives no command for a moment", async () => {
+    page.open();
+    await page.waitFor(() => expect(input("validators")).toBeTruthy());
+    selectTab(/^Regular Withdrawals$/);
+    page.fireEvent.input(input("validators")!, { target: { value: "3" } });
+    await enter();
+    const text = await page.waitFor(() => {
+      expect(command()).toBeTruthy();
+      return command()!;
+    });
+    await copied();
+    // the first chain read after a long sleep fails: the head looks too old
+    report({ result: { ok: false, reason: "stalled-head" }, account: idle });
+    expect(shown()).toMatch(/latest block of the network looks too old/);
+    expect(command()).toBeUndefined();
+    expect(document.querySelector("form")).toBeNull();
+    // the same context is back; its account is read again
+    report({
+      result: { ok: true, context },
+      account: { status: "loading", requestId: 2, contextKey: context.key },
+    });
+    expect(command()).toBeUndefined();
+    expect(button(/^Next$/)).toHaveProperty("disabled", true);
+    report({ account: { status: "ready", contextKey: context.key, nonce: 7 } });
+    expect(command()).toBe(text);
+    expect(text).toContain("--validators 3");
+    expect(text).not.toContain("--compounding");
+    expect(selected(/^Regular Withdrawals$/)).toBe(true);
+    expect(input("validators")?.value).toBe("3");
+    expect(input("withdrawalAddress")?.value).toBe(withdrawal);
+    expect(button(/^Confirmed$/)).toBeTruthy();
   });
 
   it("does not go on before the shown command is copied", async () => {

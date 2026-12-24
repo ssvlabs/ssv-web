@@ -99,6 +99,7 @@ const world = vi.hoisted(() => {
     wizard: null as unknown,
     requestAccount: vi.fn(async () => undefined),
     capacityAsked: vi.fn(),
+    capacityRetry: vi.fn(),
     /** The proof SDK's chunk does not load. */
     sdkFails: false,
     navigate: vi.fn(),
@@ -130,7 +131,7 @@ vi.mock("@/lib/registration/sdk", async (original) => {
 });
 vi.mock("@/hooks/keyshares/use-operators-usability", async () => {
   const { useSyncExternalStore } = await import("react");
-  const { store, capacityAsked } = world;
+  const { store, capacityAsked, capacityRetry } = world;
   return {
     useOperatorsUsability: () => ({ data: undefined }),
     // like the real one, it has no answer for a file that is not imported
@@ -140,7 +141,10 @@ vi.mock("@/hooks/keyshares/use-operators-usability", async () => {
         store.subscribe,
         store.get,
       ) as World;
-      return input.enabled ? capacity : { status: "loading" };
+      return {
+        ...(input.enabled ? capacity : { status: "loading" }),
+        retry: capacityRetry,
+      };
     },
   };
 });
@@ -419,6 +423,7 @@ describe("uploading a keyshares file with proofs", () => {
     world.store.now = { registration: account(NONCE), capacity: room };
     world.requestAccount.mockClear();
     world.capacityAsked.mockClear();
+    world.capacityRetry.mockClear();
     world.sdkFails = false;
     world.navigate.mockReset();
     world.fetch.mockReset();
@@ -693,6 +698,30 @@ describe("uploading a keyshares file with proofs", () => {
     expect(rows()).toEqual(items.map((item) => [keyOf(item), true]));
   });
 
+  it("offers a Retry that reads the operators' capacity again when it could not be read", async () => {
+    world.store.now = {
+      registration: account(NONCE),
+      capacity: { status: "failed" },
+    };
+    page.open();
+    choose(good);
+    await eventually(() =>
+      expect(shown()).toContain(
+        "The operators' remaining capacity could not be read",
+      ),
+    );
+    expect(button(/^Next$/)).toHaveProperty("disabled", true);
+    expect(world.capacityRetry).not.toHaveBeenCalled();
+    click(/^Retry$/);
+    expect(world.capacityRetry).toHaveBeenCalledTimes(1);
+    // nothing is selected until the read is in
+    expect(rows()).toEqual(items.map((item) => [keyOf(item), false]));
+    await set({ capacity: room });
+    expect(button(/^Retry$/)).toBeNull();
+    expect(rows()).toEqual(items.map((item) => [keyOf(item), true]));
+    expect(button(/^Next$/)).toHaveProperty("disabled", false);
+  });
+
   it("skips a validator that is already registered and hands on only the others", async () => {
     apiWith([keyOf(items[0])]);
     world.store.now = { registration: account(NONCE + 1), capacity: room };
@@ -808,6 +837,29 @@ describe("uploading a keyshares file with proofs", () => {
     await quiet();
     expect(disk.reads).toBe(2);
     nothingHandedOn();
+  });
+
+  it("no longer says the file changed once the owner removes it and chooses the file again", async () => {
+    page.open();
+    const disk = choose(good);
+    await nextOffered();
+    disk.next = async () => refused.owner;
+    click(/^Next$/);
+    await eventually(() =>
+      expect(shown()).toContain(
+        "The keyshares file changed since it was checked.",
+      ),
+    );
+    page.fireEvent.click(
+      page.screen.getByTestId("json-file-uploader-remove-btn"),
+    );
+    await eventually(() => expect(rows()).toEqual([]));
+    choose(good);
+    await nextOffered();
+    expect(shown()).not.toContain("The keyshares file changed");
+    expect(rows()).toEqual(items.map((item) => [keyOf(item), true]));
+    click(/^Next$/);
+    await eventually(() => expect(world.navigate).toHaveBeenCalledTimes(1));
   });
 
   it("does not move on when the account's nonce changes while Next is checking", async () => {

@@ -167,7 +167,7 @@ export type ImportPhase = "blocked" | "hold" | "waiting" | "refused" | "ready";
 export interface ImportNotice {
   kind: "info" | "warning" | "error";
   text: string;
-  retry?: "account" | "import";
+  retry?: "account" | "import" | "capacity";
 }
 
 export interface ImportRow {
@@ -389,6 +389,7 @@ export const proofImportModel = (input: ProofImportInput): ProofImportModel => {
       notice: {
         kind: "error",
         text: "The operators' remaining capacity could not be read, so no validator can be selected. Please try again.",
+        retry: "capacity",
       },
     };
   if (capacity.permissioned || capacity.deleted)

@@ -431,15 +431,20 @@ const ProofUploadKeyshares: FC<
   useEffect(() => wiring.runner.sync(model, importState));
 
   // Next hands on what is shown, if it is still what the page shows once the
-  // file has been read again
-  const [nextRefused, setNextRefused] = useState<string | null>(null);
+  // file has been read again. A refusal is told only for the file selection
+  // it was made for: a file removed or chosen since starts without it.
+  const [refusal, setRefusal] = useState<{
+    text: string;
+    file: typeof file;
+  } | null>(null);
+  const nextRefused = refusal && refusal.file === file ? refusal.text : null;
   const [checking, setChecking] = useState(false);
   const submit = async () => {
     setChecking(true);
-    setNextRefused(null);
+    setRefusal(null);
     const refused = await wiring.next.click();
     setChecking(false);
-    if (refused) setNextRefused(refused);
+    if (refused) setRefusal({ text: refused, file });
   };
 
   // the count field and its buttons show and change the selection itself
@@ -484,6 +489,11 @@ const ProofUploadKeyshares: FC<
                 {notice.text}
                 {notice.retry === "account" && (
                   <Button variant="link" onClick={() => void requestAccount()}>
+                    Retry
+                  </Button>
+                )}
+                {notice.retry === "capacity" && (
+                  <Button variant="link" onClick={capacity.retry}>
                     Retry
                   </Button>
                 )}

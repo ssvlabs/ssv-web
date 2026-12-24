@@ -467,4 +467,42 @@ describe("generating key shares online for a Hoodi registration", () => {
     await quiet();
     nothingHandedOn();
   }, 60_000);
+
+  it("hands on nothing for a keystore the owner replaced while it was opened", async () => {
+    const gate = deferred();
+    world.gate = gate.promise;
+    page.open();
+    await generate("first.json");
+    await eventually(() => expect(world.opened).toEqual(["first.json"]));
+    // the page now shows the second keystore
+    choose("second.json");
+    await eventually(() => expect(shown()).toContain("second.json"));
+    await page.act(async () => gate.resolve());
+    await eventually(() => expect(submitButton().disabled).toBe(false));
+    await quiet();
+    nothingHandedOn();
+    expect(shown()).not.toContain("Your wallet account or network changed");
+    // the second keystore is generated for with a click of its own
+    world.gate = null;
+    page.fireEvent.click(submitButton());
+    await eventually(() => expect(world.navigate).toHaveBeenCalled());
+    await handedOnFor("second.json", contextA);
+    expect(world.opened).toEqual(["first.json", "second.json"]);
+  }, 60_000);
+
+  it("hands on nothing for a keystore the owner removed while it was opened", async () => {
+    const gate = deferred();
+    world.gate = gate.promise;
+    page.open();
+    await generate("first.json");
+    await eventually(() => expect(world.opened).toEqual(["first.json"]));
+    page.fireEvent.click(
+      page.screen.getByTestId("json-file-uploader-remove-btn"),
+    );
+    await page.act(async () => gate.resolve());
+    await quiet();
+    await quiet();
+    nothingHandedOn();
+    expect(shown()).not.toContain("first.json");
+  }, 60_000);
 });

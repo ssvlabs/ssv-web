@@ -248,12 +248,17 @@ const KeySharesForm: FC<{ source: TargetSource }> = ({ source }) => {
     // the registration the shares are for, fixed before the key is read
     const clickedKey = contextKeyRef.current;
     const clickedWallet = walletKeyRef.current;
+    // The shares are for the keystore of this click only: once the owner
+    // replaces or removes the file, this run makes and hands on nothing, and
+    // has nothing to tell about the file now on the page.
+    const sameFile = () => state.keystoresFile.files?.[0] === file;
     setGenerating(true);
     try {
       const prepared = await source.prepare();
       if (!prepared.ok) throw prepared.error;
       const keys = await extractKeys({ file, password: data.password });
       const target = await prepared.finish();
+      if (!sameFile()) return;
       // With no registration known at the click (the network's latest data
       // was late), `prepare` waited for one. It is used only if it is for the
       // wallet account and network of the click; from here on any change of
@@ -281,10 +286,12 @@ const KeySharesForm: FC<{ source: TargetSource }> = ({ source }) => {
         },
         contextKey,
       );
+      if (!sameFile()) return;
       state.shares = [shares.payload];
       state.sharesBinding = shares.binding ? ref(shares.binding) : null;
       navigate("../effective-balance");
     } catch (error) {
+      if (!sameFile()) return;
       form.setValue("password", "");
       form.setError("password", { message: describeGenerationError(error) });
     } finally {

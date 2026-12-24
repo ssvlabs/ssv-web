@@ -575,7 +575,7 @@ const NEXT_REFUSAL: Record<
   string
 > = {
   "file-changed":
-    "The keyshares file changed since it was checked. It is checked again.",
+    "The keyshares file changed since it was checked. Remove it and choose the file again.",
   changed:
     "The selection changed before Next. Please review it and continue again.",
   "not-ready":

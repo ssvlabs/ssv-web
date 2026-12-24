@@ -12,8 +12,12 @@ import { DKG_VERSIONS, supportsCompounding } from "@/lib/utils/keyshares";
 import { isVersionGTE } from "@/lib/utils/version";
 
 export const withdrawalErrors = {
+  // the read did not succeed
   unavailable:
     "We could not confirm 0x01 or 0x02 withdrawal credentials for every validator. Retry before signing.",
+  // the read succeeded, and a validator has other credentials (0x00) or none
+  missing:
+    "We found no 0x01 or 0x02 withdrawal credentials for at least one of these validators. A resign or reshare needs them: Retry gives the same answer until the validator has 0x01 or 0x02 credentials.",
   mixed:
     "These validators have different withdrawal credentials. Use separate proofs files for each withdrawal type and address.",
   unsupported:
@@ -98,9 +102,14 @@ export const checkWithdrawal = (
   result: Awaited<ReturnType<typeof getSharedWithdrawal>> | undefined,
   operators: OperatorVersions,
 ) => {
-  if (!result || result === "mixed") {
-    return { withdrawal: null, error: result ?? "unavailable" } as const;
+  // undefined: no successful read; null: one without usable credentials
+  if (!result) {
+    return {
+      withdrawal: null,
+      error: result === null ? "missing" : "unavailable",
+    } as const;
   }
+  if (result === "mixed") return { withdrawal: null, error: result } as const;
   if (
     result.compounding &&
     (!supportsCompounding ||
@@ -121,13 +130,13 @@ export const legacyWithdrawalState = (
   operators: OperatorVersions,
 ) => {
   const checked = checkWithdrawal(
-    credentials.isSuccess ? credentials.data : null,
+    credentials.isSuccess ? credentials.data : undefined,
     operators,
   );
   return {
     ...(credentials.fetchStatus === "idle"
       ? checked
-      : checkWithdrawal(null, operators)),
+      : checkWithdrawal(undefined, operators)),
     // Reset any signature and command when the chain, selection or credentials change.
     key: JSON.stringify([credentials.queryKey, checked.withdrawal]),
     // The chain and the selection the credentials are read for.

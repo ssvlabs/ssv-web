@@ -575,6 +575,38 @@ describe("resign and reshare with credentials from the API", () => {
       expect(api.requestSignature).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ["0x00 credentials", { withdraw_credentials: `0x00${"11".repeat(31)}` }],
+      ["no credentials", { withdraw_credentials: "" }],
+    ])(
+      "offers no Sign for %s, and does not say that a Retry helps",
+      async (_, reply) => {
+        // production Hoodi: no entry by hand
+        api.credentials.mockResolvedValue(reply);
+        page.open({ deployment: "hoodi" });
+        await page.waitFor(() =>
+          expect(shown()).toMatch(
+            /found no 0x01 or 0x02 withdrawal credentials/,
+          ),
+        );
+        await quiet();
+        expect(shown()).toMatch(/Retry gives the same answer/);
+        expect(shown()).not.toMatch(/Retry before signing/);
+        expect(button(/^Sign$/)).toBeNull();
+        expect(api.requestSignature).not.toHaveBeenCalled();
+      },
+    );
+
+    it("asks for a Retry when the credentials could not be read", async () => {
+      api.credentials.mockRejectedValue(new Error("500"));
+      page.open();
+      await page.waitFor(() => expect(shown()).toMatch(/Retry before signing/));
+      expect(button(/^Sign$/)).toBeNull();
+      api.credentials.mockResolvedValue(credential("0x02"));
+      click(/^Retry$/);
+      await ready();
+    });
+
     it("offers no Sign while the operators' health is not known", async () => {
       api.health = undefined;
       page.open();

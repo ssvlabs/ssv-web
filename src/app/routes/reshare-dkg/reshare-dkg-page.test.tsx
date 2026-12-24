@@ -535,6 +535,32 @@ describe("resign and reshare on mainnet", () => {
     );
   });
 
+  describe("credentials that are not 0x01 or 0x02", () => {
+    it.each([
+      ["0x00 credentials", { withdraw_credentials: `0x00${"11".repeat(31)}` }],
+      ["no credentials", { withdraw_credentials: "" }],
+    ])(
+      "offers no Sign for %s, and does not say that a Retry helps",
+      async (_, reply) => {
+        api.credentials.mockResolvedValue(reply);
+        page.open();
+        await page.waitFor(() =>
+          expect(shown()).toMatch(
+            /found no 0x01 or 0x02 withdrawal credentials/,
+          ),
+        );
+        await quiet();
+        expect(shown()).toMatch(/Retry gives the same answer/);
+        expect(shown()).not.toMatch(/Retry before signing/);
+        expect(button(/^Sign$/)).toHaveProperty("disabled", true);
+        click(/^Sign$/);
+        await quiet();
+        expect(api.sign).not.toHaveBeenCalled();
+        expect(command()).toBeNull();
+      },
+    );
+  });
+
   describe("a failed credentials read", () => {
     const fail = () => api.credentials.mockRejectedValue(new Error("offline"));
     const recover = () => api.credentials.mockResolvedValue(credential("0x02"));
@@ -547,6 +573,7 @@ describe("resign and reshare on mainnet", () => {
       click(/^Sign$/);
       await page.waitFor(() => expect(shown()).toMatch(UNCONFIRMED));
       await quiet();
+      expect(shown()).toMatch(/Retry before signing/);
       expect(api.sign).not.toHaveBeenCalled();
       expect(command()).toBeNull();
       expect(button(/^Sign$/)).toHaveProperty("disabled", true);

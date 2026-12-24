@@ -34,6 +34,23 @@ import type { AccountState } from "@/lib/registration/context-session";
 import type { Capacity } from "@/lib/registration/selection";
 
 const HOODI_CHAIN_ID = 560048;
+/**
+ * Production Hoodi, whichever networks the build is configured with
+ * (`VITE_SSV_NETWORKS`): the files below are made for its registry, and the
+ * page rightly refuses them on any other deployment.
+ */
+const PROD_HOODI = {
+  networkId: HOODI_CHAIN_ID,
+  apiVersion: "v4",
+  apiNetwork: "hoodi",
+  api: "https://api.hoodi.ssv.network/api",
+  explorerUrl: "https://explorer.hoodi.ssv.network/",
+  insufficientBalanceUrl: "https://faucet.ssv.network",
+  googleTagSecret: "",
+  tokenAddress: "0x9F5d4Ec84fC4785788aB44F9de973cF34F7A038e",
+  setterContractAddress: "0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2",
+  getterContractAddress: "0x1CF2b0faf2137CeEfC308D79b0f5ed5EF8025D64",
+};
 const OWNER_A = "0x1111111111111111111111111111111111111111";
 const OWNER_B = "0x2222222222222222222222222222222222222222";
 const OPERATOR_IDS = [11, 25, 37, 42];
@@ -248,17 +265,15 @@ const loadPage = async () => {
   vi.resetModules();
   const { createElement, StrictMode } = await import("react");
   const testing = await import("@testing-library/react");
-  const { networks } = await import("@/config/networks");
   const { createRegistrationContext, HOODI_PROOF_ACTIVATION } = await import(
     "@/lib/registration/context"
   );
   const { UploadKeyshares } = await import("./upload-keyshares");
   /** The Hoodi context in proof mode for an owner, as the session builds it. */
   const contextFor = (owner: string) => {
-    const entry = networks.find((n) => n.networkId === HOODI_CHAIN_ID);
     const head = HOODI_PROOF_ACTIVATION + 900;
     const result = createRegistrationContext({
-      entry: entry as never,
+      entry: PROD_HOODI as never,
       walletChainId: HOODI_CHAIN_ID,
       owner,
       isConnected: true,

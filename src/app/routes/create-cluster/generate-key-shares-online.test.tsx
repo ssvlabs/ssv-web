@@ -27,12 +27,14 @@ import {
   vi,
 } from "vitest";
 import { SSVKeys } from "@ssv-labs/ssv-sdk/keys";
+import type { Hex } from "viem";
 import { installDom } from "@/test/dom";
 import type {
   ContextResult,
   RegistrationContext,
 } from "@/lib/registration/context";
 import type { AccountState } from "@/lib/registration/context-session";
+import type { SharePayload } from "@/lib/registration/generate";
 import type * as ExtractExports from "@/hooks/use-extract-keystore-data";
 
 const HOODI_CHAIN_ID = 560048;
@@ -67,7 +69,7 @@ type Registration = {
 };
 type Wizard = {
   keystoresFile: { files: File[] | null };
-  shares: { publicKey: string; operatorIds: number[]; sharesData: string }[];
+  shares: SharePayload<Hex>[];
   sharesBinding: { context: { key: string }; nonce: number } | null;
 };
 

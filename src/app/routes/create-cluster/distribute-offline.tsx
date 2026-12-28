@@ -131,7 +131,9 @@ const useOfflineCommand = ({
   // back is not lost. A Copy or a Next never relies on it: each reads the
   // account itself at the click. A read that failed or was discarded is not
   // brought back.
-  const lastAccount = useRef<AccountState | null>(null);
+  const lastAccount = useRef<Extract<AccountState, { status: "ready" }> | null>(
+    null,
+  );
   if (registration.account.status === "ready") {
     lastAccount.current = registration.account;
   } else if (

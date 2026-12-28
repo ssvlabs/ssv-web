@@ -492,11 +492,16 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       : [];
   const accountIsOlder =
     outdated.length > 0 &&
+    account.status === "ready" &&
     outdated.every(
       ({ step }) =>
         step.status === "signed" &&
         olderRead.current?.id === step.id &&
-        olderRead.current.account === account,
+        olderRead.current.account === account &&
+        // a nonce only goes up: a read from before the click can be behind
+        // the click's read, never ahead of it
+        Number.isSafeInteger(account.nonce) &&
+        BigInt(account.nonce) < step.request.nonce,
     );
   if (
     (progress === "ceremony" || withdrawalChanged || contextChanged) &&

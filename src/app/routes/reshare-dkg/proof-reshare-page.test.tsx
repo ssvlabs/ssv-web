@@ -702,6 +702,28 @@ describe("resign and reshare with credentials from the API", () => {
       await page.waitFor(() => expect(shown()).toMatch(CHANGED));
       expect(command()).toBeNull();
     });
+
+    it("drops a signature made for an older nonce than the page's own account read", async () => {
+      const view = page.open();
+      await ready();
+      // the page already read nonce 8; the click's own read lags behind it
+      view.learn({
+        account: { status: "ready", contextKey: "context", nonce: 8 },
+      });
+      api.account.mockResolvedValue({
+        ok: true,
+        contextKey: "context",
+        nonce: 7,
+      });
+      click(/^Sign$/);
+      await page.waitFor(() => expect(shown()).toMatch(CHANGED));
+      await quiet();
+      // a nonce only goes up: the signed one is already used
+      expect(command()).toBeNull();
+      expect(button(/^Copy$/)).toBeNull();
+      expect(button(/^Sign$/)).toBeTruthy();
+      expect(writes).toEqual([]);
+    });
   });
 
   describe("a contract wallet's signature", () => {

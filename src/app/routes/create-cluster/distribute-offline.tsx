@@ -1,5 +1,11 @@
 import type { FC } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Container } from "@/components/ui/container";
 import { Card } from "@/components/ui/card";
 import { Text } from "@/components/ui/text";
@@ -52,6 +58,11 @@ export type OfflineCommandState = {
    * read (null when the context gives no command).
    */
   kind: OfflineCommandTarget["kind"] | null;
+  /**
+   * The owner and the deployment the context is for (null when there is no
+   * context).
+   */
+  ownerKey: string | null;
   /** Key of the command whose copy still counts, if any. */
   copiedKey: string | null;
   /** Why the last copy or Next click did nothing, in the owner's words. */
@@ -192,9 +203,18 @@ const useOfflineCommand = ({
         ? "pop"
         : "legacy";
 
+  const ownerKey = result.ok
+    ? [
+        result.context.chainId,
+        result.context.registry.toLowerCase(),
+        result.context.owner.toLowerCase(),
+      ].join("|")
+    : null;
+
   return {
     resolved,
     kind,
+    ownerKey,
     copiedKey: view.copiedKey,
     notice: view.notice,
     stale: view.stale,
@@ -329,6 +349,18 @@ const ContextDistributeOffline: FC = () => {
   // context gives no command (a head that looks too old after a wake), and
   // what the owner entered must still be there when they come back.
   const init = useInitForm("hoodi");
+  // The withdrawal address is confirmed by one owner, for one deployment.
+  // When the context is for another owner or deployment, also after a moment
+  // with no context, the address stays in the field but has to be confirmed
+  // again before a command is shown. The same owner coming back keeps it.
+  const { ownerKey } = offline;
+  const { setValue } = init.form;
+  const confirmedFor = useRef(ownerKey);
+  useLayoutEffect(() => {
+    if (ownerKey === null || ownerKey === confirmedFor.current) return;
+    if (confirmedFor.current !== null) setValue("hasConfirmed", false);
+    confirmedFor.current = ownerKey;
+  }, [ownerKey, setValue]);
   const isPop = offline.kind === "pop";
   // A proof ceremony needs every operator on the same reviewed proof release,
   // and a complete health reply for the selection.

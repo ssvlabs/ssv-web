@@ -772,6 +772,64 @@ describe("the offline command for a Hoodi registration", () => {
     expect(button(/^Confirmed$/)).toBeTruthy();
   });
 
+  describe("when the context comes back for another owner", () => {
+    const other = "0x2222222222222222222222222222222222222222";
+    const theirs = { ...context, key: "their context", owner: other };
+    const theirAccount = {
+      status: "ready",
+      contextKey: theirs.key,
+      nonce: 3,
+    };
+
+    it("asks the new owner to confirm the withdrawal address, after a moment with no command", async () => {
+      await withCommand();
+      await copied();
+      // the wallet passes through another chain, then another owner connects
+      report({ result: { ok: false, reason: "wrong-chain" }, account: idle });
+      expect(document.querySelector("form")).toBeNull();
+      report({ result: { ok: true, context: theirs }, account: theirAccount });
+      expect(input("withdrawalAddress")?.value).toBe(withdrawal);
+      expect(button(/^Confirmed$/)).toBeNull();
+      expect(button(/^Confirm$/)).toBeTruthy();
+      expect(command()).toBeUndefined();
+      expect(button(/^Copy$/)).toBeNull();
+      expect(button(/^Next$/)).toHaveProperty("disabled", true);
+      // their own confirmation brings the command, for them
+      click(/^Confirm$/);
+      const text = await page.waitFor(() => {
+        expect(command()).toBeTruthy();
+        return command()!;
+      });
+      expect(text).toContain(`--owner ${other} `);
+      expect(text).toContain("--nonce 3 ");
+    });
+
+    it("asks the new owner to confirm it when the wallet switches account on the page", async () => {
+      await withCommand();
+      report({ result: { ok: true, context: theirs }, account: theirAccount });
+      expect(button(/^Confirmed$/)).toBeNull();
+      expect(button(/^Confirm$/)).toBeTruthy();
+      expect(command()).toBeUndefined();
+    });
+
+    it("asks for it again on another deployment of the same owner", async () => {
+      await withCommand();
+      const stageContext = {
+        ...context,
+        key: "stage context",
+        deployment: "hoodi-stage",
+        registry: "0xA1563c18f5d95E82c5BA0512416722EA8243Ae27",
+      };
+      report({ result: { ok: false, reason: "no-chain-data" }, account: idle });
+      report({
+        result: { ok: true, context: stageContext },
+        account: { status: "ready", contextKey: stageContext.key, nonce: 7 },
+      });
+      expect(button(/^Confirmed$/)).toBeNull();
+      expect(command()).toBeUndefined();
+    });
+  });
+
   it("does not go on before the shown command is copied", async () => {
     await withCommand();
     expect(button(/^Next$/)).toHaveProperty("disabled", true);

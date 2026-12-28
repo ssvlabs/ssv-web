@@ -192,6 +192,10 @@ const NOTICE = {
       : at === "copy"
         ? "We could not read your account nonce, so nothing was copied. Try again."
         : "We could not read your account nonce, so you cannot continue yet. Try again.",
+  credentials: (at: "copy" | "next") =>
+    at === "copy"
+      ? "We could not read the validators' withdrawal credentials, so nothing was copied. Retry."
+      : "We could not read the validators' withdrawal credentials, so you cannot continue yet. Retry.",
   health: (at: "copy" | "next") =>
     at === "copy"
       ? "We could not check the operators' DKG nodes, so nothing was copied. Try again in a moment."
@@ -249,7 +253,12 @@ const browserClipboard = (): CeremonyClipboard => ({
   writeText: (text: string) => navigator.clipboard.writeText(text),
 });
 
-type Notice = { text: string; retry?: () => void } | null;
+type Notice = {
+  text: string;
+  retry?: () => void;
+  /** Shown only until the credentials are read again. */
+  whileCredentialsFail?: true;
+} | null;
 
 const NoticeBox = ({ notice }: { notice: Notice }) =>
   notice ? (
@@ -361,6 +370,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const credentials = useQuery(
     proofWithdrawalQuery(context, publicKeys, manualScope),
   );
+  const refetchCredentials = credentials.refetch;
   const checked = checkProofWithdrawal(credentials);
   const withdrawalError = checked.error;
   const inputWithdrawal = withdrawalForInputs(credentials);
@@ -386,17 +396,19 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const compounding = withdrawal?.compounding ?? false;
 
   // ----- what the signed request depends on
-  const inputsKey = ceremonyInputsKey({
-    contextKey: context?.key ?? null,
-    owner: String(values.ownerAddress ?? ""),
-    withdrawal: manual
-      ? manualDraftKey(draft)
-      : proofWithdrawalKey(inputWithdrawal),
-    operators: oldOperators.map((o) => o.id),
-    newOperators: newOperators.map((o) => o.id),
-    proofs: proofsKey,
-    checkedOperators: allOperators,
-  });
+  const inputsKeyFor = (withdrawal: string) =>
+    ceremonyInputsKey({
+      contextKey: context?.key ?? null,
+      owner: String(values.ownerAddress ?? ""),
+      withdrawal,
+      operators: oldOperators.map((o) => o.id),
+      newOperators: newOperators.map((o) => o.id),
+      proofs: proofsKey,
+      checkedOperators: allOperators,
+    });
+  const inputsKey = inputsKeyFor(
+    manual ? manualDraftKey(draft) : proofWithdrawalKey(inputWithdrawal),
+  );
   const inputsKeyRef = useRef(inputsKey);
   inputsKeyRef.current = inputsKey;
   const contextRef = useRef(context);
@@ -464,9 +476,10 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   // rendering, so no render shows a command for other inputs). React may
   // discard such a render and the state it set, but not the ref, so both are
   // compared.
+  // One failed credentials read keeps a signature at every step (below).
   // Once the ceremony was started, the owner is sent back to sign only for
   // another context or other credentials: a wallet that disconnects for a
-  // moment, a stalled head or one failed credentials read keeps the step.
+  // moment or a stalled head keeps the step as well.
   // The inputs then stay different from the signed ones until they are back,
   // so a Copy meanwhile writes nothing (its own account read, and
   // `decideCeremonyStep`).
@@ -503,9 +516,27 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         Number.isSafeInteger(account.nonce) &&
         BigInt(account.nonce) < step.request.nonce,
     );
+  // A failed credentials read says nothing about the credentials: a signature
+  // made for the last good read stays, with everything else as signed. The
+  // inputs differ from the signed ones until the next good read, so a Copy or
+  // a Next meanwhile does nothing. A manual entry ends on a failed read.
+  const credentialsFailed = credentials.isError;
+  const credentialsFailedRef = useRef(credentialsFailed);
+  credentialsFailedRef.current = credentialsFailed;
+  const keptOnFailedRead = ({ step, inputs }: CeremonyState) =>
+    credentialsFailed &&
+    step.status === "signed" &&
+    !step.manual &&
+    inputs ===
+      inputsKeyFor(
+        proofWithdrawalKey({
+          address: step.request.withdrawalAddress,
+          compounding: step.request.compounding,
+        }),
+      );
   if (
     (progress === "ceremony" || withdrawalChanged || contextChanged) &&
-    steps.some((s) => s.inputs !== inputsKey)
+    steps.some((s) => s.inputs !== inputsKey && !keptOnFailedRead(s))
   ) {
     const wasSigned = steps.some((s) => s.step.status === "signed");
     send({ type: "inputs", inputs: inputsKey });
@@ -952,6 +983,18 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
           return { text: NOTICE.account(at) };
         case "not-signed":
         case "inputs-changed":
+          // the signature is kept through a failed credentials read
+          if (
+            d.reason === "inputs-changed" &&
+            !manual &&
+            credentialsFailedRef.current
+          ) {
+            return {
+              text: NOTICE.credentials(at),
+              retry: () => void refetchCredentials(),
+              whileCredentialsFail: true,
+            };
+          }
           return {
             text: manual ? NOTICE.manualEnded : NOTICE.changedAfterSign,
           };
@@ -970,7 +1013,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
           return { text: NOTICE.changedDuring(at) };
       }
     },
-    [health, manual],
+    [health, manual, refetchCredentials],
   );
 
   /** A hold on the account means the signed nonce may be stale: sign again. */
@@ -1068,7 +1111,9 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
 
   const shownNotice: Notice = stale
     ? { text: NOTICE.stale(stale.clearRefused), retry: removeStale }
-    : notice;
+    : notice?.whileCredentialsFail && !credentialsFailed
+      ? null
+      : notice;
 
   const nextClicks = useRef(0);
   const next = useCallback(async () => {

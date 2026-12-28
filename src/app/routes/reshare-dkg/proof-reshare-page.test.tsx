@@ -724,6 +724,61 @@ describe("resign and reshare with credentials from the API", () => {
       expect(button(/^Sign$/)).toBeTruthy();
       expect(writes).toEqual([]);
     });
+
+    it("keeps the signature after one failed credentials read, and copies nothing until a good one", async () => {
+      page.open();
+      const text = await signed();
+      const lookups = api.credentials.mock.calls.length;
+      api.credentials.mockRejectedValue(new Error("offline"));
+      page.reconnect();
+      await page.waitFor(() =>
+        expect(api.credentials.mock.calls.length).toBeGreaterThan(lookups),
+      );
+      await quiet();
+      expect(shown()).not.toMatch(CHANGED);
+      expect(command()).toBe(text);
+      expect(button(/^Sign$/)).toBeNull();
+      // the failed read says nothing about the credentials: no copy on it
+      click(/^Copy$/);
+      await quiet();
+      expect(writes.filter(Boolean)).toEqual([]);
+      expect(button(/^Copied$/)).toBeNull();
+      expect(button(/^DKG Ceremony Initiated$/)).toHaveProperty(
+        "disabled",
+        true,
+      );
+      const UNREAD = /could not read the validators' withdrawal credentials/;
+      expect(shown()).toMatch(UNREAD);
+      expect(shown()).not.toMatch(CHANGED);
+      api.credentials.mockResolvedValue(credential("0x02"));
+      click(/^Retry$/);
+      await page.waitFor(() => expect(shown()).not.toMatch(UNREAD));
+      expect(command()).toBe(text);
+      await copied();
+      expect(writes.filter(Boolean)).toEqual([text]);
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ["another type", credential("0x01")],
+      ["another address", credential("0x02", owner)],
+      ["none", { withdraw_credentials: `0x00${"11".repeat(31)}` }],
+    ])(
+      "drops the signature when the read after a failed one gives other credentials (%s)",
+      async (_, other) => {
+        page.open();
+        await signed();
+        api.credentials.mockRejectedValue(new Error("offline"));
+        page.reconnect();
+        await quiet();
+        expect(command()).toBeTruthy();
+        api.credentials.mockResolvedValue(other);
+        page.reconnect();
+        await page.waitFor(() => expect(command()).toBeNull());
+        expect(shown()).toMatch(CHANGED);
+        expect(button(/^(Copy|Copied)$/)).toBeNull();
+      },
+    );
   });
 
   describe("a contract wallet's signature", () => {

@@ -67,7 +67,7 @@ const sha256Hex = (value: string | Uint8Array) =>
 // ---------------------------------------------------------------------------
 
 const HOODI_CHAIN_ID = 560048;
-const PROD_HOODI_API = "https://api.hoodi.ssv.network/api";
+const PROD_API = "https://api.ssv.network/api";
 const PROD_REGISTRY = "0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2";
 const PROD_VIEWS = "0x1CF2b0faf2137CeEfC308D79b0f5ed5EF8025D64";
 const STAGE_REGISTRY = "0xA1563c18f5d95E82c5BA0512416722EA8243Ae27";
@@ -367,7 +367,7 @@ describe("registration deployment", () => {
 
   it("reads the expected tuples from the deployment workflow", () => {
     expect(PROD_HOODI).toMatchObject({
-      api: PROD_HOODI_API,
+      api: PROD_API,
       apiNetwork: "hoodi",
       explorerUrl: "https://explorer.hoodi.ssv.network/",
       setterContractAddress: PROD_REGISTRY,
@@ -380,8 +380,8 @@ describe("registration deployment", () => {
       setterContractAddress: STAGE_REGISTRY,
       getterContractAddress: STAGE_VIEWS,
     });
-    expect(STAGE_HOODI.api).not.toBe(PROD_HOODI_API);
-    expect(PROD_MAINNET.api).toBe("https://api.ssv.network/api");
+    expect(STAGE_HOODI.api).not.toBe(PROD_API);
+    expect(PROD_MAINNET.api).toBe(PROD_API);
     expect(PROD_MAINNET.explorerUrl).toBe("https://explorer.ssv.network");
   });
 
@@ -429,12 +429,10 @@ describe("registration deployment", () => {
     expect(
       ctx.resolveDeployment({ ...PROD_HOODI, api: STAGE_HOODI.api }),
     ).toEqual({ ok: false, reason: "api-mismatch" });
-    expect(
-      ctx.resolveDeployment({ ...STAGE_HOODI, api: PROD_HOODI_API }),
-    ).toEqual({ ok: false, reason: "api-mismatch" });
-    expect(
-      ctx.resolveDeployment({ ...PROD_HOODI, api: PROD_MAINNET.api }),
-    ).toEqual({ ok: false, reason: "api-mismatch" });
+    expect(ctx.resolveDeployment({ ...STAGE_HOODI, api: PROD_API })).toEqual({
+      ok: false,
+      reason: "api-mismatch",
+    });
     expect(
       ctx.resolveDeployment({ ...PROD_HOODI, apiNetwork: "mainnet" }),
     ).toEqual({ ok: false, reason: "api-mismatch" });
@@ -917,7 +915,7 @@ describe("account request", () => {
       expect(calls[0].init?.credentials).toBe("omit");
     }
     expect(account.registrationAccountUrl(contextFor(PROD_HOODI))).toBe(
-      `${PROD_HOODI_API}/v4/hoodi/accounts/${OWNER_A}`,
+      `${PROD_API}/v4/hoodi/accounts/${OWNER_A}`,
     );
   });
 
@@ -1076,7 +1074,7 @@ describe("account request", () => {
   it("never requests an account for a build with a swapped API or views contract", () => {
     for (const entry of [
       { ...PROD_HOODI, api: STAGE_HOODI.api },
-      { ...STAGE_HOODI, api: PROD_HOODI_API },
+      { ...STAGE_HOODI, api: PROD_API },
       { ...PROD_HOODI, getterContractAddress: STAGE_VIEWS },
       { ...STAGE_HOODI, getterContractAddress: PROD_VIEWS },
     ]) {

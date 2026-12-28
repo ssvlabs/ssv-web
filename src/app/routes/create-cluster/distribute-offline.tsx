@@ -89,11 +89,11 @@ export type OfflineCommandState = {
 
 /**
  * The registration context the offline commands are made for, with an
- * account read for exactly that context: read when the context is new and
- * again when the owner comes back to the page. Copy and Next go through the
- * copier, which reads the account (and a proof ceremony's operators' health)
- * again at the click and judges a copy when the browser's write has taken
- * effect.
+ * account read for exactly that context: read when the context is new, when
+ * the read was discarded, and again when the owner comes back to the page.
+ * Copy and Next go through the copier, which reads the account (and a proof
+ * ceremony's operators' health) again at the click and judges a copy when the
+ * browser's write has taken effect.
  */
 const useOfflineCommand = ({
   operators,
@@ -110,9 +110,19 @@ const useOfflineCommand = ({
     ? registration.result.context.key
     : null;
 
+  // The account is read for each new context, and again when its read is
+  // discarded while the context stays (a chain poll that sees a lower or
+  // another head).
+  const discarded = registration.account.status === "idle";
+  const readFor = useRef<string | null>(null);
   useEffect(() => {
-    if (contextKey) void requestAccount();
-  }, [contextKey, requestAccount]);
+    if (!contextKey) {
+      readFor.current = null;
+    } else if (readFor.current !== contextKey || discarded) {
+      readFor.current = contextKey;
+      void requestAccount();
+    }
+  }, [contextKey, discarded, requestAccount]);
   useEffect(() => {
     const refresh = () => {
       if (document.visibilityState !== "hidden") void requestAccount();

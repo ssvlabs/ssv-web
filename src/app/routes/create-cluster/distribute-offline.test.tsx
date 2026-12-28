@@ -885,6 +885,27 @@ describe("the offline command for a Hoodi registration", () => {
     },
   );
 
+  it("reads the account again when its read is discarded while the context stays", async () => {
+    const text = await withCommand();
+    const reads = api.requestAccount.mock.calls.length;
+    // a chain poll saw a lower or another head: the read no longer counts
+    report({ account: idle });
+    expect(command()).toBeUndefined();
+    expect(api.requestAccount.mock.calls.length).toBeGreaterThan(reads);
+    report({
+      account: { status: "loading", requestId: 2, contextKey: context.key },
+    });
+    report({ account: { status: "ready", contextKey: context.key, nonce: 7 } });
+    expect(command()).toBe(text);
+  });
+
+  it("asks for no account read while there is no context", async () => {
+    await withCommand();
+    const reads = api.requestAccount.mock.calls.length;
+    report({ result: { ok: false, reason: "stalled-head" }, account: idle });
+    expect(api.requestAccount).toHaveBeenCalledTimes(reads);
+  });
+
   it("reads the account again when the owner asks, after a nonce that could not be read", async () => {
     stage.account = {
       status: "failed",

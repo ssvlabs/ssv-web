@@ -161,6 +161,10 @@ const BoundKeySharesOnline: FCProps = (props) => {
   const hold = result.ok && result.context.mode === "hold";
   const prepare = useCallback(async () => {
     const until = Date.now() + READY_WAIT_MS;
+    // A failure the page already had is not this click's answer: the account
+    // is read again once, and the result of that read is the one judged.
+    const before = latest.current.account;
+    let asked: unknown = null;
     for (;;) {
       const { result, ready, account } = latest.current;
       const target = boundTargetFor({ result, ready });
@@ -178,13 +182,19 @@ const BoundKeySharesOnline: FCProps = (props) => {
       }
       // Data that is behind does not catch up within this wait, and every
       // further read would count toward taking its lower nonce as current.
-      if (account.status === "failed" && account.reason === "nonce-behind") {
+      if (
+        account !== before &&
+        account.status === "failed" &&
+        account.reason === "nonce-behind"
+      ) {
         return {
           ok: false as const,
           error: new ShareGenerationError("account-behind"),
         };
       }
-      if (result.ok && account.status === "failed") {
+      // one read for each failed result, not one every poll
+      if (result.ok && account.status === "failed" && account !== asked) {
+        asked = account;
         void latest.current.requestAccount();
       }
       await sleep(READY_POLL_MS);

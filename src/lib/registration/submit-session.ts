@@ -346,9 +346,9 @@ export const submissionSession = createSubmissionSession();
 
 // Each registration of the page session that was mined raises its account's
 // nonce mark once, so every account read (the resign, reshare and offline
-// command pages included) refuses a reply that does not show it yet. Once
-// only: a mark lowered since (see `account-mark.ts`) is not raised again by
-// the same registration.
+// command pages included) refuses a reply that does not show it yet. That
+// nonce is also the mark's floor, which no read lowers (see
+// `account-mark.ts`).
 const markedAttempts = new Set<number>();
 submissionSession.subscribe(() => {
   for (const a of submissionSession.get().attempts) {

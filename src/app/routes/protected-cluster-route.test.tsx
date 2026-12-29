@@ -90,14 +90,17 @@ describe("the cluster routes", () => {
 
   const shown = () => document.body.textContent ?? "";
 
-  it.each(["reshare", "reshare/select-operators", "reshare/summary"])(
-    "send /%s back to the cluster page on mainnet",
-    (path) => {
-      world.networkId = 1;
-      open(`/clusters/0xabc/${path}`);
-      expect(shown()).toBe("the cluster page");
-    },
-  );
+  it.each([
+    "reshare",
+    "reshare/select-operators",
+    "reshare/summary",
+    "Reshare",
+    "RESHARE/summary",
+  ])("send /%s back to the cluster page on mainnet", (path) => {
+    world.networkId = 1;
+    open(`/clusters/0xabc/${path}`);
+    expect(shown()).toBe("the cluster page");
+  });
 
   it.each([
     ["reshare", "upload proofs"],

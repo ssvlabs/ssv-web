@@ -25,7 +25,8 @@ export const ProtectedClusterRoute: FC<ComponentPropsWithoutRef<"div">> = ({
   if (cluster.isError || !cluster.data) return <Navigate to="/clusters" />;
   // also for a link or a typed address: the menu does not lead here
   if (
-    currentPath.split("/").includes("reshare") &&
+    // the router matches paths without regard to case
+    currentPath.toLowerCase().split("/").includes("reshare") &&
     !offersResignAndReshare(network?.networkId)
   ) {
     return <Navigate to={`/clusters/${clusterHash}`} replace />;

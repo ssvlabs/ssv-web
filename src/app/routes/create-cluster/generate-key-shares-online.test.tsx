@@ -427,8 +427,11 @@ describe("generating key shares online for a Hoodi registration", () => {
     60_000,
   );
 
-  it("says the account data is behind, and does not ask again, when the account read is below a nonce seen before", async () => {
-    world.store.now = {
+  describe("an account read below a nonce seen before", () => {
+    const BEHIND =
+      "The account data we read is behind: its nonce is lower than one already seen for your account, so no key shares were generated.";
+    /** A new result of the account read each time, as the hook gives. */
+    const behind = (): Registration => ({
       result: { ok: true, context: contextA } as ContextResult,
       account: {
         status: "failed",
@@ -437,18 +440,48 @@ describe("generating key shares online for a Hoodi registration", () => {
       },
       ready: null,
       requestAccount: world.requestAccount,
-    };
-    page.open();
-    await generate("first.json");
-    await eventually(() =>
-      expect(shown()).toContain(
-        "The account data we read is behind: its nonce is lower than one already seen for your account, so no key shares were generated.",
-      ),
-    );
-    expect(world.requestAccount).not.toHaveBeenCalled();
-    expect(world.opened).toEqual([]);
-    nothingHandedOn();
-  }, 60_000);
+    });
+
+    it("is read again once at the click, and only that read's answer is told", async () => {
+      // the page already has the failure when the owner clicks
+      world.store.now = behind();
+      page.open();
+      await generate("first.json");
+      await eventually(() =>
+        expect(world.requestAccount).toHaveBeenCalledTimes(1),
+      );
+      await quiet();
+      expect(shown()).not.toContain(BEHIND);
+      expect(world.requestAccount).toHaveBeenCalledTimes(1);
+      // the click's own read is behind too
+      await set(behind());
+      await eventually(() => expect(shown()).toContain(BEHIND));
+      await quiet();
+      // that answer ended the click: no polling, and one read per result
+      expect(world.requestAccount).toHaveBeenCalledTimes(1);
+      expect(world.opened).toEqual([]);
+      nothingHandedOn();
+    }, 60_000);
+
+    it("does not keep the owner out once the data has caught up", async () => {
+      world.store.now = behind();
+      page.open();
+      await generate("first.json");
+      await eventually(() =>
+        expect(world.requestAccount).toHaveBeenCalledTimes(1),
+      );
+      await set(behind());
+      await eventually(() => expect(shown()).toContain(BEHIND));
+      // the next click reads again, and this time the account is current
+      await generate("first.json");
+      await eventually(() =>
+        expect(world.requestAccount).toHaveBeenCalledTimes(2),
+      );
+      await set(ready(contextA));
+      await eventually(() => expect(world.navigate).toHaveBeenCalled());
+      await handedOnFor("first.json", contextA);
+    }, 60_000);
+  });
 
   it("refuses a registration that turns up for another wallet account than the one of the click", async () => {
     world.store.now = blocked("no-chain-data");

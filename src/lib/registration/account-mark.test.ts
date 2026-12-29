@@ -2,7 +2,8 @@
  * The highest registration nonce seen for an account, and when a lower one
  * is used after all. Expected values come from the rule as the owner is told
  * it: a nonce only goes up, so a lower read is behind, unless it stays the
- * only answer for a minute over three reads.
+ * only answer for ten minutes over three reads, and never below the nonce a
+ * mined registration reached.
  */
 import { beforeEach, describe, expect, it } from "vitest";
 import {
@@ -170,6 +171,49 @@ describe("the highest nonce seen for an account", () => {
       judgeAccountNonce(KEY, 8, 21 * WAIT + 1);
       expect(judgeAccountNonce(KEY, 8, 22 * WAIT).ok).toBe(true);
       expect(judgeAccountNonce(KEY, 7, 40 * WAIT).ok).toBe(false);
+    });
+
+    /** Three reads of `nonce`, the last a full wait after the first. */
+    const steady = (nonce: number, from: number) => {
+      judgeAccountNonce(KEY, nonce, from);
+      judgeAccountNonce(KEY, nonce, from + 1);
+      return judgeAccountNonce(KEY, nonce, from + WAIT);
+    };
+
+    it("keeps the floor after a read at or above it", () => {
+      raiseAccountNonceMark(KEY, 8);
+      expect(judgeAccountNonce(KEY, 8, 0).ok).toBe(true);
+      expect(steady(7, 1).ok).toBe(false);
+      expect(judgeAccountNonce(KEY, 9, 2 * WAIT).ok).toBe(true);
+      expect(steady(7, 3 * WAIT).ok).toBe(false);
+      expect(accountNonceMark(KEY)).toBe(9);
+    });
+
+    it("keeps the floor after the mark was lowered to it", () => {
+      raiseAccountNonceMark(KEY, 8);
+      judgeAccountNonce(KEY, 10, 0);
+      expect(steady(8, 1).ok).toBe(true);
+      expect(accountNonceMark(KEY)).toBe(8);
+      expect(steady(7, 2 * WAIT).ok).toBe(false);
+      expect(accountNonceMark(KEY)).toBe(8);
+    });
+
+    it("keeps the higher floor when a later registration was mined at a lower nonce", () => {
+      raiseAccountNonceMark(KEY, 8);
+      raiseAccountNonceMark(KEY, 6);
+      expect(steady(7, 0).ok).toBe(false);
+      expect(accountNonceMark(KEY)).toBe(8);
+    });
+
+    it("starts the count again on a read below the floor", () => {
+      raiseAccountNonceMark(KEY, 50);
+      judgeAccountNonce(KEY, 52, 0);
+      expect(judgeAccountNonce(KEY, 50, 1).ok).toBe(false);
+      expect(judgeAccountNonce(KEY, 49, WAIT - 1).ok).toBe(false);
+      expect(judgeAccountNonce(KEY, 50, WAIT).ok).toBe(false);
+      expect(judgeAccountNonce(KEY, 50, WAIT + 1).ok).toBe(false);
+      expect(accountNonceMark(KEY)).toBe(52);
+      expect(judgeAccountNonce(KEY, 50, 2 * WAIT).ok).toBe(true);
     });
 
     it("keeps that floor when the mined nonce is not above the highest read", () => {

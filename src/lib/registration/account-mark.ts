@@ -74,7 +74,11 @@ export const judgeAccountNonce = (
     marks.set(key, { nonce, floor: mark?.floor ?? 0, lower: null, lowerings });
     return { ok: true, lowerings };
   }
-  if (nonce < mark.floor) return { ok: false, highest: mark.nonce };
+  if (nonce < mark.floor) {
+    // another answer than the one being counted: the count starts again
+    marks.set(key, { ...mark, lower: null });
+    return { ok: false, highest: mark.nonce };
+  }
   const lower =
     mark.lower?.nonce === nonce
       ? { ...mark.lower, reads: mark.lower.reads + 1 }

@@ -427,6 +427,29 @@ describe("generating key shares online for a Hoodi registration", () => {
     60_000,
   );
 
+  it("says the account data is behind, and does not ask again, when the account read is below a nonce seen before", async () => {
+    world.store.now = {
+      result: { ok: true, context: contextA } as ContextResult,
+      account: {
+        status: "failed",
+        contextKey: contextA.key,
+        reason: "nonce-behind",
+      },
+      ready: null,
+      requestAccount: world.requestAccount,
+    };
+    page.open();
+    await generate("first.json");
+    await eventually(() =>
+      expect(shown()).toContain(
+        "The account data we read is behind: its nonce is lower than one already seen for your account, so no key shares were generated.",
+      ),
+    );
+    expect(world.requestAccount).not.toHaveBeenCalled();
+    expect(world.opened).toEqual([]);
+    nothingHandedOn();
+  }, 60_000);
+
   it("refuses a registration that turns up for another wallet account than the one of the click", async () => {
     world.store.now = blocked("no-chain-data");
     page.open();

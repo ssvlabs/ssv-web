@@ -176,6 +176,14 @@ const BoundKeySharesOnline: FCProps = (props) => {
           ),
         };
       }
+      // Data that is behind does not catch up within this wait, and every
+      // further read would count toward taking its lower nonce as current.
+      if (account.status === "failed" && account.reason === "nonce-behind") {
+        return {
+          ok: false as const,
+          error: new ShareGenerationError("account-behind"),
+        };
+      }
       if (result.ok && account.status === "failed") {
         void latest.current.requestAccount();
       }

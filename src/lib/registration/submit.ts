@@ -25,6 +25,7 @@ import type {
   NetworkEntry,
   RegistrationContext,
 } from "./context";
+import { accountMarkKey } from "./account-mark";
 import { createRegistrationContext } from "./context";
 import type { AccountReadResult } from "./context-account";
 import type { ChainReadResult } from "./context-chain";
@@ -411,6 +412,11 @@ export interface NonceDetail {
    * session that were mined, when the read is below it.
    */
   mined?: number;
+  /**
+   * The highest nonce read for the account before, when the read was refused
+   * for being below it.
+   */
+  seen?: number;
 }
 
 /**
@@ -424,14 +430,7 @@ export interface RequestAccount {
 }
 
 /** An owner's account on one deployment: chain, registry and owner. */
-export const registrationAccountKey = (
-  context: Pick<RegistrationContext, "chainId" | "registry" | "owner">,
-) =>
-  [
-    context.chainId,
-    context.registry.toLowerCase(),
-    context.owner.toLowerCase(),
-  ].join("|");
+export const registrationAccountKey = accountMarkKey;
 
 export type SubmissionDecision =
   | {
@@ -527,6 +526,25 @@ export const decideSubmission = (
     };
 
   const account = fresh.account;
+  // The account read itself refuses a nonce below the highest one seen for
+  // the account (a mined registration of this page session, or an earlier
+  // read): the same refusal as a read below the shares' nonce, told apart
+  // by what the read was below.
+  if (
+    account &&
+    !account.ok &&
+    account.reason === "nonce-behind" &&
+    intent.accountNonce !== null
+  ) {
+    const mined = fresh.minedNonce;
+    return refuse("nonce-behind", {
+      shares: intent.accountNonce,
+      account: account.nonce,
+      ...(typeof mined === "number" && account.nonce < mined
+        ? { mined }
+        : { seen: account.highest }),
+    });
+  }
   if (
     !account?.ok ||
     account.contextKey !== context.key ||
@@ -1202,6 +1220,8 @@ export const submissionRefusalText = (
     return `Your account's registration nonce is now ${nonce.account}, but these key shares were made for nonce ${nonce.shares}, and key shares cannot be reused for another nonce. Split your key again, generate new key shares, or resign the keyshares file for nonce ${nonce.account}.`;
   if (reason === "nonce-behind" && nonce?.mined !== undefined)
     return `A registration sent from this page was mined, and the network's data does not show it yet: your account's registration nonce was read as ${nonce.account}, and it is at least ${nonce.mined} by now. Nothing was sent; please try again in a minute.`;
+  if (reason === "nonce-behind" && nonce?.seen !== undefined)
+    return `Your account's registration nonce was read as ${nonce.account}, lower than the ${nonce.seen} read for it earlier, so the network's data is behind. Nothing was sent; please try again in a minute.`;
   return REFUSAL_TEXT[reason] ?? REFUSAL_TEXT.changed;
 };
 

@@ -89,6 +89,7 @@ import {
   type CeremonyStepDecision,
 } from "@/lib/utils/dkg.ts";
 import {
+  ACCOUNT_BEHIND_TEXT,
   checkPopDkgOperators,
   DKG_POP_VERSIONS,
   type FurtherCheckResult,
@@ -192,6 +193,12 @@ const NOTICE = {
       : at === "copy"
         ? "We could not read your account nonce, so nothing was copied. Try again."
         : "We could not read your account nonce, so you cannot continue yet. Try again.",
+  accountBehind: (at: "sign" | "copy" | "next") =>
+    at === "sign"
+      ? `${ACCOUNT_BEHIND_TEXT}, so nothing was signed. Try again in a minute.`
+      : at === "copy"
+        ? `${ACCOUNT_BEHIND_TEXT}, so nothing was copied. Try again in a minute.`
+        : `${ACCOUNT_BEHIND_TEXT}, so you cannot continue yet. Try again in a minute.`,
   credentials: (at: "copy" | "next") =>
     at === "copy"
       ? "We could not read the validators' withdrawal credentials, so nothing was copied. Retry."
@@ -214,6 +221,15 @@ const NOTICE = {
       ? "Your clipboard still holds a ceremony command that was no longer current when the browser wrote it, and the browser again did not let this page remove it. Do not run it: replace it by copying any other text, or select Retry to try again."
       : "Your clipboard still holds a ceremony command that was no longer current when the browser wrote it, and the browser did not let this page remove it. Do not run it. Select Retry to remove it, then copy the command again.",
 };
+
+/** What to say about an account read that gave no nonce to use. */
+const accountNotice = (
+  account: Extract<AccountReadResult, { ok: false }> | null,
+  at: "sign" | "copy" | "next",
+) =>
+  account?.reason === "nonce-behind"
+    ? NOTICE.accountBehind(at)
+    : NOTICE.account(at);
 
 const REQUEST_TEXT: Partial<Record<CeremonyRequestError["reason"], string>> = {
   nonce: "Your account nonce cannot be used for this request.",
@@ -643,7 +659,8 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       isCurrent: (c) => contextRef.current?.key === c.key,
     }).catch(() => ({ ok: false, reason: "unavailable" }) as const);
     if (!account.ok) {
-      setNotice({ text: NOTICE.account("sign") });
+      // a reply behind the highest nonce seen: the wallet is not asked
+      setNotice({ text: accountNotice(account, "sign") });
       void requestAccount();
       return null;
     }
@@ -739,7 +756,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       if (!isOpen(id)) return NOTICE.manualEnded;
       if (!account?.ok) {
         void requestAccount();
-        return NOTICE.account("sign");
+        return accountNotice(account, "sign");
       }
       if (!(await confirmInputs())) return NOTICE.manualEnded;
       // the page may have read the account once more meanwhile
@@ -981,6 +998,8 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       switch (d.reason) {
         case "unavailable":
           return { text: NOTICE.account(at) };
+        case "nonce-behind":
+          return { text: NOTICE.accountBehind(at) };
         case "not-signed":
         case "inputs-changed":
           // the signature is kept through a failed credentials read
@@ -1025,6 +1044,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       }
       if (
         d.reason === "unavailable" ||
+        d.reason === "nonce-behind" ||
         d.reason === "nonce-changed" ||
         d.reason === "context-changed"
       ) {

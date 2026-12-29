@@ -748,7 +748,11 @@ export type CommandCopyDecision =
   | { action: "copy"; text: string }
   | {
       action: "refresh";
-      reason: "unavailable" | "context-changed" | "nonce-changed";
+      reason:
+        | "unavailable"
+        | "nonce-behind"
+        | "context-changed"
+        | "nonce-changed";
     };
 
 /**
@@ -760,7 +764,13 @@ export const decideCommandCopy = (
   shown: { target: OfflineCommandTarget; command: string },
   fresh: AccountReadResult,
 ): CommandCopyDecision => {
-  if (!fresh.ok) return { action: "refresh", reason: "unavailable" };
+  if (!fresh.ok) {
+    return {
+      action: "refresh",
+      // a reply below the highest nonce seen for the account: it is behind
+      reason: fresh.reason === "nonce-behind" ? "nonce-behind" : "unavailable",
+    };
+  }
   if (fresh.contextKey !== shown.target.contextKey) {
     return { action: "refresh", reason: "context-changed" };
   }
@@ -1149,11 +1159,22 @@ export const offlineNextResult = (
 export const offlineOperatorsKey = (operators: Operator[]) =>
   JSON.stringify(operators.map(({ id, dkg_address }) => [id, dkg_address]));
 
+/**
+ * An account read gave a nonce below the highest one seen for the account
+ * (`account-mark.ts`): what every page says about it, before what it held.
+ */
+export const ACCOUNT_BEHIND_TEXT =
+  "The account data we read is behind: its nonce is lower than one already seen for your account";
+
 const OFFLINE_NOTICE = {
   account: (at: "copy" | "next") =>
     at === "copy"
       ? "We could not confirm your account nonce, so nothing was copied. Try again."
       : "We could not confirm your account nonce, so you cannot continue yet. Try again.",
+  behind: (at: "copy" | "next") =>
+    at === "copy"
+      ? `${ACCOUNT_BEHIND_TEXT}, so nothing was copied. Try again in a minute.`
+      : `${ACCOUNT_BEHIND_TEXT}, so you cannot continue yet. Try again in a minute.`,
   nonce: (at: "copy" | "next") =>
     at === "copy"
       ? "Your account nonce changed, so the command was updated and nothing was copied. Copy the new command."
@@ -1199,6 +1220,8 @@ const ownNoticeText = (notice: OfflineOwnNotice): string | null => {
       switch (notice.decision.reason) {
         case "unavailable":
           return OFFLINE_NOTICE.account(notice.at);
+        case "nonce-behind":
+          return OFFLINE_NOTICE.behind(notice.at);
         case "context-changed":
         case "nonce-changed":
           return OFFLINE_NOTICE.nonce(notice.at);
@@ -1358,6 +1381,7 @@ export type OfflineCopier = {
 
 const readsAccountAgain = (reason: OfflineHold["reason"]) =>
   reason === "unavailable" ||
+  reason === "nonce-behind" ||
   reason === "context-changed" ||
   reason === "nonce-changed";
 

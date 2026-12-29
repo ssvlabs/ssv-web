@@ -17,6 +17,7 @@ import type {
   WalletErrorKind,
   WalletRequest,
 } from "./submit";
+import { raiseAccountNonceMark } from "./account-mark";
 import { walletErrorKind } from "./submit";
 
 export type AttemptPhase =
@@ -342,6 +343,20 @@ export const createSubmissionSession = (): SubmissionSession => {
 
 /** The page session's attempts: one per loaded page, shared by its mounts. */
 export const submissionSession = createSubmissionSession();
+
+// Each registration of the page session that was mined raises its account's
+// nonce mark once, so every account read (the resign, reshare and offline
+// command pages included) refuses a reply that does not show it yet. Once
+// only: a mark lowered since (see `account-mark.ts`) is not raised again by
+// the same registration.
+const markedAttempts = new Set<number>();
+submissionSession.subscribe(() => {
+  for (const a of submissionSession.get().attempts) {
+    if (a.phase !== "mined" || !a.account || markedAttempts.has(a.id)) continue;
+    markedAttempts.add(a.id);
+    raiseAccountNonceMark(a.account.key, a.account.nonce + a.validators);
+  }
+});
 
 /** Whether the page session has moved on to an attempt's outcome. */
 export const outcomeShown = (

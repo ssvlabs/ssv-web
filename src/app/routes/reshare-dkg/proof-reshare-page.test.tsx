@@ -20,6 +20,8 @@ import {
   vi,
 } from "vitest";
 import type { Mock } from "vitest";
+import type * as MarkExports from "@/lib/registration/account-mark";
+import type * as AccountExports from "@/lib/registration/context-account";
 import { createClusterHash } from "@/lib/utils/cluster";
 import { installDom } from "@/test/dom";
 
@@ -1014,6 +1016,150 @@ describe("resign and reshare with credentials from the API", () => {
       // the signed command stays, to try again
       expect(command()).toBe(text);
       expect(button(/^DKG Ceremony Initiated$/)).toBeTruthy();
+    });
+  });
+
+  describe("an account reply behind the highest nonce seen for the account", () => {
+    type AccountModule = typeof AccountExports;
+    type MarkModule = typeof MarkExports;
+    // the context as the account read needs it
+    const read = { apiBase: "https://api.test/v4/hoodi", apiNetwork: "hoodi" };
+    const BEHIND = /account data we read is behind/;
+    let real: AccountModule;
+    let marks: MarkModule;
+    /** The nonce the API's replies give now. */
+    let replies: number;
+    const reply = (async () =>
+      new Response(
+        JSON.stringify({
+          type: "account",
+          data: { ownerAddress: owner, network: "hoodi", nonce: replies },
+        }),
+      )) as typeof fetch;
+
+    beforeAll(async () => {
+      real = await vi.importActual("@/lib/registration/context-account");
+      marks = await vi.importActual("@/lib/registration/account-mark");
+    });
+    beforeEach(() => {
+      // as on a newly loaded page: no nonce seen yet
+      marks.resetAccountNonceMarks();
+      replies = 7;
+      // every click's read is the real one, answered by the API's reply
+      api.account.mockImplementation(
+        (
+          ctx: Parameters<AccountModule["readRegistrationAccount"]>[0],
+          options: Parameters<AccountModule["readRegistrationAccount"]>[1],
+        ) => real.readRegistrationAccount(ctx, { ...options, fetch: reply }),
+      );
+    });
+    afterEach(() => marks.resetAccountNonceMarks());
+
+    /** The page's own account read, made by the registration context hook. */
+    const pageReads = async (view: ReturnType<typeof page.open>) => {
+      const result = await real.readRegistrationAccount(
+        { ...context, ...read } as never,
+        { isCurrent: () => true, fetch: reply },
+      );
+      view.learn({
+        account: result.ok
+          ? { status: "ready", contextKey: "context", nonce: result.nonce }
+          : { status: "failed", contextKey: "context", reason: result.reason },
+      });
+      return result;
+    };
+
+    it("does not ask the wallet when the read at Sign is below the page's own read", async () => {
+      const view = page.open(read);
+      await ready();
+      replies = 8;
+      expect(await pageReads(view)).toMatchObject({ ok: true, nonce: 8 });
+      // the reply at the click is behind
+      replies = 7;
+      click(/^Sign$/);
+      await page.waitFor(() => expect(shown()).toMatch(BEHIND));
+      await quiet();
+      expect(shown()).toMatch(/so nothing was signed\. Try again in a minute/);
+      expect(shown()).not.toMatch(CHANGED);
+      expect(api.requestSignature).not.toHaveBeenCalled();
+      expect(command()).toBeNull();
+      // the page reads again and gets the same reply: still nothing to copy
+      expect(await pageReads(view)).toMatchObject({
+        ok: false,
+        reason: "nonce-behind",
+      });
+      await quiet();
+      expect(command()).toBeNull();
+      expect(button(/^(Copy|Copied)$/)).toBeNull();
+      expect(api.requestSignature).not.toHaveBeenCalled();
+      // the replies caught up: the request is signed for the current nonce
+      replies = 8;
+      expect(await pageReads(view)).toMatchObject({ ok: true, nonce: 8 });
+      expect(await signed()).toContain(" --nonce 8 ");
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not ask the wallet while the replies do not show a registration mined on this page", async () => {
+      page.open(read);
+      await ready();
+      // a registration at nonce 7 was mined: the account is at 8
+      marks.raiseAccountNonceMark(marks.accountMarkKey(context as never), 8);
+      click(/^Sign$/);
+      await page.waitFor(() => expect(shown()).toMatch(BEHIND));
+      await quiet();
+      expect(api.requestSignature).not.toHaveBeenCalled();
+      expect(command()).toBeNull();
+      replies = 8;
+      expect(await signed()).toContain(" --nonce 8 ");
+    });
+
+    it("does not go on with a nonce below one that a Next read during a failed credentials read", async () => {
+      page.open(read);
+      const text = await signed();
+      expect(text).toContain(" --nonce 7 ");
+      await copied();
+      // the credentials cannot be read, and the account has moved on
+      const lookups = api.credentials.mock.calls.length;
+      api.credentials.mockRejectedValue(new Error("offline"));
+      page.reconnect();
+      await page.waitFor(() =>
+        expect(api.credentials.mock.calls.length).toBeGreaterThan(lookups),
+      );
+      await quiet();
+      replies = 8;
+      const UNREAD = /could not read the validators' withdrawal credentials/;
+      click(/^DKG Ceremony Initiated$/);
+      await page.waitFor(() => expect(shown()).toMatch(UNREAD));
+      expect(button(/^Validators Removed$/)).toBeNull();
+      // the credentials are back, and the next reply is behind
+      api.credentials.mockResolvedValue(credential("0x02"));
+      click(/^Retry$/);
+      await page.waitFor(() => expect(shown()).not.toMatch(UNREAD));
+      replies = 7;
+      click(/^DKG Ceremony Initiated$/);
+      await page.waitFor(() => expect(shown()).toMatch(BEHIND));
+      await quiet();
+      expect(shown()).toMatch(
+        /so you cannot continue yet\. Try again in a minute/,
+      );
+      expect(button(/^Validators Removed$/)).toBeNull();
+      // nor is the command copied again
+      writes.length = 0;
+      click(/^(Copy|Copied)$/);
+      await page.waitFor(() =>
+        expect(shown()).toMatch(
+          /so nothing was copied\. Try again in a minute/,
+        ),
+      );
+      await quiet();
+      expect(writes.filter(Boolean)).toEqual([]);
+      // the replies caught up: the signature is for a used nonce
+      replies = 8;
+      click(/^(Copy|Copied)$/);
+      await page.waitFor(() => expect(shown()).toMatch(CHANGED));
+      expect(button(/^Validators Removed$/)).toBeNull();
+      expect(command()).toBeNull();
+      expect(button(/^Sign$/)).toBeTruthy();
     });
   });
 

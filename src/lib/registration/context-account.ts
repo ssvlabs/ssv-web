@@ -2,6 +2,7 @@ import type { Address } from "viem";
 import { isAddress, isAddressEqual } from "viem";
 import type { GetAccountResponse } from "@/api/account";
 import type { RegistrationContext } from "@/lib/registration/context";
+import { accountMarkKey, judgeAccountNonce } from "./account-mark";
 
 /**
  * Reads the owner's registration nonce for one registration context.
@@ -17,6 +18,10 @@ import type { RegistrationContext } from "@/lib/registration/context";
  * account yet" with that nonce. A reply that names only one of the owner and
  * the network is refused, and so is every other status: the API never answers
  * 404 for an unknown owner, so a 404 means the route is not served.
+ *
+ * A reply whose nonce is below the highest one seen for the account is
+ * behind, and is refused as "nonce-behind" (see `account-mark.ts`, also for
+ * when such a nonce is used after all).
  */
 
 export type AccountReadFailure =
@@ -37,8 +42,22 @@ export type AccountReadResult =
       nonce: number;
       /** False when the API has no account for the owner yet (its reply holds only a nonce). */
       exists: boolean;
+      /**
+       * How many times a nonce below the highest one seen for the account
+       * was used after all, because it stayed the account's only answer (see
+       * `account-mark.ts`); absent when never. A holder of an earlier, higher
+       * nonce can tell by a higher count that this one is not behind.
+       */
+      lowerings?: number;
     }
-  | { ok: false; reason: AccountReadFailure };
+  | { ok: false; reason: AccountReadFailure }
+  | {
+      ok: false;
+      /** The reply is behind: its nonce is below the highest one seen. */
+      reason: "nonce-behind";
+      nonce: number;
+      highest: number;
+    };
 
 export interface AccountReadOptions {
   /** Whether `context` is still the current selection. */
@@ -64,6 +83,31 @@ const fail = (reason: AccountReadFailure): AccountReadResult => ({
   ok: false,
   reason,
 });
+
+/** A well-formed reply, judged against the highest nonce seen for the account. */
+const judged = (
+  context: RegistrationContext,
+  nonce: number,
+  exists: boolean,
+): AccountReadResult => {
+  const verdict = judgeAccountNonce(accountMarkKey(context), nonce);
+  if (!verdict.ok) {
+    return {
+      ok: false,
+      reason: "nonce-behind",
+      nonce,
+      highest: verdict.highest,
+    };
+  }
+  return {
+    ok: true,
+    contextKey: context.key,
+    owner: context.owner,
+    nonce,
+    exists,
+    ...(verdict.lowerings ? { lowerings: verdict.lowerings } : {}),
+  };
+};
 
 export const readRegistrationAccount = async (
   context: RegistrationContext,
@@ -116,13 +160,7 @@ export const readRegistrationAccount = async (
   if (data.ownerAddress === undefined && data.network === undefined) {
     // no account for this owner yet: the reply holds only the nonce
     if (!isNonce(data.nonce)) return fail("invalid-nonce");
-    return {
-      ok: true,
-      contextKey: context.key,
-      owner: context.owner,
-      nonce: data.nonce,
-      exists: false,
-    };
+    return judged(context, data.nonce, false);
   }
   if (
     typeof data.ownerAddress !== "string" ||
@@ -138,11 +176,5 @@ export const readRegistrationAccount = async (
   }
   if (data.network !== context.apiNetwork) return fail("network-mismatch");
   if (!isNonce(data.nonce)) return fail("invalid-nonce");
-  return {
-    ok: true,
-    contextKey: context.key,
-    owner: context.owner,
-    nonce: data.nonce,
-    exists: true,
-  };
+  return judged(context, data.nonce, true);
 };

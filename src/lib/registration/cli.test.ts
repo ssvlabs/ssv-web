@@ -1500,6 +1500,19 @@ describe("command copy", () => {
         reason: "unavailable",
       });
     }
+    // a reply below the highest nonce seen for the account, also when it
+    // gives the nonce of the shown command
+    expect(
+      keyshares.decideCommandCopy(
+        { target, command },
+        {
+          ok: false,
+          reason: "nonce-behind",
+          nonce: target.nonce,
+          highest: target.nonce + 1,
+        },
+      ),
+    ).toEqual({ action: "refresh", reason: "nonce-behind" });
   });
 
   it("binds a copy to the context, nonce and text it was made for", () => {
@@ -2132,6 +2145,21 @@ describe("copy and Next after their fresh checks", () => {
         ready: true,
       }),
     ).toEqual({ action: "hold", reason: "unavailable" });
+    expect(
+      keyshares.decideOfflineStep({
+        effect: "copy",
+        started: { target: a.target, command: a.command },
+        shownNow: a.key,
+        copiedNow: null,
+        account: {
+          ok: false,
+          reason: "nonce-behind",
+          nonce: a.target.nonce,
+          highest: a.target.nonce + 1,
+        },
+        ready: true,
+      }),
+    ).toEqual({ action: "hold", reason: "nonce-behind" });
   });
 
   it("lets Next continue only for the command that is shown and was copied, after fresh checks", () => {

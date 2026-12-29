@@ -886,6 +886,11 @@ describe("account request", () => {
   beforeEach(async () => {
     ctx = await import("./context");
     account = await import("./context-account");
+    // each test starts as a newly loaded page does: no nonce seen yet
+    (await import("./account-mark")).resetAccountNonceMarks();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   const contextFor = (entry: Entry, owner: Address = OWNER_A) => {
@@ -893,6 +898,113 @@ describe("account request", () => {
     if (!result.ok) throw new Error(result.reason);
     return result.context;
   };
+
+  describe("a reply below the highest nonce seen for the account", () => {
+    const readAs = (
+      nonce: number,
+      entry: Entry = PROD_HOODI,
+      owner: Address = OWNER_A,
+    ) =>
+      account.readRegistrationAccount(contextFor(entry, owner), {
+        fetch: fakeFetch(() =>
+          jsonResponse(
+            accountBody({
+              nonce,
+              ownerAddress: owner,
+              network: entry.apiNetwork,
+            }),
+          ),
+        ).fn,
+        isCurrent: () => true,
+      });
+
+    it("is refused as behind, with both nonces, until the replies catch up", async () => {
+      expect(await readAs(8)).toMatchObject({ ok: true, nonce: 8 });
+      expect(await readAs(7)).toEqual({
+        ok: false,
+        reason: "nonce-behind",
+        nonce: 7,
+        highest: 8,
+      });
+      expect(await readAs(8)).toMatchObject({ ok: true, nonce: 8 });
+      expect(await readAs(9)).toMatchObject({ ok: true, nonce: 9 });
+      expect(await readAs(8)).toMatchObject({ ok: false, highest: 9 });
+    });
+
+    it("is refused for an owner without an account as well", async () => {
+      expect(await readAs(3)).toMatchObject({ ok: true, nonce: 3 });
+      const context = contextFor(PROD_HOODI);
+      const bare = await account.readRegistrationAccount(context, {
+        fetch: fakeFetch(() =>
+          jsonResponse({ type: "account", data: { nonce: 0 } }),
+        ).fn,
+        isCurrent: () => true,
+      });
+      expect(bare).toEqual({
+        ok: false,
+        reason: "nonce-behind",
+        nonce: 0,
+        highest: 3,
+      });
+    });
+
+    it("does not hold back another owner or another deployment", async () => {
+      expect(await readAs(8)).toMatchObject({ ok: true });
+      expect(await readAs(7, PROD_HOODI, OWNER_B)).toMatchObject({
+        ok: true,
+        nonce: 7,
+      });
+      expect(await readAs(7, STAGE_HOODI)).toMatchObject({
+        ok: true,
+        nonce: 7,
+      });
+      expect(await readAs(7)).toMatchObject({ ok: false, highest: 8 });
+    });
+
+    it("is not raised by a reply that is refused for another reason", async () => {
+      expect(await readAs(7)).toMatchObject({ ok: true });
+      const context = contextFor(PROD_HOODI);
+      // a reply for another owner, and one for a selection that has changed
+      for (const [body, isCurrent] of [
+        [accountBody({ nonce: 9, ownerAddress: OWNER_B }), () => true],
+        [accountBody({ nonce: 9 }), () => false],
+      ] as const) {
+        const refused = await account.readRegistrationAccount(context, {
+          fetch: fakeFetch(() => jsonResponse(body)).fn,
+          isCurrent,
+        });
+        expect(refused.ok).toBe(false);
+      }
+      expect(await readAs(7)).toMatchObject({ ok: true, nonce: 7 });
+    });
+
+    it("is used once it was the only answer of three reads over a minute, and marked as such", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(1_000_000);
+      expect(await readAs(8)).toMatchObject({ ok: true, nonce: 8 });
+      expect(await readAs(7)).toMatchObject({ ok: false });
+      vi.setSystemTime(1_030_000);
+      expect(await readAs(7)).toMatchObject({ ok: false });
+      vi.setSystemTime(1_059_999);
+      expect(await readAs(7)).toMatchObject({ ok: false });
+      vi.setSystemTime(1_060_000);
+      expect(await readAs(7)).toEqual({
+        ok: true,
+        contextKey: contextFor(PROD_HOODI).key,
+        owner: OWNER_A,
+        nonce: 7,
+        exists: true,
+        lowerings: 1,
+      });
+      // 7 is the account's nonce from here on
+      expect(await readAs(7)).toMatchObject({
+        ok: true,
+        nonce: 7,
+        lowerings: 1,
+      });
+      expect(await readAs(6)).toMatchObject({ ok: false, highest: 7 });
+    });
+  });
 
   it("requests the snapshot's account directly from the deployment API, bypassing the HTTP cache", async () => {
     for (const entry of [PROD_HOODI, STAGE_HOODI]) {
@@ -1854,6 +1966,69 @@ describe("registration session", () => {
       // an advanced nonce replaces the earlier one
       const advanced = read(again, 4, 8);
       expect(session.sessionReady(advanced)?.nonce, name).toBe(8);
+      // A lower nonce is used once a read says that one was taken as the
+      // account's since: the read that did, or any later one.
+      const replyTo = (
+        state: Session,
+        requestId: number,
+        nonce: number,
+        lowerings?: number,
+      ) => {
+        const contextKey = keyOf(state);
+        const asked = session.sessionReducer(state, {
+          type: "account-requested",
+          requestId,
+          contextKey,
+        });
+        return session.sessionReducer(asked, {
+          type: "account-result",
+          requestId,
+          result: {
+            ok: true,
+            contextKey,
+            owner: OWNER_A,
+            nonce,
+            exists: true,
+            ...(lowerings ? { lowerings } : {}),
+          },
+        });
+      };
+      expect(replyTo(advanced, 40, 7).account, name).toMatchObject({
+        status: "failed",
+        reason: "nonce-behind",
+      });
+      const lowered = replyTo(advanced, 40, 7, 1);
+      expect(session.sessionReady(lowered)?.nonce, name).toBe(7);
+      // and is the highest one from then on, for reads that know no more
+      expect(session.sessionReady(replyTo(lowered, 41, 6, 1)), name).toBeNull();
+      expect(
+        session.sessionReady(replyTo(lowered, 41, 7, 1))?.nonce,
+        name,
+      ).toBe(7);
+      expect(
+        session.sessionReady(replyTo(lowered, 41, 8, 1))?.nonce,
+        name,
+      ).toBe(8);
+      // lowered once more since
+      expect(
+        session.sessionReady(replyTo(lowered, 41, 6, 2))?.nonce,
+        name,
+      ).toBe(6);
+      const asked = session.sessionReducer(advanced, {
+        type: "account-requested",
+        requestId: 40,
+        contextKey: keyOf(advanced),
+      });
+      // the read's own refusal is the session's as well
+      const refused = session.sessionReducer(asked, {
+        type: "account-result",
+        requestId: 40,
+        result: { ok: false, reason: "nonce-behind", nonce: 7, highest: 8 },
+      });
+      expect(refused.account, name).toMatchObject({
+        status: "failed",
+        reason: "nonce-behind",
+      });
       // another owner has its own nonce
       const other = session.sessionReducer(advanced, {
         type: "inputs",
@@ -2393,7 +2568,9 @@ describe("registration hook", () => {
       .IS_REACT_ACT_ENVIRONMENT;
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
+    // each test starts as a newly loaded page does: no nonce seen yet
+    (await import("@/lib/registration/account-mark")).resetAccountNonceMarks();
     wallet = { ...CONNECTED_A };
     entry = PROD_HOODI;
     commits = [];
@@ -2484,6 +2661,67 @@ describe("registration hook", () => {
     commits = [];
     return hook;
   };
+
+  it("does not take a reply below the nonce a click's own read already gave", async () => {
+    const hook = await mountReady(7);
+    const context = hook.last().ready!.context;
+    // a click on the page reads the account for itself and gets a newer nonce
+    const { readRegistrationAccount } = await import(
+      "@/lib/registration/context-account"
+    );
+    const click = readRegistrationAccount(context, { isCurrent: () => true });
+    fetches.shift()!.reply(replyBody(OWNER_A, 8));
+    expect(await click).toMatchObject({ ok: true, nonce: 8 });
+    // the page reads again, and the reply is behind
+    await act(() => void hook.last().requestAccount());
+    fetches.shift()!.reply(replyBody(OWNER_A, 7));
+    await settle();
+    expect(hook.last().ready).toBeNull();
+    expect(hook.last().account).toMatchObject({
+      status: "failed",
+      reason: "nonce-behind",
+    });
+    expect(reads.at(-1)?.result).toEqual({
+      ok: false,
+      reason: "nonce-behind",
+      nonce: 7,
+      highest: 8,
+    });
+    // the replies caught up
+    await act(() => void hook.last().requestAccount());
+    fetches.shift()!.reply(replyBody(OWNER_A, 8));
+    await settle();
+    expect(hook.last().ready).toMatchObject({ nonce: 8 });
+    await hook.unmount();
+  });
+
+  it("takes a lower nonce once the clicks' own reads had it as the account's only answer for a minute", async () => {
+    const hook = await mountReady(8);
+    const context = hook.last().ready!.context;
+    const { readRegistrationAccount } = await import(
+      "@/lib/registration/context-account"
+    );
+    const clickRead = async () => {
+      const click = readRegistrationAccount(context, { isCurrent: () => true });
+      fetches.shift()!.reply(replyBody(OWNER_A, 7));
+      return click;
+    };
+    const start = Date.now();
+    try {
+      expect(await clickRead()).toMatchObject({ ok: false, highest: 8 });
+      expect(await clickRead()).toMatchObject({ ok: false, highest: 8 });
+      vi.setSystemTime(start + 60_000);
+      expect(await clickRead()).toMatchObject({ ok: true, nonce: 7 });
+      // the page's own read is not held to the 8 it read before
+      await act(() => void hook.last().requestAccount());
+      fetches.shift()!.reply(replyBody(OWNER_A, 7));
+      await settle();
+      expect(hook.last().account).toMatchObject({ status: "ready", nonce: 7 });
+    } finally {
+      vi.setSystemTime(start);
+    }
+    await hook.unmount();
+  });
 
   const CHANGES: {
     label: string;

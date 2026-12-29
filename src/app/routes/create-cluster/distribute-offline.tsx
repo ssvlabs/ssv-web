@@ -42,6 +42,7 @@ import type {
   OfflinePageView,
 } from "@/lib/utils/keyshares";
 import {
+  ACCOUNT_BEHIND_TEXT,
   checkPopDkgOperators,
   createOfflineCopier,
   initialOfflineCopyState,
@@ -254,7 +255,10 @@ export const OfflineCommandNotice: FC<{ state: OfflineCommandState }> = ({
     return (
       <Alert variant="error">
         <AlertDescription className="flex items-center justify-between gap-4">
-          We could not read your account nonce, which the command needs.
+          {resolved.reason === "nonce-unavailable" &&
+          resolved.cause === "nonce-behind"
+            ? `${ACCOUNT_BEHIND_TEXT}. The command needs the current nonce; retry in a minute.`
+            : "We could not read your account nonce, which the command needs."}
           <Button size="sm" variant="secondary" onClick={state.retry}>
             Retry
           </Button>

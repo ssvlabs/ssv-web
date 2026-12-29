@@ -2737,6 +2737,18 @@ describe("copy and Next of the signed command", () => {
     expect(
       hold({ account: { ok: false, reason: "unavailable" } as never }),
     ).toEqual({ action: "hold", reason: "unavailable" });
+    // a reply below the highest nonce seen for the account, also when it
+    // gives the nonce that was signed
+    expect(
+      hold({
+        account: {
+          ok: false,
+          reason: "nonce-behind",
+          nonce: 65535,
+          highest: 65536,
+        },
+      }),
+    ).toEqual({ action: "hold", reason: "nonce-behind" });
     expect(hold({ account: account(65535, "hoodi-stage|ctx|pop") })).toEqual({
       action: "hold",
       reason: "context-changed",

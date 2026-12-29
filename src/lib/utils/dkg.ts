@@ -1095,6 +1095,7 @@ export type CeremonyStepDecision =
       action: "hold";
       reason:
         | "unavailable"
+        | "nonce-behind"
         | "not-signed"
         | "inputs-changed"
         | "context-changed"
@@ -1136,7 +1137,12 @@ export const decideCeremonyStep = ({
   const hold = (
     reason: Extract<CeremonyStepDecision, { action: "hold" }>["reason"],
   ): CeremonyStepDecision => ({ action: "hold", reason });
-  if (!account || !account.ok) return hold("unavailable");
+  if (!account || !account.ok) {
+    // a reply below the highest nonce seen for the account: it is behind
+    return hold(
+      account?.reason === "nonce-behind" ? "nonce-behind" : "unavailable",
+    );
+  }
   const step = state.step;
   if (step.status !== "signed" || step.id !== started.id) {
     return hold("not-signed");

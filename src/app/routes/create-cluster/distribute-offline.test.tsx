@@ -263,6 +263,12 @@ const BLOCKED: [string, object, object, RegExp][] = [
     /could not read your account nonce/,
   ],
   [
+    "a nonce read from data that is behind",
+    { ok: true, context },
+    { status: "failed", contextKey: context.key, reason: "nonce-behind" },
+    /account data we read is behind: its nonce is lower.*retry in a minute/,
+  ],
+  [
     "no block read yet",
     { ok: false, reason: "no-chain-data" },
     idle,
@@ -1001,6 +1007,29 @@ describe("the offline command for a Hoodi registration", () => {
     await page.waitFor(() => expect(button(/^Copied$/)).toBeTruthy());
     expect(writes).toEqual([text]);
     expect(api.health).not.toHaveBeenCalled();
+  });
+
+  it("copies no ssv-keys command when the click's account read is behind a nonce seen before, and says so", async () => {
+    page.open("existing");
+    await page.waitFor(() => expect(command()).toBeTruthy());
+    // the reply gives the nonce of the shown command, after a higher one
+    api.account.mockResolvedValue({
+      ok: false,
+      reason: "nonce-behind",
+      nonce: 7,
+      highest: 8,
+    });
+    const reads = api.requestAccount.mock.calls.length;
+    click(/^Copy$/);
+    await page.waitFor(() =>
+      expect(shown()).toMatch(
+        /account data we read is behind.*nothing was copied\. Try again in a minute/,
+      ),
+    );
+    expect(writes).toEqual([]);
+    expect(button(/^Copied$/)).toBeNull();
+    // the page reads the account again
+    expect(api.requestAccount.mock.calls.length).toBeGreaterThan(reads);
   });
 
   it("copies no ssv-keys command when the account has another nonce at the click", async () => {

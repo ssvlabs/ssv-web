@@ -23,7 +23,15 @@
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   createShares as releaseCreateShares,
   KeyShares as ReleaseKeyShares,
@@ -39,7 +47,9 @@ import {
 } from "viem";
 import { SetterABI } from "@/lib/abi/setter";
 
+import type * as MarkExports from "./account-mark";
 import type * as ContextExports from "./context";
+import type * as AccountExports from "./context-account";
 import type * as ImportExports from "./import";
 import type * as SelectionExports from "./selection";
 import type * as SubmitExports from "./submit";
@@ -4728,6 +4738,188 @@ describe("a registration mined in this page session: the account's nonce is past
     const stage = await importCase("hoodi-stage", 4, 1, 50);
     expect((await p.click(stage, 50)).result).toEqual({ sent: true });
     expect(p.sends).toHaveLength(2);
+  });
+
+  describe("every account read sees it, and the highest nonce read before", () => {
+    type MarkModule = typeof MarkExports;
+    type AccountModule = typeof AccountExports;
+    let marks: MarkModule;
+    let account: AccountModule;
+    beforeAll(async () => {
+      marks = await import("@/lib/registration/account-mark");
+      account = await import("@/lib/registration/context-account");
+    });
+    beforeEach(() => marks.resetAccountNonceMarks());
+    afterEach(() => {
+      marks.resetAccountNonceMarks();
+      vi.useRealTimers();
+    });
+
+    /** The account read every page makes, answered with this nonce. */
+    const apiRead = (context: RegistrationContext, nonce: number) =>
+      account.readRegistrationAccount(context, {
+        isCurrent: () => true,
+        fetch: (async () =>
+          new Response(
+            JSON.stringify({
+              type: "account",
+              data: {
+                ownerAddress: context.owner,
+                network: context.apiNetwork,
+                nonce,
+              },
+            }),
+            { status: 200 },
+          )) as typeof fetch,
+      });
+    /** A click whose account read is the pages' own, answered with this nonce. */
+    const clickWith = async (c: ImportCase, apiNonce: number) => {
+      const world = worldFor(c.deployment, c.intent, c.bytes, apiNonce);
+      return sub.runFinalCheck(c.intent, {
+        ...ioFor(world),
+        readAccount: (context) => apiRead(context, apiNonce),
+      });
+    };
+
+    it("a registration mined on the page session raises the mark the resign, reshare and offline command pages read against", async () => {
+      const c = await importCase("hoodi", 4, 2, 50);
+      // the page's own session, as the confirmation page uses it
+      const session = ses.submissionSession;
+      let mined!: (r: SentReceipt) => void;
+      let hashed!: (h: string) => void;
+      const submitter = ses.createSubmitter({
+        session,
+        check: (intent) =>
+          sub.runFinalCheck(
+            intent,
+            ioFor(worldFor(c.deployment, c.intent, c.bytes, 50)),
+          ),
+        send: (_, onHash) =>
+          new Promise<SentReceipt>((resolve) => {
+            mined = resolve;
+            hashed = onHash;
+          }),
+        afterMined: async () => ({ indexed: false, reorg: false }),
+        readReceipt: async () => null,
+      });
+      const key = sub.registrationAccountKey(c.context);
+      expect(
+        await submitter.click(c.intent, "560048|" + OWNER_A.toLowerCase()),
+      ).toEqual({ sent: true });
+      // sent and not mined yet: nothing is known about the nonce
+      expect(marks.accountNonceMark(key)).toBeNull();
+      const hash = `0x${sha("marked")}`;
+      hashed(hash);
+      mined(receipt(hash));
+      await tick();
+      await tick();
+      expect(ses.minedNonceFloor(session.get(), key)).toBe(52);
+      expect(marks.accountNonceMark(key)).toBe(52);
+
+      // the indexer is late: the API still reads 50, then 51
+      for (const apiNonce of [50, 51]) {
+        expect(await apiRead(c.context, apiNonce)).toEqual({
+          ok: false,
+          reason: "nonce-behind",
+          nonce: apiNonce,
+          highest: 52,
+        });
+      }
+      // another owner and another deployment are not held back
+      expect(await apiRead({ ...c.context, owner: OWNER_B }, 50)).toMatchObject(
+        { ok: true, nonce: 50 },
+      );
+      expect(await apiRead(contextFor("hoodi-stage"), 50)).toMatchObject({
+        ok: true,
+        nonce: 50,
+      });
+      // the API caught up
+      expect(await apiRead(c.context, 52)).toMatchObject({
+        ok: true,
+        nonce: 52,
+      });
+
+      // a mark lowered since is not raised again by the same registration
+      // when the session changes for another reason
+      marks.resetAccountNonceMarks();
+      expect(
+        session.begin({
+          intentKey: "another",
+          scope: "1|" + OWNER_B.toLowerCase(),
+          validators: 1,
+          mode: "legacy",
+          operatorIds: [1, 2, 3, 4],
+        }),
+      ).not.toBeNull();
+      expect(ses.minedNonceFloor(session.get(), key)).toBe(52);
+      expect(marks.accountNonceMark(key)).toBeNull();
+    });
+
+    it("the final check refuses a read below a higher one read before, where a retry used to pass", async () => {
+      const c = await importCase("hoodi", 4, 2, 50);
+      // the account has moved on: these shares are for a used nonce
+      expect(await clickWith(c, 51)).toEqual({
+        ok: false,
+        reason: "nonce-advanced",
+        nonce: { shares: 50, account: 51 },
+      });
+      // a retry answered by data that is behind
+      expect(await clickWith(c, 50)).toEqual({
+        ok: false,
+        reason: "nonce-behind",
+        nonce: { shares: 50, account: 50, seen: 51 },
+      });
+      expect(await clickWith(c, 51)).toMatchObject({
+        ok: false,
+        reason: "nonce-advanced",
+      });
+    });
+
+    it("the final check names the mined registration when the read is below it", async () => {
+      const c = await importCase("hoodi", 4, 2, 50);
+      marks.raiseAccountNonceMark(sub.registrationAccountKey(c.context), 52);
+      const world = worldFor(c.deployment, c.intent, c.bytes, 50);
+      const decision = await sub.runFinalCheck(c.intent, {
+        ...ioFor(world),
+        readAccount: (context) => apiRead(context, 50),
+        minedNonce: () => 52,
+      });
+      expect(decision).toEqual({
+        ok: false,
+        reason: "nonce-behind",
+        nonce: { shares: 50, account: 50, mined: 52 },
+      });
+    });
+
+    it("says that the read is lower than an earlier one, and to try again", () => {
+      const text = sub.submissionRefusalText("nonce-behind", {
+        shares: 50,
+        account: 50,
+        seen: 51,
+      });
+      expect(text).toMatch(/read as 50/);
+      expect(text).toMatch(/lower than the 51 read for it earlier/);
+      expect(text).toMatch(/data is behind/);
+      expect(text).toMatch(/Nothing was sent.*again/);
+      expect(text).not.toMatch(/was mined/);
+    });
+
+    it("a wrong mark does not hold the account back for good: a lower nonce that stays the only answer for a minute is sent for", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      vi.setSystemTime(5_000_000);
+      const c = await importCase("hoodi", 4, 2, 50);
+      expect(await clickWith(c, 51)).toMatchObject({
+        reason: "nonce-advanced",
+      });
+      expect(await clickWith(c, 50)).toMatchObject({ reason: "nonce-behind" });
+      vi.setSystemTime(5_030_000);
+      expect(await clickWith(c, 50)).toMatchObject({ reason: "nonce-behind" });
+      vi.setSystemTime(5_060_000);
+      expect(await clickWith(c, 50)).toMatchObject({
+        ok: true,
+        account: { nonce: 50 },
+      });
+    });
   });
 
   it("counts only a registration that was mined and not seen reorganized", async () => {

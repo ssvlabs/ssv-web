@@ -533,15 +533,17 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         BigInt(account.nonce) < step.request.nonce,
     );
   // A failed credentials read says nothing about the credentials: a signature
-  // made for the last good read stays, with everything else as signed. The
-  // inputs differ from the signed ones until the next good read, so a Copy or
-  // a Next meanwhile does nothing. A manual entry ends on a failed read.
+  // made for the last good read stays, with everything else as signed, and so
+  // does a request that is prepared or still open in the wallet, whose
+  // signature then counts when it arrives. The inputs differ from the
+  // request's until the next good read, so a Copy or a Next meanwhile does
+  // nothing. A manual entry ends on a failed read.
   const credentialsFailed = credentials.isError;
   const credentialsFailedRef = useRef(credentialsFailed);
   credentialsFailedRef.current = credentialsFailed;
   const keptOnFailedRead = ({ step, inputs }: CeremonyState) =>
     credentialsFailed &&
-    step.status === "signed" &&
+    step.status !== "empty" &&
     !step.manual &&
     inputs ===
       inputsKeyFor(
@@ -816,6 +818,10 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         signer: check.signer,
       });
       if (next.step.status !== "signed" || next.step.id !== prepared.id) {
+        // The request was discarded while its signature was on the way (the
+        // wallet's prompt can stay open for minutes): the owner is told why
+        // nothing came of it. A manual entry has said so when it ended.
+        if (!manual) setNotice({ text: NOTICE.changedAfterSign });
         return false;
       }
       setNotice(null);
@@ -837,9 +843,9 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const walletPending = useRef(false);
   const sign = useCallback(async () => {
     if (signing.current) {
-      if (manual && walletPending.current) {
-        setNotice({ text: NOTICE.walletPending });
-      }
+      // Sign is offered again when the request was discarded while the
+      // wallet's prompt for it is still open
+      if (walletPending.current) setNotice({ text: NOTICE.walletPending });
       return;
     }
     signing.current = true;

@@ -761,6 +761,118 @@ describe("resign and reshare with credentials from the API", () => {
       expect(api.requestSignature).toHaveBeenCalledTimes(1);
     });
 
+    it("keeps a request that is still open in the wallet after one failed credentials read, and takes its signature", async () => {
+      page.open();
+      await ready();
+      const wallet = deferred<typeof signature>();
+      api.requestSignature.mockReturnValue(wallet.promise);
+      click(/^Sign$/);
+      await page.waitFor(() =>
+        expect(api.requestSignature).toHaveBeenCalledTimes(1),
+      );
+      // the connection drops while the wallet's prompt is open
+      const lookups = api.credentials.mock.calls.length;
+      api.credentials.mockRejectedValue(new Error("offline"));
+      page.reconnect();
+      await page.waitFor(() =>
+        expect(api.credentials.mock.calls.length).toBeGreaterThan(lookups),
+      );
+      await quiet();
+      // and comes back with the same credentials
+      const failed = api.credentials.mock.calls.length;
+      api.credentials.mockResolvedValue(credential("0x02"));
+      page.reconnect();
+      await page.waitFor(() =>
+        expect(api.credentials.mock.calls.length).toBeGreaterThan(failed),
+      );
+      await quiet();
+      expect(shown()).not.toMatch(CHANGED);
+      // the owner approves the prompt: its signature is the request's
+      await page.act(async () => wallet.resolve(signature));
+      await page.waitFor(() => expect(command()).toBeTruthy());
+      expect(command()).toContain(" --nonce 7 ");
+      expect(shown()).not.toMatch(CHANGED);
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+      await copied();
+      expect(writes.filter(Boolean)).toEqual([command()]);
+    });
+
+    it("takes the signature of a request open in the wallet while the credentials cannot be read, and copies nothing until a good read", async () => {
+      page.open();
+      await ready();
+      const wallet = deferred<typeof signature>();
+      api.requestSignature.mockReturnValue(wallet.promise);
+      click(/^Sign$/);
+      await page.waitFor(() =>
+        expect(api.requestSignature).toHaveBeenCalledTimes(1),
+      );
+      const lookups = api.credentials.mock.calls.length;
+      api.credentials.mockRejectedValue(new Error("offline"));
+      page.reconnect();
+      await page.waitFor(() =>
+        expect(api.credentials.mock.calls.length).toBeGreaterThan(lookups),
+      );
+      await quiet();
+      await page.act(async () => wallet.resolve(signature));
+      const text = await page.waitFor(() => {
+        expect(command()).toBeTruthy();
+        return command()!;
+      });
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+      // the failed read says nothing about the credentials: no copy on it
+      click(/^Copy$/);
+      const UNREAD = /could not read the validators' withdrawal credentials/;
+      await page.waitFor(() => expect(shown()).toMatch(UNREAD));
+      expect(writes.filter(Boolean)).toEqual([]);
+      api.credentials.mockResolvedValue(credential("0x02"));
+      click(/^Retry$/);
+      await page.waitFor(() => expect(shown()).not.toMatch(UNREAD));
+      expect(command()).toBe(text);
+      await copied();
+      expect(writes.filter(Boolean)).toEqual([text]);
+    });
+
+    it("says so when a signature arrives for a request that other credentials discarded while the wallet's prompt was open", async () => {
+      page.open();
+      await ready();
+      const wallet = deferred<typeof signature>();
+      api.requestSignature.mockReturnValue(wallet.promise);
+      click(/^Sign$/);
+      await page.waitFor(() =>
+        expect(api.requestSignature).toHaveBeenCalledTimes(1),
+      );
+      // a failed read, then a good one that gives other credentials
+      api.credentials.mockRejectedValue(new Error("offline"));
+      page.reconnect();
+      await quiet();
+      const failed = api.credentials.mock.calls.length;
+      api.credentials.mockResolvedValue(credential("0x01"));
+      page.reconnect();
+      await page.waitFor(() =>
+        expect(api.credentials.mock.calls.length).toBeGreaterThan(failed),
+      );
+      await quiet();
+      // Sign is offered for the request shown now, and the wallet still has
+      // the earlier prompt open: the click says so
+      await ready();
+      click(/^Sign$/);
+      await page.waitFor(() =>
+        expect(shown()).toMatch(/wallet still has an earlier request open/),
+      );
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+      // the owner approves the earlier prompt: its signature is not used,
+      // and the page says why
+      await page.act(async () => wallet.resolve(signature));
+      await page.waitFor(() => expect(shown()).toMatch(CHANGED));
+      await quiet();
+      expect(command()).toBeNull();
+      expect(button(/^(Copy|Copied)$/)).toBeNull();
+      // signing again asks the wallet for the request shown now
+      api.requestSignature.mockResolvedValue(signature);
+      expect(await signed()).not.toContain(" --compounding ");
+      expect(api.requestSignature).toHaveBeenCalledTimes(2);
+    });
+
     it.each([
       ["another type", credential("0x01")],
       ["another address", credential("0x02", owner)],

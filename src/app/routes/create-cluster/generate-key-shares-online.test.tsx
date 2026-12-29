@@ -48,7 +48,7 @@ const PROD_HOODI = {
   networkId: HOODI_CHAIN_ID,
   apiVersion: "v4",
   apiNetwork: "hoodi",
-  api: "https://api.hoodi.ssv.network/api",
+  api: "https://api.ssv.network/api",
   explorerUrl: "https://explorer.hoodi.ssv.network/",
   insufficientBalanceUrl: "https://faucet.ssv.network",
   googleTagSecret: "",

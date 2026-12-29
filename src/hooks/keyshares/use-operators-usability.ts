@@ -9,6 +9,7 @@ import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import type { Address } from "abitype";
 import { useChainId } from "wagmi";
 import { useLocalStorage } from "react-use";
+import { useCallback } from "react";
 import {
   importCapacityFrom,
   importCapacityIds,
@@ -120,7 +121,7 @@ export const useOperatorsUsability = (
 /**
  * The capacity the import with proofs is bounded by, for the operators of the
  * imported file. It is read fresh, and never taken as zero or unlimited while
- * a read is missing or failed.
+ * a read is missing or failed. `retry` reads it again after a failed read.
  */
 export const useImportCapacity = ({
   account,
@@ -130,7 +131,7 @@ export const useImportCapacity = ({
   account: Address | undefined;
   operatorIds: readonly number[];
   enabled: boolean;
-}): Capacity => {
+}): Capacity & { retry: () => void } => {
   const ids = importCapacityIds(operatorIds);
   const on = enabled && ids.length > 0 && Boolean(account);
   const limit = useGetValidatorsPerOperatorLimit({ enabled: on });
@@ -148,6 +149,19 @@ export const useImportCapacity = ({
     staleTime: 0,
     gcTime: 0,
   });
-  if (!on) return { status: "loading" };
-  return importCapacityFrom({ operatorIds, limit, operators, permitted });
+  const { refetch: readLimit } = limit;
+  const { refetch: readOperators, data: operatorsRead } = operators;
+  const { refetch: readPermitted } = permitted;
+  const retry = useCallback(() => {
+    if (!on) return;
+    void readLimit();
+    void readOperators();
+    // asked per operator read; new operator records ask for it themselves
+    if (operatorsRead) void readPermitted();
+  }, [on, readLimit, readOperators, readPermitted, operatorsRead]);
+  if (!on) return { status: "loading", retry };
+  return {
+    ...importCapacityFrom({ operatorIds, limit, operators, permitted }),
+    retry,
+  };
 };

@@ -202,6 +202,28 @@ export const generateSSVKeysCMD = ({
   ]);
 };
 
+/** The longest command line Windows Command Prompt (cmd.exe) accepts. */
+export const CMD_MAX_COMMAND_LENGTH = 8191;
+
+/** Whether the command for the selected system is too long for cmd.exe. */
+export const exceedsCmdLimit = (
+  command: string | null | undefined,
+  os: string,
+): boolean =>
+  os === "windows" &&
+  typeof command === "string" &&
+  command.length > CMD_MAX_COMMAND_LENGTH;
+
+/**
+ * The `docker run -v` argument that mounts the folder the command is run in,
+ * quoted so that a folder with a space stays one argument. On Windows (`cmd`)
+ * the quotes go around the whole argument: a quote right after `%cd%` would
+ * be read as escaped by the backslash that ends a drive root (`C:\`).
+ */
+export const dkgMount =
+  (os: ReturnType<typeof getOSName>) => (containerPath: string) =>
+    os === "windows" ? `"%cd%:${containerPath}"` : `"$(pwd)":${containerPath}`;
+
 type GenerateSSVKeysDockerCMDParams = {
   operators: Operator[];
   /** The ceremony client's own network name; by default from the chain. */
@@ -245,7 +267,7 @@ export const generateSSVKeysDockerCMD = ({
     (chainId === 1 ? "mainnet" : getChainName(chainId)?.toLowerCase());
   const sortedOperators = sortOperators(operators);
   const operatorIds = sortedOperators.map((op) => op.id).join(",");
-  const dynamicFullPath = os === "windows" ? "%cd%" : '"$(pwd)"';
+  const mount = dkgMount(os);
 
   const compoundingFlags = clsx([
     "--compounding",
@@ -263,7 +285,7 @@ export const generateSSVKeysDockerCMD = ({
 
     return clsx([
       `docker pull ssvlabs/ssv-dkg:v${ver} &&`,
-      `docker run --rm -v ${dynamicFullPath}:/ssv-dkg/data`,
+      `docker run --rm -v ${mount("/ssv-dkg/data")}`,
       `-it "ssvlabs/ssv-dkg:v${ver}"`,
       isReshare ? "reshare" : "resign",
       `--withdrawAddress ${withdrawalAddress}`,
@@ -292,9 +314,7 @@ export const generateSSVKeysDockerCMD = ({
 
   return clsx([
     `docker pull ssvlabs/ssv-dkg:v${ver} &&`,
-    `docker run --rm -v ${dynamicFullPath}:/${
-      isOldVersion ? "data" : "ssv-dkg/data"
-    }`,
+    `docker run --rm -v ${mount(isOldVersion ? "/data" : "/ssv-dkg/data")}`,
     `-it "ssvlabs/ssv-dkg:v${ver}" init`,
     `--owner ${account}`,
     `--nonce ${nonce}`,
@@ -728,7 +748,11 @@ export type CommandCopyDecision =
   | { action: "copy"; text: string }
   | {
       action: "refresh";
-      reason: "unavailable" | "context-changed" | "nonce-changed";
+      reason:
+        | "unavailable"
+        | "nonce-behind"
+        | "context-changed"
+        | "nonce-changed";
     };
 
 /**
@@ -740,7 +764,13 @@ export const decideCommandCopy = (
   shown: { target: OfflineCommandTarget; command: string },
   fresh: AccountReadResult,
 ): CommandCopyDecision => {
-  if (!fresh.ok) return { action: "refresh", reason: "unavailable" };
+  if (!fresh.ok) {
+    return {
+      action: "refresh",
+      // a reply below the highest nonce seen for the account: it is behind
+      reason: fresh.reason === "nonce-behind" ? "nonce-behind" : "unavailable",
+    };
+  }
   if (fresh.contextKey !== shown.target.contextKey) {
     return { action: "refresh", reason: "context-changed" };
   }
@@ -1129,11 +1159,22 @@ export const offlineNextResult = (
 export const offlineOperatorsKey = (operators: Operator[]) =>
   JSON.stringify(operators.map(({ id, dkg_address }) => [id, dkg_address]));
 
+/**
+ * An account read gave a nonce below the highest one seen for the account
+ * (`account-mark.ts`): what every page says about it, before what it held.
+ */
+export const ACCOUNT_BEHIND_TEXT =
+  "The account data we read is behind: its nonce is lower than one already seen for your account";
+
 const OFFLINE_NOTICE = {
   account: (at: "copy" | "next") =>
     at === "copy"
       ? "We could not confirm your account nonce, so nothing was copied. Try again."
       : "We could not confirm your account nonce, so you cannot continue yet. Try again.",
+  behind: (at: "copy" | "next") =>
+    at === "copy"
+      ? `${ACCOUNT_BEHIND_TEXT}, so nothing was copied. Try again in a minute.`
+      : `${ACCOUNT_BEHIND_TEXT}, so you cannot continue yet. Try again in a minute.`,
   nonce: (at: "copy" | "next") =>
     at === "copy"
       ? "Your account nonce changed, so the command was updated and nothing was copied. Copy the new command."
@@ -1179,6 +1220,8 @@ const ownNoticeText = (notice: OfflineOwnNotice): string | null => {
       switch (notice.decision.reason) {
         case "unavailable":
           return OFFLINE_NOTICE.account(notice.at);
+        case "nonce-behind":
+          return OFFLINE_NOTICE.behind(notice.at);
         case "context-changed":
         case "nonce-changed":
           return OFFLINE_NOTICE.nonce(notice.at);
@@ -1338,6 +1381,7 @@ export type OfflineCopier = {
 
 const readsAccountAgain = (reason: OfflineHold["reason"]) =>
   reason === "unavailable" ||
+  reason === "nonce-behind" ||
   reason === "context-changed" ||
   reason === "nonce-changed";
 

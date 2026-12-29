@@ -1,3 +1,4 @@
+import { WindowsCommandLengthNotice } from "@/components/offline-generation/windows-command-length-notice";
 import {
   useCallback,
   useEffect,
@@ -88,6 +89,7 @@ import {
   type CeremonyStepDecision,
 } from "@/lib/utils/dkg.ts";
 import {
+  ACCOUNT_BEHIND_TEXT,
   checkPopDkgOperators,
   DKG_POP_VERSIONS,
   type FurtherCheckResult,
@@ -191,6 +193,16 @@ const NOTICE = {
       : at === "copy"
         ? "We could not read your account nonce, so nothing was copied. Try again."
         : "We could not read your account nonce, so you cannot continue yet. Try again.",
+  accountBehind: (at: "sign" | "copy" | "next") =>
+    at === "sign"
+      ? `${ACCOUNT_BEHIND_TEXT}, so nothing was signed. Try again in a minute.`
+      : at === "copy"
+        ? `${ACCOUNT_BEHIND_TEXT}, so nothing was copied. Try again in a minute.`
+        : `${ACCOUNT_BEHIND_TEXT}, so you cannot continue yet. Try again in a minute.`,
+  credentials: (at: "copy" | "next") =>
+    at === "copy"
+      ? "We could not read the validators' withdrawal credentials, so nothing was copied. Retry."
+      : "We could not read the validators' withdrawal credentials, so you cannot continue yet. Retry.",
   health: (at: "copy" | "next") =>
     at === "copy"
       ? "We could not check the operators' DKG nodes, so nothing was copied. Try again in a moment."
@@ -209,6 +221,15 @@ const NOTICE = {
       ? "Your clipboard still holds a ceremony command that was no longer current when the browser wrote it, and the browser again did not let this page remove it. Do not run it: replace it by copying any other text, or select Retry to try again."
       : "Your clipboard still holds a ceremony command that was no longer current when the browser wrote it, and the browser did not let this page remove it. Do not run it. Select Retry to remove it, then copy the command again.",
 };
+
+/** What to say about an account read that gave no nonce to use. */
+const accountNotice = (
+  account: Extract<AccountReadResult, { ok: false }> | null,
+  at: "sign" | "copy" | "next",
+) =>
+  account?.reason === "nonce-behind"
+    ? NOTICE.accountBehind(at)
+    : NOTICE.account(at);
 
 const REQUEST_TEXT: Partial<Record<CeremonyRequestError["reason"], string>> = {
   nonce: "Your account nonce cannot be used for this request.",
@@ -248,7 +269,12 @@ const browserClipboard = (): CeremonyClipboard => ({
   writeText: (text: string) => navigator.clipboard.writeText(text),
 });
 
-type Notice = { text: string; retry?: () => void } | null;
+type Notice = {
+  text: string;
+  retry?: () => void;
+  /** Shown only until the credentials are read again. */
+  whileCredentialsFail?: true;
+} | null;
 
 const NoticeBox = ({ notice }: { notice: Notice }) =>
   notice ? (
@@ -360,6 +386,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const credentials = useQuery(
     proofWithdrawalQuery(context, publicKeys, manualScope),
   );
+  const refetchCredentials = credentials.refetch;
   const checked = checkProofWithdrawal(credentials);
   const withdrawalError = checked.error;
   const inputWithdrawal = withdrawalForInputs(credentials);
@@ -385,17 +412,19 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const compounding = withdrawal?.compounding ?? false;
 
   // ----- what the signed request depends on
-  const inputsKey = ceremonyInputsKey({
-    contextKey: context?.key ?? null,
-    owner: String(values.ownerAddress ?? ""),
-    withdrawal: manual
-      ? manualDraftKey(draft)
-      : proofWithdrawalKey(inputWithdrawal),
-    operators: oldOperators.map((o) => o.id),
-    newOperators: newOperators.map((o) => o.id),
-    proofs: proofsKey,
-    checkedOperators: allOperators,
-  });
+  const inputsKeyFor = (withdrawal: string) =>
+    ceremonyInputsKey({
+      contextKey: context?.key ?? null,
+      owner: String(values.ownerAddress ?? ""),
+      withdrawal,
+      operators: oldOperators.map((o) => o.id),
+      newOperators: newOperators.map((o) => o.id),
+      proofs: proofsKey,
+      checkedOperators: allOperators,
+    });
+  const inputsKey = inputsKeyFor(
+    manual ? manualDraftKey(draft) : proofWithdrawalKey(inputWithdrawal),
+  );
   const inputsKeyRef = useRef(inputsKey);
   inputsKeyRef.current = inputsKey;
   const contextRef = useRef(context);
@@ -444,26 +473,88 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   // Once a manual request's ceremony was started, its validator is removed
   // from the cluster as the page asks, which ends the entry but not the steps
   // left. Credentials the API gives now do, whatever they are.
+  // For the others, only a good read that gives something else does: a read
+  // that failed, or none while the context is away, says nothing about them.
   const withdrawalChanged =
     signed &&
     (signed.manual
       ? inputWithdrawal !== null
-      : !sameWithdrawal(inputWithdrawal, {
+      : credentials.isSuccess &&
+        !sameWithdrawal(inputWithdrawal, {
           address: signed.request.withdrawalAddress,
           compounding: signed.request.compounding,
         }));
+  // Another owner, network or mode; not a moment without any context.
+  const contextChanged =
+    signed && context !== null && context.key !== signed.contextKey;
 
   // A change of any input discards what was prepared or signed (applied while
   // rendering, so no render shows a command for other inputs). React may
   // discard such a render and the state it set, but not the ref, so both are
   // compared.
+  // One failed credentials read keeps a signature at every step (below).
+  // Once the ceremony was started, the owner is sent back to sign only for
+  // another context or other credentials: a wallet that disconnects for a
+  // moment or a stalled head keeps the step as well.
+  // The inputs then stay different from the signed ones until they are back,
+  // so a Copy meanwhile writes nothing (its own account read, and
+  // `decideCeremonyStep`).
   const steps = [stateRef.current, state];
   const account = registration.account;
   const accountRef = useRef(account);
   accountRef.current = account;
+  // The page's account read as it was when the read for a request was started
+  // at a click: older than that read, so it does not speak against it.
+  const olderRead = useRef<{ id: number; account: typeof account } | null>(
+    null,
+  );
+  // The signatures an account read for their context gives another nonce for.
+  const outdated =
+    progress === "ceremony" && account.status === "ready"
+      ? steps.filter(
+          ({ step }) =>
+            step.status === "signed" &&
+            account.contextKey === step.contextKey &&
+            (!Number.isSafeInteger(account.nonce) ||
+              BigInt(account.nonce) !== step.request.nonce),
+        )
+      : [];
+  const accountIsOlder =
+    outdated.length > 0 &&
+    account.status === "ready" &&
+    outdated.every(
+      ({ step }) =>
+        step.status === "signed" &&
+        olderRead.current?.id === step.id &&
+        olderRead.current.account === account &&
+        // a nonce only goes up: a read from before the click can be behind
+        // the click's read, never ahead of it
+        Number.isSafeInteger(account.nonce) &&
+        BigInt(account.nonce) < step.request.nonce,
+    );
+  // A failed credentials read says nothing about the credentials: a signature
+  // made for the last good read stays, with everything else as signed, and so
+  // does a request that is prepared or still open in the wallet, whose
+  // signature then counts when it arrives. The inputs differ from the
+  // request's until the next good read, so a Copy or a Next meanwhile does
+  // nothing. A manual entry ends on a failed read.
+  const credentialsFailed = credentials.isError;
+  const credentialsFailedRef = useRef(credentialsFailed);
+  credentialsFailedRef.current = credentialsFailed;
+  const keptOnFailedRead = ({ step, inputs }: CeremonyState) =>
+    credentialsFailed &&
+    step.status !== "empty" &&
+    !step.manual &&
+    inputs ===
+      inputsKeyFor(
+        proofWithdrawalKey({
+          address: step.request.withdrawalAddress,
+          compounding: step.request.compounding,
+        }),
+      );
   if (
-    (progress === "ceremony" || withdrawalChanged) &&
-    steps.some((s) => s.inputs !== inputsKey)
+    (progress === "ceremony" || withdrawalChanged || contextChanged) &&
+    steps.some((s) => s.inputs !== inputsKey && !keptOnFailedRead(s))
   ) {
     const wasSigned = steps.some((s) => s.step.status === "signed");
     send({ type: "inputs", inputs: inputsKey });
@@ -480,23 +571,20 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     }
   }
   // An account read for this context with another nonce than the one signed
-  // (the owner registered meanwhile) discards the signature as well.
-  else if (
-    progress === "ceremony" &&
-    account.status === "ready" &&
-    steps.some(
-      ({ step }) =>
-        step.status === "signed" &&
-        account.contextKey === step.contextKey &&
-        (!Number.isSafeInteger(account.nonce) ||
-          BigInt(account.nonce) !== step.request.nonce),
-    )
-  ) {
+  // (the owner registered meanwhile) discards the signature as well, unless
+  // the read is older than the one the signature was made with.
+  else if (outdated.length > 0 && !accountIsOlder) {
     send({ type: "reset" });
     setNoticeState({ text: NOTICE.changedAfterSign });
     setCopiedState(null);
     copiedRef.current = null;
   }
+  // The older read is replaced, so the page does not keep a nonce that the
+  // click's own read has passed. A new read that gives another nonce than the
+  // one signed discards the signature (above).
+  useEffect(() => {
+    if (accountIsOlder) void requestAccount();
+  }, [accountIsOlder, requestAccount]);
 
   const awaiting = state.step.status === "awaiting";
 
@@ -568,11 +656,13 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
     if (!withdrawalAddress || !proofs.data || !allOperators.length) return null;
     // decided again from the context, whatever the page offered
     if (manual && manualScopeFor(ctx)?.key !== manual.key) return null;
+    const known = accountRef.current;
     const account: AccountReadResult = await readRegistrationAccount(ctx, {
       isCurrent: (c) => contextRef.current?.key === c.key,
     }).catch(() => ({ ok: false, reason: "unavailable" }) as const);
     if (!account.ok) {
-      setNotice({ text: NOTICE.account("sign") });
+      // a reply behind the highest nonce seen: the wallet is not asked
+      setNotice({ text: accountNotice(account, "sign") });
       void requestAccount();
       return null;
     }
@@ -620,6 +710,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       ...(manual ? { manual: true } : {}),
     });
     if (next.step.status !== "prepared") return null;
+    olderRead.current = { id: next.step.id, account: known };
     return { id: next.step.id, request, message };
   }, [
     form,
@@ -667,7 +758,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       if (!isOpen(id)) return NOTICE.manualEnded;
       if (!account?.ok) {
         void requestAccount();
-        return NOTICE.account("sign");
+        return accountNotice(account, "sign");
       }
       if (!(await confirmInputs())) return NOTICE.manualEnded;
       // the page may have read the account once more meanwhile
@@ -727,6 +818,10 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         signer: check.signer,
       });
       if (next.step.status !== "signed" || next.step.id !== prepared.id) {
+        // The request was discarded while its signature was on the way (the
+        // wallet's prompt can stay open for minutes): the owner is told why
+        // nothing came of it. A manual entry has said so when it ended.
+        if (!manual) setNotice({ text: NOTICE.changedAfterSign });
         return false;
       }
       setNotice(null);
@@ -748,9 +843,9 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const walletPending = useRef(false);
   const sign = useCallback(async () => {
     if (signing.current) {
-      if (manual && walletPending.current) {
-        setNotice({ text: NOTICE.walletPending });
-      }
+      // Sign is offered again when the request was discarded while the
+      // wallet's prompt for it is still open
+      if (walletPending.current) setNotice({ text: NOTICE.walletPending });
       return;
     }
     signing.current = true;
@@ -909,8 +1004,22 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       switch (d.reason) {
         case "unavailable":
           return { text: NOTICE.account(at) };
+        case "nonce-behind":
+          return { text: NOTICE.accountBehind(at) };
         case "not-signed":
         case "inputs-changed":
+          // the signature is kept through a failed credentials read
+          if (
+            d.reason === "inputs-changed" &&
+            !manual &&
+            credentialsFailedRef.current
+          ) {
+            return {
+              text: NOTICE.credentials(at),
+              retry: () => void refetchCredentials(),
+              whileCredentialsFail: true,
+            };
+          }
           return {
             text: manual ? NOTICE.manualEnded : NOTICE.changedAfterSign,
           };
@@ -929,7 +1038,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
           return { text: NOTICE.changedDuring(at) };
       }
     },
-    [health, manual],
+    [health, manual, refetchCredentials],
   );
 
   /** A hold on the account means the signed nonce may be stale: sign again. */
@@ -941,6 +1050,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       }
       if (
         d.reason === "unavailable" ||
+        d.reason === "nonce-behind" ||
         d.reason === "nonce-changed" ||
         d.reason === "context-changed"
       ) {
@@ -1027,7 +1137,9 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
 
   const shownNotice: Notice = stale
     ? { text: NOTICE.stale(stale.clearRefused), retry: removeStale }
-    : notice;
+    : notice?.whileCredentialsFail && !credentialsFailed
+      ? null
+      : notice;
 
   const nextClicks = useRef(0);
   const next = useCallback(async () => {
@@ -1340,6 +1452,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
                           ))}
                         </div>
                       </div>
+                      <WindowsCommandLengthNotice command={command} os={os} />
                       <div className="flex bg-gray-700 text-gray-50 text-sm p-4 py-2 pr-2 rounded-lg items-center gap-4 w-full overflow-hidden">
                         <Text className="flex-1 overflow-hidden text-ellipsis whitespace-nowrap max-w-full">
                           {command}

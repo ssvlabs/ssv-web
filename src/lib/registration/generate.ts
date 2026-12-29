@@ -27,6 +27,7 @@ import {
 export type ShareGenerationRefusal =
   | "hold"
   | "not-ready"
+  | "account-behind"
   | "context-changed"
   | "invalid-operators"
   | "missing-operator-key"
@@ -408,6 +409,8 @@ const MESSAGES: Record<ShareGenerationRefusal, string> = {
   hold: "Validator registration is paused while the network switches to the new key share format. Please try again in a few minutes.",
   "not-ready":
     "Your account or this network's latest data has not been read yet. Please try again in a moment.",
+  "account-behind":
+    "The account data we read is behind: its nonce is lower than one already seen for your account, so no key shares were generated. Try again in a minute.",
   "context-changed":
     "Your wallet account or network changed while the key shares were being generated. Please generate them again.",
   "invalid-operators":

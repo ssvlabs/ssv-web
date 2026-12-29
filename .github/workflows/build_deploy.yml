@@ -78,6 +78,9 @@ jobs:
       - name: Run lint
         run: pnpm lint
 
+      - name: Run type check
+        run: pnpm type-check
+
       # The tests need a network config to load the app's modules. They read
       # the stage and production configs to check from this file itself.
       - name: Run tests

@@ -4,7 +4,9 @@ import { UnhealthyOperatorsList } from "@/components/offline-generation/unhealth
 import { Button } from "@/components/ui/button.tsx";
 import { Link } from "react-router-dom";
 import { useOperatorsDKGHealth } from "@/hooks/operator/use-operator-dkg-health.ts";
+import { useState } from "react";
 import {
+  legacyPageKey,
   withdrawalErrors,
   useGetWithdrawCredentials,
 } from "@/hooks/operator/useGetWithdrawCredentials";
@@ -31,6 +33,14 @@ const LegacyReshare = () => {
   const operators = uniqBy([...previous, ...newOperators], "id");
   const health = useOperatorsDKGHealth(operators);
   const credentials = useGetWithdrawCredentials(health.data);
+  // One failed credentials read must not start the page again (applied while
+  // rendering, so no render shows a command under another key).
+  const [kept, setKept] = useState({
+    key: credentials.key,
+    scope: credentials.scope,
+  });
+  const page = legacyPageKey(kept, credentials);
+  if (page !== kept) setKept(page);
   const reshareAccepted =
     health.canUseAddresses &&
     newOperators.every((op) =>
@@ -60,7 +70,7 @@ const LegacyReshare = () => {
   }
 
   return reshareAccepted ? (
-    <ReshareDkg key={credentials.key} credentials={credentials} />
+    <ReshareDkg key={page.key} credentials={credentials} />
   ) : (
     <Container
       data-testid="reshare-unhealthy-operators-page"

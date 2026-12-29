@@ -25,6 +25,7 @@ import type {
   NetworkEntry,
   RegistrationContext,
 } from "./context";
+import { accountMarkKey } from "./account-mark";
 import { createRegistrationContext } from "./context";
 import type { AccountReadResult } from "./context-account";
 import type { ChainReadResult } from "./context-chain";
@@ -339,6 +340,12 @@ export interface FreshReads {
   /** The registry the setter hook sends to. */
   target: string;
   account?: AccountReadResult;
+  /**
+   * The nonce the owner's account has reached on this deployment with the
+   * registrations of this page session that were mined (their first nonce
+   * plus their validators); null or absent when there is none.
+   */
+  minedNonce?: number | null;
   /** By validator public key, as the intent spells it. */
   registered?: Readonly<Record<string, RegistrationLookup>>;
   cluster?: ClusterRead;
@@ -400,10 +407,38 @@ export type SubmissionRefusal =
 export interface NonceDetail {
   shares: number;
   account: number;
+  /**
+   * The nonce the account has reached with the registrations of this page
+   * session that were mined, when the read is below it.
+   */
+  mined?: number;
+  /**
+   * The highest nonce read for the account before, when the read was refused
+   * for being below it.
+   */
+  seen?: number;
 }
 
+/**
+ * The owner's account on one deployment, and the nonce of a request's first
+ * validator: what a mined request tells about the account's nonce.
+ */
+export interface RequestAccount {
+  /** See `registrationAccountKey`. */
+  key: string;
+  nonce: number;
+}
+
+/** An owner's account on one deployment: chain, registry and owner. */
+export const registrationAccountKey = accountMarkKey;
+
 export type SubmissionDecision =
-  | { ok: true; request: WalletRequest }
+  | {
+      ok: true;
+      request: WalletRequest;
+      /** In proof mode: the account and nonce the request was decided for. */
+      account?: RequestAccount;
+    }
   | { ok: false; reason: SubmissionRefusal; nonce?: NonceDetail };
 
 const refuse = (
@@ -491,6 +526,25 @@ export const decideSubmission = (
     };
 
   const account = fresh.account;
+  // The account read itself refuses a nonce below the highest one seen for
+  // the account (a mined registration of this page session, or an earlier
+  // read): the same refusal as a read below the shares' nonce, told apart
+  // by what the read was below.
+  if (
+    account &&
+    !account.ok &&
+    account.reason === "nonce-behind" &&
+    intent.accountNonce !== null
+  ) {
+    const mined = fresh.minedNonce;
+    return refuse("nonce-behind", {
+      shares: intent.accountNonce,
+      account: account.nonce,
+      ...(typeof mined === "number" && account.nonce < mined
+        ? { mined }
+        : { seen: account.highest }),
+    });
+  }
   if (
     !account?.ok ||
     account.contextKey !== context.key ||
@@ -499,6 +553,13 @@ export const decideSubmission = (
   )
     return refuse("account-failed");
   const nonce = { shares: intent.accountNonce, account: account.nonce };
+  // A registration of this page session that was mined moved the account's
+  // nonce past its validators. A read below that comes from data that is
+  // behind, also when it equals the nonce the shares were made for: the
+  // shares would then be for a nonce the chain has already used.
+  const mined = fresh.minedNonce;
+  if (typeof mined === "number" && account.nonce < mined)
+    return refuse("nonce-behind", { ...nonce, mined });
   if (account.nonce > intent.accountNonce)
     return refuse("nonce-advanced", nonce);
   if (account.nonce < intent.accountNonce) return refuse("nonce-behind", nonce);
@@ -545,7 +606,14 @@ export const decideSubmission = (
       return refuse("cluster-failed");
     tuple = toSolidityCluster(read.cluster as Partial<Cluster>);
   }
-  return { ok: true, request: walletRequestFor(intent, tuple) };
+  return {
+    ok: true,
+    request: walletRequestFor(intent, tuple),
+    account: {
+      key: registrationAccountKey(context),
+      nonce: intent.accountNonce,
+    },
+  };
 };
 
 // ---------------------------------------------------------------------------
@@ -590,6 +658,11 @@ export interface FinalCheckIo {
   readKeyshares: () => Promise<FileRead>;
   /** Today's cluster tuple, as today's page builds it. */
   pageCluster: () => SolidityCluster;
+  /**
+   * The nonce the context's owner has reached with the registrations of this
+   * page session that were mined (`minedNonceFloor`), or null.
+   */
+  minedNonce?: (context: RegistrationContext) => number | null;
 }
 
 const sameWallet = (a: WalletState, b: WalletState) =>
@@ -676,6 +749,8 @@ export const runFinalCheck = async (
     context,
     target,
     account,
+    // as the session has it now, after the reads
+    minedNonce: io.minedNonce?.(c) ?? null,
     registered: Object.fromEntries(lookups),
     cluster,
     capacity,
@@ -1143,6 +1218,10 @@ export const submissionRefusalText = (
 ): string => {
   if (reason === "nonce-advanced" && nonce)
     return `Your account's registration nonce is now ${nonce.account}, but these key shares were made for nonce ${nonce.shares}, and key shares cannot be reused for another nonce. Split your key again, generate new key shares, or resign the keyshares file for nonce ${nonce.account}.`;
+  if (reason === "nonce-behind" && nonce?.mined !== undefined)
+    return `A registration sent from this page was mined, and the network's data does not show it yet: your account's registration nonce was read as ${nonce.account}, and it is at least ${nonce.mined} by now. Nothing was sent; please try again in a minute.`;
+  if (reason === "nonce-behind" && nonce?.seen !== undefined)
+    return `Your account's registration nonce was read as ${nonce.account}, lower than the ${nonce.seen} read for it earlier, so the network's data is behind. Nothing was sent; please try again in a minute.`;
   return REFUSAL_TEXT[reason] ?? REFUSAL_TEXT.changed;
 };
 

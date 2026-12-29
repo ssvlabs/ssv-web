@@ -26,6 +26,7 @@ import {
 import type { AccountReadResult } from "@/lib/registration/context-account";
 import {
   DKG_VERSIONS,
+  dkgMount,
   dkgPopImage,
   isDkgPopVersion,
   isFurtherCheckCurrent,
@@ -68,6 +69,14 @@ export const toWithdrawalCredentials = (
   const addrNoPrefix = address.slice(2).toLowerCase();
   return `0x${prefix}${padding}${addrNoPrefix}` as `0x${string}`;
 };
+/**
+ * Whether the app offers the DKG resign and reshare flow on a network.
+ * Mainnet does not for now: the flow does not complete from the production
+ * app today, and it is offered there again in a later release.
+ */
+export const offersResignAndReshare = (networkId: number | undefined) =>
+  networkId !== 1;
+
 const NETWORKS = {
   MAINNET: 1,
   HOODI: 560048,
@@ -924,9 +933,8 @@ export const ceremonyCommandFor = (
   );
   const ids = (operators: readonly CeremonyOperator[]) =>
     operators.map((o) => o.id).join(",");
-  const mount = os === "windows" ? "%cd%" : '"$(pwd)"';
   return [
-    `docker pull ${image} && docker run --rm -v ${mount}:/ssv-dkg/data -it "${image}" ${request.kind}`,
+    `docker pull ${image} && docker run --rm -v ${dkgMount(os)("/ssv-dkg/data")} -it "${image}" ${request.kind}`,
     `--operatorIDs ${ids(request.operators)}`,
     ...(request.newOperators
       ? [`--newOperatorIDs ${ids(request.newOperators)}`]
@@ -1095,6 +1103,7 @@ export type CeremonyStepDecision =
       action: "hold";
       reason:
         | "unavailable"
+        | "nonce-behind"
         | "not-signed"
         | "inputs-changed"
         | "context-changed"
@@ -1136,7 +1145,12 @@ export const decideCeremonyStep = ({
   const hold = (
     reason: Extract<CeremonyStepDecision, { action: "hold" }>["reason"],
   ): CeremonyStepDecision => ({ action: "hold", reason });
-  if (!account || !account.ok) return hold("unavailable");
+  if (!account || !account.ok) {
+    // a reply below the highest nonce seen for the account: it is behind
+    return hold(
+      account?.reason === "nonce-behind" ? "nonce-behind" : "unavailable",
+    );
+  }
   const step = state.step;
   if (step.status !== "signed" || step.id !== started.id) {
     return hold("not-signed");

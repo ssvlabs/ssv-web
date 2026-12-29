@@ -1,5 +1,11 @@
 import type { FC } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { Container } from "@/components/ui/container";
 import { Card } from "@/components/ui/card";
 import { Text } from "@/components/ui/text";
@@ -15,6 +21,7 @@ import { Link } from "react-router-dom";
 import {
   DockerInstructions,
   LegacyDockerInstructions,
+  useInitForm,
 } from "@/components/offline-generation/docker-instructions";
 import {
   LegacySSVKeysInstructions,
@@ -26,6 +33,7 @@ import { NavigateBackBtn } from "@/components/ui/navigate-back-btn";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { useRegistrationContext } from "@/hooks/use-registration-context";
 import { readRegistrationAccount } from "@/lib/registration/context-account";
+import type { AccountState } from "@/lib/registration/context-session";
 import type {
   OfflineCommandTarget,
   OfflineCommandTargetResult,
@@ -34,6 +42,7 @@ import type {
   OfflinePageView,
 } from "@/lib/utils/keyshares";
 import {
+  ACCOUNT_BEHIND_TEXT,
   checkPopDkgOperators,
   createOfflineCopier,
   initialOfflineCopyState,
@@ -50,6 +59,11 @@ export type OfflineCommandState = {
    * read (null when the context gives no command).
    */
   kind: OfflineCommandTarget["kind"] | null;
+  /**
+   * The owner and the deployment the context is for (null when there is no
+   * context).
+   */
+  ownerKey: string | null;
   /** Key of the command whose copy still counts, if any. */
   copiedKey: string | null;
   /** Why the last copy or Next click did nothing, in the owner's words. */
@@ -87,11 +101,11 @@ export type OfflineCommandState = {
 
 /**
  * The registration context the offline commands are made for, with an
- * account read for exactly that context: read when the context is new and
- * again when the owner comes back to the page. Copy and Next go through the
- * copier, which reads the account (and a proof ceremony's operators' health)
- * again at the click and judges a copy when the browser's write has taken
- * effect.
+ * account read for exactly that context: read when the context is new, when
+ * the read was discarded, and again when the owner comes back to the page.
+ * Copy and Next go through the copier, which reads the account (and a proof
+ * ceremony's operators' health) again at the click and judges a copy when the
+ * browser's write has taken effect.
  */
 const useOfflineCommand = ({
   operators,
@@ -108,9 +122,19 @@ const useOfflineCommand = ({
     ? registration.result.context.key
     : null;
 
+  // The account is read for each new context, and again when its read is
+  // discarded while the context stays (a chain poll that sees a lower or
+  // another head).
+  const discarded = registration.account.status === "idle";
+  const readFor = useRef<string | null>(null);
   useEffect(() => {
-    if (contextKey) void requestAccount();
-  }, [contextKey, requestAccount]);
+    if (!contextKey) {
+      readFor.current = null;
+    } else if (readFor.current !== contextKey || discarded) {
+      readFor.current = contextKey;
+      void requestAccount();
+    }
+  }, [contextKey, discarded, requestAccount]);
   useEffect(() => {
     const refresh = () => {
       if (document.visibilityState !== "hidden") void requestAccount();
@@ -123,9 +147,31 @@ const useOfflineCommand = ({
     };
   }, [requestAccount]);
 
+  // The account is read again each time the owner comes back to the page.
+  // While that read is out, the account last read for the same context stays
+  // in use, so the command stays on the page and the first click after coming
+  // back is not lost. A Copy or a Next never relies on it: each reads the
+  // account itself at the click. A read that failed or was discarded is not
+  // brought back.
+  const lastAccount = useRef<Extract<AccountState, { status: "ready" }> | null>(
+    null,
+  );
+  if (registration.account.status === "ready") {
+    lastAccount.current = registration.account;
+  } else if (
+    registration.account.status !== "loading" ||
+    registration.account.contextKey !== lastAccount.current?.contextKey
+  ) {
+    lastAccount.current = null;
+  }
+  const account =
+    registration.account.status === "loading" && lastAccount.current
+      ? lastAccount.current
+      : registration.account;
+
   const resolved = resolveOfflineCommandTarget({
     result: registration.result,
-    account: registration.account,
+    account,
   });
 
   // what the copier reads when a click's checks are in or its write has
@@ -158,9 +204,18 @@ const useOfflineCommand = ({
         ? "pop"
         : "legacy";
 
+  const ownerKey = result.ok
+    ? [
+        result.context.chainId,
+        result.context.registry.toLowerCase(),
+        result.context.owner.toLowerCase(),
+      ].join("|")
+    : null;
+
   return {
     resolved,
     kind,
+    ownerKey,
     copiedKey: view.copiedKey,
     notice: view.notice,
     stale: view.stale,
@@ -200,7 +255,10 @@ export const OfflineCommandNotice: FC<{ state: OfflineCommandState }> = ({
     return (
       <Alert variant="error">
         <AlertDescription className="flex items-center justify-between gap-4">
-          We could not read your account nonce, which the command needs.
+          {resolved.reason === "nonce-unavailable" &&
+          resolved.cause === "nonce-behind"
+            ? `${ACCOUNT_BEHIND_TEXT}. The command needs the current nonce; retry in a minute.`
+            : "We could not read your account nonce, which the command needs."}
           <Button size="sm" variant="secondary" onClick={state.retry}>
             Retry
           </Button>
@@ -290,6 +348,23 @@ const ContextDistributeOffline: FC = () => {
     operators: shownOperators,
     readHealth: health.readFresh,
   });
+  // The init form lives here, above the instructions: they leave the page
+  // while one health reply names an operator as not ready, or while the
+  // context gives no command (a head that looks too old after a wake), and
+  // what the owner entered must still be there when they come back.
+  const init = useInitForm("hoodi");
+  // The withdrawal address is confirmed by one owner, for one deployment.
+  // When the context is for another owner or deployment, also after a moment
+  // with no context, the address stays in the field but has to be confirmed
+  // again before a command is shown. The same owner coming back keeps it.
+  const { ownerKey } = offline;
+  const { setValue } = init.form;
+  const confirmedFor = useRef(ownerKey);
+  useLayoutEffect(() => {
+    if (ownerKey === null || ownerKey === confirmedFor.current) return;
+    if (confirmedFor.current !== null) setValue("hasConfirmed", false);
+    confirmedFor.current = ownerKey;
+  }, [ownerKey, setValue]);
   const isPop = offline.kind === "pop";
   // A proof ceremony needs every operator on the same reviewed proof release,
   // and a complete health reply for the selection.
@@ -343,6 +418,7 @@ const ContextDistributeOffline: FC = () => {
         <DockerInstructions
           operators={operators.data ?? []}
           offline={offline}
+          init={init}
           target={dkgTarget}
           pending={dkgPending}
         />
@@ -398,6 +474,7 @@ const ContextDistributeOffline: FC = () => {
       <DockerInstructions
         operators={shownOperators}
         offline={offline}
+        init={init}
         dkgVersion={popCheck?.ok ? popCheck.version : undefined}
         target={held ? null : dkgTarget}
         pending={

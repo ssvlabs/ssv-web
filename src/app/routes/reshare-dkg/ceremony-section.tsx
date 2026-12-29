@@ -1,3 +1,4 @@
+import { WindowsCommandLengthNotice } from "@/components/offline-generation/windows-command-length-notice";
 import { Card, CardHeader } from "@/components/ui/card.tsx";
 import { Text } from "@/components/ui/text.tsx";
 import { Button } from "@/components/ui/button.tsx";
@@ -36,6 +37,9 @@ const CeremonySection = ({
   activateStep,
   copyState,
   copy,
+  copyBlocked,
+  checkingCredentials,
+  retryCredentials,
 }: {
   isEnabled: boolean;
   isCompletedStep: boolean;
@@ -49,6 +53,10 @@ const CeremonySection = ({
   activateStep: (step: ReshareSteps, callback?: () => void) => void;
   copyState: CopyToClipboardState;
   copy: (value: string) => void;
+  /** The withdrawal credentials are not confirmed now: nothing is copied. */
+  copyBlocked: boolean;
+  checkingCredentials: boolean;
+  retryCredentials: () => void;
 }) => {
   const account = useAccount();
   const ssvAccount = useSSVAccount();
@@ -154,6 +162,21 @@ const CeremonySection = ({
                         </AlertDescription>
                       </Alert>
                     )}
+                    {copyBlocked && !checkingCredentials && (
+                      <Alert variant="error">
+                        <AlertDescription>
+                          We could not confirm the withdrawal credentials again,
+                          so the command cannot be copied yet.{" "}
+                          <Button
+                            type="button"
+                            variant="link"
+                            onClick={retryCredentials}
+                          >
+                            Retry
+                          </Button>
+                        </AlertDescription>
+                      </Alert>
+                    )}
                   </div>
                 )}
                 <div>
@@ -204,6 +227,10 @@ const CeremonySection = ({
                       </Button>
                     </div>
                   </div>
+                  <WindowsCommandLengthNotice
+                    command={cmd.data}
+                    os={selectedOs}
+                  />
                   <div className="flex bg-gray-700 text-gray-50 text-sm p-4 py-2 pr-2 rounded-lg items-center gap-4 w-full overflow-hidden">
                     <Text className="flex-1 overflow-hidden text-ellipsis whitespace-nowrap max-w-full">
                       {cmd.isLoading ? <Spinner /> : cmd.data}
@@ -213,6 +240,7 @@ const CeremonySection = ({
                       size="sm"
                       className="h-8"
                       variant={copyState.value ? "success" : "secondary"}
+                      disabled={copyBlocked}
                       onClick={() => copy(cmd.data ?? "")}
                     >
                       <Text>{copyState.value ? "Copied" : "Copy"}</Text>

@@ -101,8 +101,12 @@ export const checkProofWithdrawal = (query: ProofWithdrawalQuery) => {
   if (query.isPending || query.isFetching) {
     return { withdrawal: null, error: null };
   }
-  if (query.isError || query.fetchStatus !== "idle" || !query.data) {
+  if (query.isError || query.fetchStatus !== "idle") {
     return { withdrawal: null, error: withdrawalErrors.unavailable };
+  }
+  // a good read without usable credentials: Retry gives the same
+  if (!query.data) {
+    return { withdrawal: null, error: withdrawalErrors.missing };
   }
   if (query.data === "mixed") {
     return { withdrawal: null, error: withdrawalErrors.mixed };

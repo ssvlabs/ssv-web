@@ -206,6 +206,10 @@ const ReshareDkg = ({ credentials }: { credentials: ReshareCredentials }) => {
         validators={credentials.validators}
         signatures={form.watch().signature}
         nextStep={nextStep}
+        // the page is kept after a failed credentials read, but not its Copy
+        copyBlocked={!credentials.withdrawal}
+        checkingCredentials={credentials.isLoading}
+        retryCredentials={() => void credentials.retry()}
       />
       <RemoveValidatorsSection
         activateStep={() => {

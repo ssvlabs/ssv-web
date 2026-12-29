@@ -196,9 +196,11 @@ export type NumberInputProps = {
 type NumberProps = Omit<InputProps, keyof NumberInputProps> & NumberInputProps;
 type NumberInputFC = FC<NumberProps>;
 
-const formatNumber = (value: number, decimals: number) => {
+export const formatNumber = (value: number, decimals: number) => {
   if (isNaN(value)) return "0";
-  return value.toFixed(decimals).replace(/\.?0+$/, "");
+  const fixed = value.toFixed(decimals);
+  // only zeros after the decimal point are dropped: 10 stays 10
+  return fixed.includes(".") ? fixed.replace(/\.?0+$/, "") : fixed;
 };
 
 export const NumberInput: NumberInputFC = forwardRef<

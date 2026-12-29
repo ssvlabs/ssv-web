@@ -801,6 +801,109 @@ describe("the Register Validator button", () => {
     expect(world.write).toHaveBeenCalledTimes(1);
   });
 
+  describe("after a registration of this page session was mined", () => {
+    /** Another validator's shares, made in the browser for `nonce`. */
+    const generatedNext = (nonce: number) => {
+      const sharesData = proofShares("02");
+      select({
+        shares: [{ publicKey: otherKey, operatorIds, sharesData }],
+        sharesBinding: {
+          context: contextNow(),
+          mode: "pop",
+          nonce,
+          publicKey: otherKey,
+          operatorIds,
+          sharesData,
+        },
+      });
+    };
+    /** The first validator is registered and its transaction mined. */
+    const firstMined = async () => {
+      generated();
+      page.open();
+      world.api.cluster.mockResolvedValue({
+        status: 200,
+        body: { cluster: clusterOf(owner, 3) },
+      });
+      const receipt = deferred<object>();
+      world.receipt.mockReturnValue(receipt.promise);
+      click();
+      await sees(SENT);
+      // the cluster shows the new validator; the account's nonce does not yet
+      world.api.cluster.mockResolvedValue({
+        status: 200,
+        body: { cluster: clusterOf(owner, 4) },
+      });
+      receipt.resolve({ status: "success", blockNumber: 150n, blockHash });
+      await sees(/success page \{"registration":\d+\}/);
+      expect(world.write).toHaveBeenCalledTimes(1);
+      page.cleanup();
+      world.log.length = 0;
+    };
+    const NOT_SHOWN_YET =
+      /was mined, and the network's data does not show it yet: your account's registration nonce was read as 7, and it is at least 8 by now/;
+
+    it("sends no wallet request for a second registration while the API still reads the old nonce", async () => {
+      await firstMined();
+      // the indexer is late: the API still answers the nonce the first one used
+      generatedNext(NONCE);
+      page.open();
+      click();
+      await sees(NOT_SHOWN_YET);
+      await quiet();
+      expect(shown()).toMatch(NOT_SENT);
+      expect(world.log).toContain("read account");
+      expect(world.log).not.toContain("wallet request");
+      expect(world.write).toHaveBeenCalledTimes(1);
+      expect(button().disabled).toBe(false);
+      // the same click again changes nothing while the API is behind
+      click();
+      await quiet();
+      expect(world.write).toHaveBeenCalledTimes(1);
+
+      // the API has caught up: these shares are for a used nonce
+      world.api.account.mockResolvedValue({
+        status: 200,
+        body: { data: { nonce: NONCE + 1 } },
+      });
+      click();
+      await sees(/nonce is now 8, but these key shares were made for nonce 7/);
+      await quiet();
+      expect(world.write).toHaveBeenCalledTimes(1);
+    });
+
+    it("sends a second registration made for the next nonce once the API reads it", async () => {
+      await firstMined();
+      world.api.account.mockResolvedValue({
+        status: 200,
+        body: { data: { nonce: NONCE + 1 } },
+      });
+      generatedNext(NONCE + 1);
+      page.open();
+      click();
+      await sees(SENT);
+      expect(world.write).toHaveBeenCalledTimes(2);
+      expect(world.write.mock.calls[1][0].args[0]).toBe(otherKey);
+    });
+
+    it("does not hold back another owner, whose account the API reads at the same nonce", async () => {
+      await firstMined();
+      owners += 1;
+      owner = `0x${owners.toString(16).padStart(40, "0")}`;
+      world.wallet = { ...world.wallet, address: owner, saysAccounts: [owner] };
+      world.api.cluster.mockResolvedValue({
+        status: 200,
+        body: { cluster: null },
+      });
+      generatedNext(NONCE);
+      page.open();
+      click();
+      await sees(SENT);
+      expect(world.write).toHaveBeenCalledTimes(2);
+      expect(world.write.mock.calls[1][0].account).toBe(getAddress(owner));
+    });
+  });
+
   it("reads the chosen file again at the click and sends one request for all its selected validators", async () => {
     const shares = imported();
     page.open();

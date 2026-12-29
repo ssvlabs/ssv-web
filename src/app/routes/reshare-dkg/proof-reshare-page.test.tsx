@@ -20,6 +20,8 @@ import {
   vi,
 } from "vitest";
 import type { Mock } from "vitest";
+import type * as MarkExports from "@/lib/registration/account-mark";
+import type * as AccountExports from "@/lib/registration/context-account";
 import { createClusterHash } from "@/lib/utils/cluster";
 import { installDom } from "@/test/dom";
 
@@ -198,7 +200,7 @@ const loadPage = async () => {
   const { createElement, StrictMode } = await import("react");
   const testing = await import("@testing-library/react");
   const { MemoryRouter } = await import("react-router-dom");
-  const { QueryClient, QueryClientProvider } = await import(
+  const { QueryClient, QueryClientProvider, onlineManager } = await import(
     "@tanstack/react-query"
   );
   const dkg = await import("@/lib/utils/dkg.ts");
@@ -213,6 +215,11 @@ const loadPage = async () => {
   return {
     ...testing,
     dkg,
+    /** The connection drops and comes back, which reads the credentials again. */
+    reconnect: () => {
+      onlineManager.setOnline(false);
+      onlineManager.setOnline(true);
+    },
     /** Opens the entry page for a context, or for a result without one. */
     open: (change: object = {}, result?: Result) => {
       const given = result ?? { ok: true, context: { ...context, ...change } };
@@ -237,6 +244,11 @@ const loadPage = async () => {
             { ok: true, context: { ...context, ...change, ...next.context } },
             next.account ?? { status: "idle" },
           );
+          view.rerender(tree());
+        },
+        /** The hook has no context for a moment: the page is blocked. */
+        lose: (reason: string) => {
+          give({ ok: false, reason }, { status: "idle" });
           view.rerender(tree());
         },
       };
@@ -565,6 +577,38 @@ describe("resign and reshare with credentials from the API", () => {
       expect(api.requestSignature).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ["0x00 credentials", { withdraw_credentials: `0x00${"11".repeat(31)}` }],
+      ["no credentials", { withdraw_credentials: "" }],
+    ])(
+      "offers no Sign for %s, and does not say that a Retry helps",
+      async (_, reply) => {
+        // production Hoodi: no entry by hand
+        api.credentials.mockResolvedValue(reply);
+        page.open({ deployment: "hoodi" });
+        await page.waitFor(() =>
+          expect(shown()).toMatch(
+            /found no 0x01 or 0x02 withdrawal credentials/,
+          ),
+        );
+        await quiet();
+        expect(shown()).toMatch(/Retry gives the same answer/);
+        expect(shown()).not.toMatch(/Retry before signing/);
+        expect(button(/^Sign$/)).toBeNull();
+        expect(api.requestSignature).not.toHaveBeenCalled();
+      },
+    );
+
+    it("asks for a Retry when the credentials could not be read", async () => {
+      api.credentials.mockRejectedValue(new Error("500"));
+      page.open();
+      await page.waitFor(() => expect(shown()).toMatch(/Retry before signing/));
+      expect(button(/^Sign$/)).toBeNull();
+      api.credentials.mockResolvedValue(credential("0x02"));
+      click(/^Retry$/);
+      await ready();
+    });
+
     it("offers no Sign while the operators' health is not known", async () => {
       api.health = undefined;
       page.open();
@@ -626,6 +670,229 @@ describe("resign and reshare with credentials from the API", () => {
       expect(command()).toBeNull();
       expect(button(/^Sign$/)).toBeTruthy();
     });
+
+    it("keeps a signature made for a newer nonce than the page's own account read, and asks for the account again", async () => {
+      const view = page.open();
+      await ready();
+      // the page read the account before the owner registered elsewhere
+      const old = { status: "ready", contextKey: "context", nonce: 7 };
+      view.learn({ account: old });
+      api.account.mockResolvedValue({
+        ok: true,
+        contextKey: "context",
+        nonce: 8,
+      });
+      const asked = api.requestAccount.mock.calls.length;
+      const text = await signed();
+      await quiet();
+      expect(text).toContain(" --nonce 8 ");
+      expect(command()).toBe(text);
+      expect(shown()).not.toMatch(CHANGED);
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+      // the old read is replaced, so that it is not held against the next one
+      expect(api.requestAccount.mock.calls.length).toBeGreaterThan(asked);
+      // the read that replaces it agrees with what was signed
+      view.learn({
+        account: { status: "ready", contextKey: "context", nonce: 8 },
+      });
+      await quiet();
+      expect(command()).toBe(text);
+      // a read made after the signature that disagrees still discards it
+      view.learn({
+        account: { status: "ready", contextKey: "context", nonce: 9 },
+      });
+      await page.waitFor(() => expect(shown()).toMatch(CHANGED));
+      expect(command()).toBeNull();
+    });
+
+    it("drops a signature made for an older nonce than the page's own account read", async () => {
+      const view = page.open();
+      await ready();
+      // the page already read nonce 8; the click's own read lags behind it
+      view.learn({
+        account: { status: "ready", contextKey: "context", nonce: 8 },
+      });
+      api.account.mockResolvedValue({
+        ok: true,
+        contextKey: "context",
+        nonce: 7,
+      });
+      click(/^Sign$/);
+      await page.waitFor(() => expect(shown()).toMatch(CHANGED));
+      await quiet();
+      // a nonce only goes up: the signed one is already used
+      expect(command()).toBeNull();
+      expect(button(/^Copy$/)).toBeNull();
+      expect(button(/^Sign$/)).toBeTruthy();
+      expect(writes).toEqual([]);
+    });
+
+    it("keeps the signature after one failed credentials read, and copies nothing until a good one", async () => {
+      page.open();
+      const text = await signed();
+      const lookups = api.credentials.mock.calls.length;
+      api.credentials.mockRejectedValue(new Error("offline"));
+      page.reconnect();
+      await page.waitFor(() =>
+        expect(api.credentials.mock.calls.length).toBeGreaterThan(lookups),
+      );
+      await quiet();
+      expect(shown()).not.toMatch(CHANGED);
+      expect(command()).toBe(text);
+      expect(button(/^Sign$/)).toBeNull();
+      // the failed read says nothing about the credentials: no copy on it
+      click(/^Copy$/);
+      await quiet();
+      expect(writes.filter(Boolean)).toEqual([]);
+      expect(button(/^Copied$/)).toBeNull();
+      expect(button(/^DKG Ceremony Initiated$/)).toHaveProperty(
+        "disabled",
+        true,
+      );
+      const UNREAD = /could not read the validators' withdrawal credentials/;
+      expect(shown()).toMatch(UNREAD);
+      expect(shown()).not.toMatch(CHANGED);
+      api.credentials.mockResolvedValue(credential("0x02"));
+      click(/^Retry$/);
+      await page.waitFor(() => expect(shown()).not.toMatch(UNREAD));
+      expect(command()).toBe(text);
+      await copied();
+      expect(writes.filter(Boolean)).toEqual([text]);
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps a request that is still open in the wallet after one failed credentials read, and takes its signature", async () => {
+      page.open();
+      await ready();
+      const wallet = deferred<typeof signature>();
+      api.requestSignature.mockReturnValue(wallet.promise);
+      click(/^Sign$/);
+      await page.waitFor(() =>
+        expect(api.requestSignature).toHaveBeenCalledTimes(1),
+      );
+      // the connection drops while the wallet's prompt is open
+      const lookups = api.credentials.mock.calls.length;
+      api.credentials.mockRejectedValue(new Error("offline"));
+      page.reconnect();
+      await page.waitFor(() =>
+        expect(api.credentials.mock.calls.length).toBeGreaterThan(lookups),
+      );
+      await quiet();
+      // and comes back with the same credentials
+      const failed = api.credentials.mock.calls.length;
+      api.credentials.mockResolvedValue(credential("0x02"));
+      page.reconnect();
+      await page.waitFor(() =>
+        expect(api.credentials.mock.calls.length).toBeGreaterThan(failed),
+      );
+      await quiet();
+      expect(shown()).not.toMatch(CHANGED);
+      // the owner approves the prompt: its signature is the request's
+      await page.act(async () => wallet.resolve(signature));
+      await page.waitFor(() => expect(command()).toBeTruthy());
+      expect(command()).toContain(" --nonce 7 ");
+      expect(shown()).not.toMatch(CHANGED);
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+      await copied();
+      expect(writes.filter(Boolean)).toEqual([command()]);
+    });
+
+    it("takes the signature of a request open in the wallet while the credentials cannot be read, and copies nothing until a good read", async () => {
+      page.open();
+      await ready();
+      const wallet = deferred<typeof signature>();
+      api.requestSignature.mockReturnValue(wallet.promise);
+      click(/^Sign$/);
+      await page.waitFor(() =>
+        expect(api.requestSignature).toHaveBeenCalledTimes(1),
+      );
+      const lookups = api.credentials.mock.calls.length;
+      api.credentials.mockRejectedValue(new Error("offline"));
+      page.reconnect();
+      await page.waitFor(() =>
+        expect(api.credentials.mock.calls.length).toBeGreaterThan(lookups),
+      );
+      await quiet();
+      await page.act(async () => wallet.resolve(signature));
+      const text = await page.waitFor(() => {
+        expect(command()).toBeTruthy();
+        return command()!;
+      });
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+      // the failed read says nothing about the credentials: no copy on it
+      click(/^Copy$/);
+      const UNREAD = /could not read the validators' withdrawal credentials/;
+      await page.waitFor(() => expect(shown()).toMatch(UNREAD));
+      expect(writes.filter(Boolean)).toEqual([]);
+      api.credentials.mockResolvedValue(credential("0x02"));
+      click(/^Retry$/);
+      await page.waitFor(() => expect(shown()).not.toMatch(UNREAD));
+      expect(command()).toBe(text);
+      await copied();
+      expect(writes.filter(Boolean)).toEqual([text]);
+    });
+
+    it("says so when a signature arrives for a request that other credentials discarded while the wallet's prompt was open", async () => {
+      page.open();
+      await ready();
+      const wallet = deferred<typeof signature>();
+      api.requestSignature.mockReturnValue(wallet.promise);
+      click(/^Sign$/);
+      await page.waitFor(() =>
+        expect(api.requestSignature).toHaveBeenCalledTimes(1),
+      );
+      // a failed read, then a good one that gives other credentials
+      api.credentials.mockRejectedValue(new Error("offline"));
+      page.reconnect();
+      await quiet();
+      const failed = api.credentials.mock.calls.length;
+      api.credentials.mockResolvedValue(credential("0x01"));
+      page.reconnect();
+      await page.waitFor(() =>
+        expect(api.credentials.mock.calls.length).toBeGreaterThan(failed),
+      );
+      await quiet();
+      // Sign is offered for the request shown now, and the wallet still has
+      // the earlier prompt open: the click says so
+      await ready();
+      click(/^Sign$/);
+      await page.waitFor(() =>
+        expect(shown()).toMatch(/wallet still has an earlier request open/),
+      );
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+      // the owner approves the earlier prompt: its signature is not used,
+      // and the page says why
+      await page.act(async () => wallet.resolve(signature));
+      await page.waitFor(() => expect(shown()).toMatch(CHANGED));
+      await quiet();
+      expect(command()).toBeNull();
+      expect(button(/^(Copy|Copied)$/)).toBeNull();
+      // signing again asks the wallet for the request shown now
+      api.requestSignature.mockResolvedValue(signature);
+      expect(await signed()).not.toContain(" --compounding ");
+      expect(api.requestSignature).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([
+      ["another type", credential("0x01")],
+      ["another address", credential("0x02", owner)],
+      ["none", { withdraw_credentials: `0x00${"11".repeat(31)}` }],
+    ])(
+      "drops the signature when the read after a failed one gives other credentials (%s)",
+      async (_, other) => {
+        page.open();
+        await signed();
+        api.credentials.mockRejectedValue(new Error("offline"));
+        page.reconnect();
+        await quiet();
+        expect(command()).toBeTruthy();
+        api.credentials.mockResolvedValue(other);
+        page.reconnect();
+        await page.waitFor(() => expect(command()).toBeNull());
+        expect(shown()).toMatch(CHANGED);
+        expect(button(/^(Copy|Copied)$/)).toBeNull();
+      },
+    );
   });
 
   describe("a contract wallet's signature", () => {
@@ -861,6 +1128,266 @@ describe("resign and reshare with credentials from the API", () => {
       // the signed command stays, to try again
       expect(command()).toBe(text);
       expect(button(/^DKG Ceremony Initiated$/)).toBeTruthy();
+    });
+  });
+
+  describe("an account reply behind the highest nonce seen for the account", () => {
+    type AccountModule = typeof AccountExports;
+    type MarkModule = typeof MarkExports;
+    // the context as the account read needs it
+    const read = { apiBase: "https://api.test/v4/hoodi", apiNetwork: "hoodi" };
+    const BEHIND = /account data we read is behind/;
+    let real: AccountModule;
+    let marks: MarkModule;
+    /** The nonce the API's replies give now. */
+    let replies: number;
+    const reply = (async () =>
+      new Response(
+        JSON.stringify({
+          type: "account",
+          data: { ownerAddress: owner, network: "hoodi", nonce: replies },
+        }),
+      )) as typeof fetch;
+
+    beforeAll(async () => {
+      real = await vi.importActual("@/lib/registration/context-account");
+      marks = await vi.importActual("@/lib/registration/account-mark");
+    });
+    beforeEach(() => {
+      // as on a newly loaded page: no nonce seen yet
+      marks.resetAccountNonceMarks();
+      replies = 7;
+      // every click's read is the real one, answered by the API's reply
+      api.account.mockImplementation(
+        (
+          ctx: Parameters<AccountModule["readRegistrationAccount"]>[0],
+          options: Parameters<AccountModule["readRegistrationAccount"]>[1],
+        ) => real.readRegistrationAccount(ctx, { ...options, fetch: reply }),
+      );
+    });
+    afterEach(() => marks.resetAccountNonceMarks());
+
+    /** The page's own account read, made by the registration context hook. */
+    const pageReads = async (view: ReturnType<typeof page.open>) => {
+      const result = await real.readRegistrationAccount(
+        { ...context, ...read } as never,
+        { isCurrent: () => true, fetch: reply },
+      );
+      view.learn({
+        account: result.ok
+          ? { status: "ready", contextKey: "context", nonce: result.nonce }
+          : { status: "failed", contextKey: "context", reason: result.reason },
+      });
+      return result;
+    };
+
+    it("does not ask the wallet when the read at Sign is below the page's own read", async () => {
+      const view = page.open(read);
+      await ready();
+      replies = 8;
+      expect(await pageReads(view)).toMatchObject({ ok: true, nonce: 8 });
+      // the reply at the click is behind
+      replies = 7;
+      click(/^Sign$/);
+      await page.waitFor(() => expect(shown()).toMatch(BEHIND));
+      await quiet();
+      expect(shown()).toMatch(/so nothing was signed\. Try again in a minute/);
+      expect(shown()).not.toMatch(CHANGED);
+      expect(api.requestSignature).not.toHaveBeenCalled();
+      expect(command()).toBeNull();
+      // the page reads again and gets the same reply: still nothing to copy
+      expect(await pageReads(view)).toMatchObject({
+        ok: false,
+        reason: "nonce-behind",
+      });
+      await quiet();
+      expect(command()).toBeNull();
+      expect(button(/^(Copy|Copied)$/)).toBeNull();
+      expect(api.requestSignature).not.toHaveBeenCalled();
+      // the replies caught up: the request is signed for the current nonce
+      replies = 8;
+      expect(await pageReads(view)).toMatchObject({ ok: true, nonce: 8 });
+      expect(await signed()).toContain(" --nonce 8 ");
+      expect(api.requestSignature).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not ask the wallet while the replies do not show a registration mined on this page", async () => {
+      page.open(read);
+      await ready();
+      // a registration at nonce 7 was mined: the account is at 8
+      marks.raiseAccountNonceMark(marks.accountMarkKey(context as never), 8);
+      click(/^Sign$/);
+      await page.waitFor(() => expect(shown()).toMatch(BEHIND));
+      await quiet();
+      expect(api.requestSignature).not.toHaveBeenCalled();
+      expect(command()).toBeNull();
+      replies = 8;
+      expect(await signed()).toContain(" --nonce 8 ");
+    });
+
+    it("does not go on with a nonce below one that a Next read during a failed credentials read", async () => {
+      page.open(read);
+      const text = await signed();
+      expect(text).toContain(" --nonce 7 ");
+      await copied();
+      // the credentials cannot be read, and the account has moved on
+      const lookups = api.credentials.mock.calls.length;
+      api.credentials.mockRejectedValue(new Error("offline"));
+      page.reconnect();
+      await page.waitFor(() =>
+        expect(api.credentials.mock.calls.length).toBeGreaterThan(lookups),
+      );
+      await quiet();
+      replies = 8;
+      const UNREAD = /could not read the validators' withdrawal credentials/;
+      click(/^DKG Ceremony Initiated$/);
+      await page.waitFor(() => expect(shown()).toMatch(UNREAD));
+      expect(button(/^Validators Removed$/)).toBeNull();
+      // the credentials are back, and the next reply is behind
+      api.credentials.mockResolvedValue(credential("0x02"));
+      click(/^Retry$/);
+      await page.waitFor(() => expect(shown()).not.toMatch(UNREAD));
+      replies = 7;
+      click(/^DKG Ceremony Initiated$/);
+      await page.waitFor(() => expect(shown()).toMatch(BEHIND));
+      await quiet();
+      expect(shown()).toMatch(
+        /so you cannot continue yet\. Try again in a minute/,
+      );
+      expect(button(/^Validators Removed$/)).toBeNull();
+      // nor is the command copied again
+      writes.length = 0;
+      click(/^(Copy|Copied)$/);
+      await page.waitFor(() =>
+        expect(shown()).toMatch(
+          /so nothing was copied\. Try again in a minute/,
+        ),
+      );
+      await quiet();
+      expect(writes.filter(Boolean)).toEqual([]);
+      // the replies caught up: the signature is for a used nonce
+      replies = 8;
+      click(/^(Copy|Copied)$/);
+      await page.waitFor(() => expect(shown()).toMatch(CHANGED));
+      expect(button(/^Validators Removed$/)).toBeNull();
+      expect(command()).toBeNull();
+      expect(button(/^Sign$/)).toBeTruthy();
+    });
+  });
+
+  describe("after the ceremony started", () => {
+    /** Signs, copies and goes on to the "remove" or the "register" step. */
+    const startedAt = async (step: "remove" | "register") => {
+      const text = await signed();
+      await copied();
+      click(/^DKG Ceremony Initiated$/);
+      await page.waitFor(() =>
+        expect(button(/^Validators Removed$/)).toBeTruthy(),
+      );
+      if (step === "register") {
+        click(/^Validators Removed$/);
+        await page.screen.findByRole("link", { name: /Register Validator/ });
+      }
+      return text;
+    };
+    const atStep = (step: "remove" | "register") =>
+      step === "remove"
+        ? button(/^Validators Removed$/)
+        : page.screen.queryByRole("link", { name: /Register Validator/ });
+    /** A click on the copy button, whatever it says, and what it wrote. */
+    const copyAgain = async () => {
+      const before = writes.length;
+      click(/^(Copy|Copied)$/);
+      await quiet();
+      return writes.slice(before).filter(Boolean);
+    };
+    const STEPS = ["remove", "register"] as const;
+    const BLOCKS = ["wrong-chain", "no-chain-data", "stalled-head"];
+
+    describe.each(STEPS)("in the %s step", (step) => {
+      it.each(BLOCKS)(
+        "keeps the step when the context is lost for a moment (%s), and copies nothing meanwhile",
+        async (reason) => {
+          const view = page.open();
+          const text = await startedAt(step);
+          view.lose(reason);
+          await quiet();
+          expect(atStep(step)).toBeTruthy();
+          expect(button(/^Sign$/)).toBeNull();
+          // nothing that needs the context acts without it
+          expect(await copyAgain()).toEqual([]);
+          expect(api.requestSignature).toHaveBeenCalledTimes(1);
+          // the same context comes back
+          view.learn({});
+          await quiet();
+          expect(atStep(step)).toBeTruthy();
+          expect(button(/^Sign$/)).toBeNull();
+          expect(shown()).not.toMatch(CHANGED);
+          expect(command()).toBe(text);
+          expect(await copyAgain()).toEqual([text]);
+          expect(api.requestSignature).toHaveBeenCalledTimes(1);
+        },
+      );
+
+      it("keeps the step after one failed credentials read, and copies nothing until a good one", async () => {
+        page.open();
+        const text = await startedAt(step);
+        const lookups = api.credentials.mock.calls.length;
+        api.credentials.mockRejectedValue(new Error("offline"));
+        page.reconnect();
+        await page.waitFor(() =>
+          expect(api.credentials.mock.calls.length).toBeGreaterThan(lookups),
+        );
+        await quiet();
+        expect(atStep(step)).toBeTruthy();
+        expect(button(/^Sign$/)).toBeNull();
+        expect(await copyAgain()).toEqual([]);
+        api.credentials.mockResolvedValue(credential("0x02"));
+        page.reconnect();
+        await quiet();
+        expect(atStep(step)).toBeTruthy();
+        expect(shown()).not.toMatch(CHANGED);
+        expect(command()).toBe(text);
+        expect(await copyAgain()).toEqual([text]);
+        expect(api.requestSignature).toHaveBeenCalledTimes(1);
+      });
+
+      it("goes back to signing for another context", async () => {
+        const view = page.open();
+        await startedAt(step);
+        view.lose("wrong-chain");
+        await quiet();
+        expect(atStep(step)).toBeTruthy();
+        // another owner, network or mode
+        view.learn({ context: { key: "another" } });
+        await page.waitFor(() => expect(shown()).toMatch(CHANGED));
+        expect(atStep(step)).toBeNull();
+        expect(command()).toBeNull();
+        expect(button(/^Sign$/)).toBeTruthy();
+      });
+
+      it.each([
+        ["another type", credential("0x01")],
+        ["another address", credential("0x02", owner)],
+        ["none", { withdraw_credentials: `0x00${"11".repeat(31)}` }],
+      ])(
+        "goes back to signing when a good read gives other credentials (%s)",
+        async (_, other) => {
+          page.open();
+          await startedAt(step);
+          // a failed read first: it alone changes nothing
+          api.credentials.mockRejectedValue(new Error("offline"));
+          page.reconnect();
+          await quiet();
+          expect(atStep(step)).toBeTruthy();
+          api.credentials.mockResolvedValue(other);
+          page.reconnect();
+          await page.waitFor(() => expect(atStep(step)).toBeNull());
+          await quiet();
+          expect(command()).toBeNull();
+          expect(button(/^(Copy|Copied)$/)).toBeNull();
+        },
+      );
     });
   });
 });

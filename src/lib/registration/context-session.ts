@@ -24,7 +24,8 @@ import type { AccountReadFailure, AccountReadResult } from "./context-account";
  * read is needed. The mode keeps using the highest head and finality seen on
  * each chain, so it never moves back. Likewise an account reply whose nonce
  * is below one already read for the same owner and deployment is lagging and
- * is not used.
+ * is not used, unless the read itself says that a lower nonce was taken as
+ * the account's since (`lowerings`, see `account-mark.ts`).
  *
  * A chain read that fails (the poll gets no answer) does not block the
  * session by itself: the last good observation stays in use until it is too
@@ -56,6 +57,8 @@ export interface SessionState {
   chainMarks: Readonly<Record<number, ChainObservation>>;
   /** Highest nonce read, per chain, registry and owner. */
   nonceMarks: Readonly<Record<string, number>>;
+  /** The `lowerings` of the read that gave it, where it had any. */
+  nonceLowerings: Readonly<Record<string, number>>;
 }
 
 export type SessionEvent =
@@ -95,6 +98,7 @@ export const initialSession = (inputs: ContextInputs): SessionState => ({
     ? { [inputs.observation.chainId]: inputs.observation }
     : {},
   nonceMarks: {},
+  nonceLowerings: {},
 });
 
 const consistent = (o: ChainObservation) =>
@@ -216,7 +220,15 @@ export const sessionReducer = (
       if (result.contextKey !== account.contextKey) return state;
       const owner = accountOf(state.result.context);
       const highest = state.nonceMarks[owner];
-      if (highest !== undefined && result.nonce < highest) {
+      // a lower nonce is used when the read says that one was taken as the
+      // account's since the highest one was read
+      const lowerings = result.lowerings ?? 0;
+      const known = state.nonceLowerings[owner] ?? 0;
+      if (
+        highest !== undefined &&
+        result.nonce < highest &&
+        lowerings <= known
+      ) {
         return {
           ...state,
           account: {
@@ -229,6 +241,10 @@ export const sessionReducer = (
       return {
         ...state,
         nonceMarks: { ...state.nonceMarks, [owner]: result.nonce },
+        nonceLowerings: {
+          ...state.nonceLowerings,
+          [owner]: Math.max(lowerings, known),
+        },
         account: {
           status: "ready",
           contextKey: account.contextKey,

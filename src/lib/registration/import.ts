@@ -48,6 +48,7 @@ export type ImportRefusal =
   | "operator-removed"
   | "lookup-failed"
   | "context-changed"
+  | "check-failed"
   | "unreadable";
 
 export interface ImportedValidator {
@@ -518,6 +519,8 @@ const REFUSAL_TEXT: Record<ImportRefusal, string> = {
     "Whether each validator is already registered could not be checked, so none are selected. Please try again.",
   "context-changed":
     "The network, account or registration mode changed while the file was checked. It is checked again for the current one.",
+  "check-failed":
+    "The keyshares file could not be checked, because a part of this app did not load. Please try again, and reload the page if this does not pass.",
   unreadable: "The keyshares file could not be read. Please choose it again.",
 };
 

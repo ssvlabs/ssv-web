@@ -88,7 +88,11 @@ const StepBadge: FC<{ step: number }> = ({ step }) => (
 
 const useInitForm = (network: "mainnet" | "hoodi") => {
   const { dkgCeremonyState } = useRegisterValidatorContext();
-  const [selectedTab, setTab] = useState<Tab>("compounding");
+  // Mainnet opens on regular withdrawals, the only kind its page made before
+  // it had tabs: a compounding validator is made only when the owner picks it.
+  const [selectedTab, setTab] = useState<Tab>(
+    network === "mainnet" ? "regular" : "compounding",
+  );
   const tab = supportsCompounding ? selectedTab : "regular";
   const isCompounding = tab === "compounding";
   const form = useForm<FormValues>({
@@ -185,7 +189,7 @@ export const LegacyDockerInstructions: FC<LegacyDockerInstructionsProps> = ({
       command={canGenerateCMD ? cmd.data : undefined}
       copied={Boolean(copyState.value)}
       onCopy={() => copy(cmd.data ?? "")}
-      showAuditNotice
+      showAuditNotice={isCompounding}
     />
   );
 };

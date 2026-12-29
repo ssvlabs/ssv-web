@@ -166,7 +166,14 @@ export const LegacyDockerInstructions: FC<LegacyDockerInstructionsProps> = ({
     enabled: canGenerateCMD,
   });
 
+  // A copy counts only for the command shown now: after a change of the
+  // withdrawal type, the number of validators or the address, the clipboard
+  // holds another command than the one on the page.
+  const command = canGenerateCMD ? cmd.data : undefined;
+  const copied = command !== undefined && copyState.value === command;
+
   const submit = form.handleSubmit((data) => {
+    if (!copied) return;
     useRegisterValidatorContext.state.dkgCeremonyState.validatorsAmount =
       data.validators;
     useRegisterValidatorContext.state.dkgCeremonyState.withdrawalAddress =
@@ -186,9 +193,9 @@ export const LegacyDockerInstructions: FC<LegacyDockerInstructionsProps> = ({
     <InitInstructions
       init={init}
       submit={submit}
-      command={canGenerateCMD ? cmd.data : undefined}
-      copied={Boolean(copyState.value)}
-      onCopy={() => copy(cmd.data ?? "")}
+      command={command}
+      copied={copied}
+      onCopy={() => copy(command ?? "")}
       showAuditNotice={isCompounding}
     />
   );

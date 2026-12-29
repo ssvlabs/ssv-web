@@ -259,4 +259,47 @@ describe("the offline DKG command on mainnet", () => {
     await commandWhere((found) => !found.includes(COMPOUNDING));
     expect(shown()).not.toContain("yet to be audited");
   });
+
+  it("counts a copy only for the command now shown", async () => {
+    const regular = await withCommand();
+    await copied();
+    expect(writes).toEqual([regular]);
+    expect(button(/^Next$/)!.disabled).toBe(false);
+
+    select(/^Compounding$/);
+    const compounding = await commandWhere((text) =>
+      text.includes(COMPOUNDING),
+    );
+    expect(button(/^Copied$/)).toBeNull();
+    expect(button(/^Copy$/)).toBeTruthy();
+    expect(button(/^Next$/)!.disabled).toBe(true);
+    await next();
+    expect(shown()).not.toContain("the ceremony summary page");
+
+    // back on the command that was copied, the copy counts again
+    select(/^Regular Withdrawals$/);
+    await commandWhere((text) => text === regular);
+    expect(button(/^Copied$/)).toBeTruthy();
+
+    select(/^Compounding$/);
+    await commandWhere((text) => text === compounding);
+    await copied();
+    expect(writes).toEqual([regular, compounding]);
+    await next();
+    expect(shown()).toContain("the ceremony summary page");
+  });
+
+  it("does not count a copy after the number of validators changes", async () => {
+    await withCommand();
+    await copied();
+    page.fireEvent.input(
+      document.querySelector<HTMLInputElement>('input[name="validators"]')!,
+      { target: { value: "2" } },
+    );
+    await commandWhere((text) => text.includes("--validators 2 "));
+    expect(button(/^Copied$/)).toBeNull();
+    expect(button(/^Next$/)!.disabled).toBe(true);
+    await next();
+    expect(shown()).not.toContain("the ceremony summary page");
+  });
 });

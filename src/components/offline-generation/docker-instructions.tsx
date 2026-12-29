@@ -88,8 +88,14 @@ const StepBadge: FC<{ step: number }> = ({ step }) => (
 
 const useInitForm = (network: "mainnet" | "hoodi") => {
   const { dkgCeremonyState } = useRegisterValidatorContext();
-  const [selectedTab, setTab] = useState<Tab>("compounding");
-  const tab = supportsCompounding ? selectedTab : "regular";
+  // Mainnet keeps the page it had before the tabs: regular withdrawals only.
+  // The compounding ceremony is not audited yet, so it is not offered there.
+  const offersCompounding = network !== "mainnet";
+  const [selectedTab, setTab] = useState<Tab>(
+    offersCompounding ? "compounding" : "regular",
+  );
+  const tab =
+    offersCompounding && supportsCompounding ? selectedTab : "regular";
   const isCompounding = tab === "compounding";
   const form = useForm<FormValues>({
     mode: "all",
@@ -99,13 +105,18 @@ const useInitForm = (network: "mainnet" | "hoodi") => {
       effectiveBalance: MIN_EFFECTIVE_BALANCE_GWEI,
       hasConfirmed: false,
     },
-    // On Hoodi a regular init never uses the hidden compounding balance.
-    resolver: zodResolver(
-      network === "hoodi" && !isCompounding ? regularSchema : schema,
-    ),
+    // A regular init never uses the hidden compounding balance.
+    resolver: zodResolver(isCompounding ? schema : regularSchema),
   });
 
-  return { form, dkgCeremonyState, isCompounding, tab, setTab };
+  return {
+    form,
+    dkgCeremonyState,
+    isCompounding,
+    offersCompounding,
+    tab,
+    setTab,
+  };
 };
 
 export const LegacyDockerInstructions: FC<LegacyDockerInstructionsProps> = ({
@@ -162,7 +173,14 @@ export const LegacyDockerInstructions: FC<LegacyDockerInstructionsProps> = ({
     enabled: canGenerateCMD,
   });
 
+  // A copy counts only for the command shown now: after a change of the
+  // withdrawal type, the number of validators or the address, the clipboard
+  // holds another command than the one on the page.
+  const command = canGenerateCMD ? cmd.data : undefined;
+  const copied = command !== undefined && copyState.value === command;
+
   const submit = form.handleSubmit((data) => {
+    if (!copied) return;
     useRegisterValidatorContext.state.dkgCeremonyState.validatorsAmount =
       data.validators;
     useRegisterValidatorContext.state.dkgCeremonyState.withdrawalAddress =
@@ -182,10 +200,10 @@ export const LegacyDockerInstructions: FC<LegacyDockerInstructionsProps> = ({
     <InitInstructions
       init={init}
       submit={submit}
-      command={canGenerateCMD ? cmd.data : undefined}
-      copied={Boolean(copyState.value)}
-      onCopy={() => copy(cmd.data ?? "")}
-      showAuditNotice
+      command={command}
+      copied={copied}
+      onCopy={() => copy(command ?? "")}
+      showAuditNotice={isCompounding}
     />
   );
 };
@@ -318,7 +336,14 @@ export const DockerInstructions: FC<DockerInstructionsProps> = ({
 DockerInstructions.displayName = "DockerInstructions";
 
 const InitInstructions = ({
-  init: { form, dkgCeremonyState, isCompounding, tab, setTab },
+  init: {
+    form,
+    dkgCeremonyState,
+    isCompounding,
+    offersCompounding,
+    tab,
+    setTab,
+  },
   submit,
   command,
   copied,
@@ -367,46 +392,48 @@ const InitInstructions = ({
         </Text>
       </div>
 
-      <div className="space-y-3">
-        <Tabs
-          value={tab}
-          onValueChange={(value) => setTab(value as Tab)}
-          className="w-full"
-        >
-          <TabsList className="w-full h-14 rounded-xl bg-gray-200 border border-gray-300 p-1 gap-1">
-            <Tooltip
-              triggerProps={{
-                className: cn("flex-1", {
-                  "cursor-not-allowed": !supportsCompounding,
-                }),
-              }}
-              content={!supportsCompounding ? COMPOUNDING_TOOLTIP : undefined}
-            >
+      {offersCompounding && (
+        <div className="space-y-3">
+          <Tabs
+            value={tab}
+            onValueChange={(value) => setTab(value as Tab)}
+            className="w-full"
+          >
+            <TabsList className="w-full h-14 rounded-xl bg-gray-200 border border-gray-300 p-1 gap-1">
+              <Tooltip
+                triggerProps={{
+                  className: cn("flex-1", {
+                    "cursor-not-allowed": !supportsCompounding,
+                  }),
+                }}
+                content={!supportsCompounding ? COMPOUNDING_TOOLTIP : undefined}
+              >
+                <TabsTrigger
+                  value="compounding"
+                  disabled={!supportsCompounding}
+                  className={cn(
+                    "flex-1 h-full rounded-lg text-base font-semibold text-gray-500",
+                    "data-[state=active]:bg-white data-[state=active]:text-gray-700 data-[state=active]:shadow-sm",
+                    "disabled:opacity-50 disabled:pointer-events-none",
+                  )}
+                >
+                  Compounding
+                </TabsTrigger>
+              </Tooltip>
               <TabsTrigger
-                value="compounding"
-                disabled={!supportsCompounding}
+                value="regular"
                 className={cn(
                   "flex-1 h-full rounded-lg text-base font-semibold text-gray-500",
                   "data-[state=active]:bg-white data-[state=active]:text-gray-700 data-[state=active]:shadow-sm",
-                  "disabled:opacity-50 disabled:pointer-events-none",
                 )}
               >
-                Compounding
+                Regular Withdrawals
               </TabsTrigger>
-            </Tooltip>
-            <TabsTrigger
-              value="regular"
-              className={cn(
-                "flex-1 h-full rounded-lg text-base font-semibold text-gray-500",
-                "data-[state=active]:bg-white data-[state=active]:text-gray-700 data-[state=active]:shadow-sm",
-              )}
-            >
-              Regular Withdrawals
-            </TabsTrigger>
-          </TabsList>
-        </Tabs>
-        <Text className="text-sm text-gray-700">{helperText}</Text>
-      </div>
+            </TabsList>
+          </Tabs>
+          <Text className="text-sm text-gray-700">{helperText}</Text>
+        </div>
+      )}
 
       <Form {...form}>
         <form onSubmit={submit} className="space-y-3">

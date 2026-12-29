@@ -22,14 +22,15 @@ const KEY = accountMarkKey({
   registry: REGISTRY,
   owner: OWNER,
 });
-const MINUTE = 60_000;
+/** The time a lower nonce has to stay the only answer. */
+const WAIT = LOWER_AFTER_MS;
 
 describe("the highest nonce seen for an account", () => {
   beforeEach(() => resetAccountNonceMarks());
 
-  it("is one minute over three reads for a lower nonce to be used", () => {
+  it("is ten minutes over three reads for a lower nonce to be used", () => {
     expect(LOWER_READS).toBe(3);
-    expect(LOWER_AFTER_MS).toBe(MINUTE);
+    expect(LOWER_AFTER_MS).toBe(10 * 60_000);
   });
 
   it("uses the first read and every read at or above the highest one", () => {
@@ -90,43 +91,43 @@ describe("the highest nonce seen for an account", () => {
   });
 
   describe("a highest nonce that is wrong does not hold the account back for good", () => {
-    it("uses a lower nonce once it was the only answer of three reads over a minute", () => {
+    it("uses a lower nonce once it was the only answer of three reads over the wait", () => {
       judgeAccountNonce(KEY, 8, 0);
       expect(judgeAccountNonce(KEY, 7, 1_000).ok).toBe(false);
       expect(judgeAccountNonce(KEY, 7, 30_000).ok).toBe(false);
-      expect(judgeAccountNonce(KEY, 7, 1_000 + MINUTE)).toEqual({
+      expect(judgeAccountNonce(KEY, 7, 1_000 + WAIT)).toEqual({
         ok: true,
         lowerings: 1,
       });
       expect(accountNonceMark(KEY)).toBe(7);
       // from here on 7 is the highest, and every read says that the mark
       // went down once, also after a mined registration
-      expect(judgeAccountNonce(KEY, 7, 2 * MINUTE)).toEqual({
+      expect(judgeAccountNonce(KEY, 7, 2 * WAIT)).toEqual({
         ok: true,
         lowerings: 1,
       });
-      expect(judgeAccountNonce(KEY, 6, 2 * MINUTE).ok).toBe(false);
+      expect(judgeAccountNonce(KEY, 6, 2 * WAIT).ok).toBe(false);
       raiseAccountNonceMark(KEY, 9);
-      expect(judgeAccountNonce(KEY, 9, 2 * MINUTE)).toEqual({
+      expect(judgeAccountNonce(KEY, 9, 2 * WAIT)).toEqual({
         ok: true,
         lowerings: 1,
       });
     });
 
-    it("does not use it before the minute has passed, however many reads", () => {
+    it("does not use it before the wait has passed, however many reads", () => {
       judgeAccountNonce(KEY, 8, 0);
       for (let i = 0; i < 200; i += 1) {
         expect(judgeAccountNonce(KEY, 7, 1_000 + i * 200).ok).toBe(false);
       }
-      expect(judgeAccountNonce(KEY, 7, 1_000 + MINUTE - 1).ok).toBe(false);
-      expect(judgeAccountNonce(KEY, 7, 1_000 + MINUTE).ok).toBe(true);
+      expect(judgeAccountNonce(KEY, 7, 1_000 + WAIT - 1).ok).toBe(false);
+      expect(judgeAccountNonce(KEY, 7, 1_000 + WAIT).ok).toBe(true);
     });
 
     it("does not use it on fewer than three reads, however long they are apart", () => {
       judgeAccountNonce(KEY, 8, 0);
       expect(judgeAccountNonce(KEY, 7, 1_000).ok).toBe(false);
-      expect(judgeAccountNonce(KEY, 7, 10 * MINUTE).ok).toBe(false);
-      expect(judgeAccountNonce(KEY, 7, 10 * MINUTE + 1).ok).toBe(true);
+      expect(judgeAccountNonce(KEY, 7, 10 * WAIT).ok).toBe(false);
+      expect(judgeAccountNonce(KEY, 7, 10 * WAIT + 1).ok).toBe(true);
     });
 
     it("starts again when the highest nonce is read in between", () => {
@@ -135,10 +136,10 @@ describe("the highest nonce seen for an account", () => {
       judgeAccountNonce(KEY, 7, 2_000);
       // one reply is behind, another is not
       expect(judgeAccountNonce(KEY, 8, 3_000).ok).toBe(true);
-      expect(judgeAccountNonce(KEY, 7, 2 * MINUTE).ok).toBe(false);
-      expect(judgeAccountNonce(KEY, 7, 2 * MINUTE + 1).ok).toBe(false);
-      expect(judgeAccountNonce(KEY, 7, 3 * MINUTE - 1).ok).toBe(false);
-      expect(judgeAccountNonce(KEY, 7, 3 * MINUTE)).toEqual({
+      expect(judgeAccountNonce(KEY, 7, 2 * WAIT).ok).toBe(false);
+      expect(judgeAccountNonce(KEY, 7, 2 * WAIT + 1).ok).toBe(false);
+      expect(judgeAccountNonce(KEY, 7, 3 * WAIT - 1).ok).toBe(false);
+      expect(judgeAccountNonce(KEY, 7, 3 * WAIT)).toEqual({
         ok: true,
         lowerings: 1,
       });
@@ -148,10 +149,36 @@ describe("the highest nonce seen for an account", () => {
       judgeAccountNonce(KEY, 8, 0);
       judgeAccountNonce(KEY, 7, 1_000);
       judgeAccountNonce(KEY, 7, 2_000);
-      expect(judgeAccountNonce(KEY, 6, 2 * MINUTE).ok).toBe(false);
-      expect(judgeAccountNonce(KEY, 7, 2 * MINUTE + 1).ok).toBe(false);
-      expect(judgeAccountNonce(KEY, 7, 2 * MINUTE + 2).ok).toBe(false);
-      expect(judgeAccountNonce(KEY, 7, 3 * MINUTE + 1).ok).toBe(true);
+      expect(judgeAccountNonce(KEY, 6, 2 * WAIT).ok).toBe(false);
+      expect(judgeAccountNonce(KEY, 7, 2 * WAIT + 1).ok).toBe(false);
+      expect(judgeAccountNonce(KEY, 7, 2 * WAIT + 2).ok).toBe(false);
+      expect(judgeAccountNonce(KEY, 7, 3 * WAIT + 1).ok).toBe(true);
+    });
+
+    it("never goes below the nonce a mined registration reached", () => {
+      raiseAccountNonceMark(KEY, 8);
+      for (let i = 0; i < 10; i += 1) {
+        expect(judgeAccountNonce(KEY, 7, i * WAIT)).toEqual({
+          ok: false,
+          highest: 8,
+        });
+      }
+      expect(accountNonceMark(KEY)).toBe(8);
+      // a read above the floor can still be lowered to, down to the floor
+      judgeAccountNonce(KEY, 10, 20 * WAIT);
+      judgeAccountNonce(KEY, 8, 21 * WAIT);
+      judgeAccountNonce(KEY, 8, 21 * WAIT + 1);
+      expect(judgeAccountNonce(KEY, 8, 22 * WAIT).ok).toBe(true);
+      expect(judgeAccountNonce(KEY, 7, 40 * WAIT).ok).toBe(false);
+    });
+
+    it("keeps that floor when the mined nonce is not above the highest read", () => {
+      judgeAccountNonce(KEY, 9, 0);
+      raiseAccountNonceMark(KEY, 8);
+      expect(accountNonceMark(KEY)).toBe(9);
+      judgeAccountNonce(KEY, 7, 1);
+      judgeAccountNonce(KEY, 7, 2);
+      expect(judgeAccountNonce(KEY, 7, 5 * WAIT).ok).toBe(false);
     });
 
     it("starts again when a mined registration raises the mark in between", () => {
@@ -159,7 +186,7 @@ describe("the highest nonce seen for an account", () => {
       judgeAccountNonce(KEY, 7, 1_000);
       judgeAccountNonce(KEY, 7, 2_000);
       raiseAccountNonceMark(KEY, 9);
-      expect(judgeAccountNonce(KEY, 7, 2 * MINUTE)).toEqual({
+      expect(judgeAccountNonce(KEY, 7, 2 * WAIT)).toEqual({
         ok: false,
         highest: 9,
       });

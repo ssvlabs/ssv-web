@@ -978,16 +978,16 @@ describe("account request", () => {
       expect(await readAs(7)).toMatchObject({ ok: true, nonce: 7 });
     });
 
-    it("is used once it was the only answer of three reads over a minute, and marked as such", async () => {
+    it("is used once it was the only answer of three reads over ten minutes, and marked as such", async () => {
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(1_000_000);
       expect(await readAs(8)).toMatchObject({ ok: true, nonce: 8 });
       expect(await readAs(7)).toMatchObject({ ok: false });
-      vi.setSystemTime(1_030_000);
+      vi.setSystemTime(1_300_000);
       expect(await readAs(7)).toMatchObject({ ok: false });
-      vi.setSystemTime(1_059_999);
+      vi.setSystemTime(1_599_999);
       expect(await readAs(7)).toMatchObject({ ok: false });
-      vi.setSystemTime(1_060_000);
+      vi.setSystemTime(1_600_000);
       expect(await readAs(7)).toEqual({
         ok: true,
         contextKey: contextFor(PROD_HOODI).key,
@@ -2695,7 +2695,7 @@ describe("registration hook", () => {
     await hook.unmount();
   });
 
-  it("takes a lower nonce once the clicks' own reads had it as the account's only answer for a minute", async () => {
+  it("takes a lower nonce once the clicks' own reads had it as the account's only answer for ten minutes", async () => {
     const hook = await mountReady(8);
     const context = hook.last().ready!.context;
     const { readRegistrationAccount } = await import(
@@ -2710,7 +2710,7 @@ describe("registration hook", () => {
     try {
       expect(await clickRead()).toMatchObject({ ok: false, highest: 8 });
       expect(await clickRead()).toMatchObject({ ok: false, highest: 8 });
-      vi.setSystemTime(start + 60_000);
+      vi.setSystemTime(start + 600_000);
       expect(await clickRead()).toMatchObject({ ok: true, nonce: 7 });
       // the page's own read is not held to the 8 it read before
       await act(() => void hook.last().requestAccount());

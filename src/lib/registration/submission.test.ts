@@ -4904,7 +4904,7 @@ describe("a registration mined in this page session: the account's nonce is past
       expect(text).not.toMatch(/was mined/);
     });
 
-    it("a wrong mark does not hold the account back for good: a lower nonce that stays the only answer for a minute is sent for", async () => {
+    it("a wrong mark does not hold the account back for good: a lower nonce that stays the only answer for ten minutes is sent for", async () => {
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(5_000_000);
       const c = await importCase("hoodi", 4, 2, 50);
@@ -4912,9 +4912,9 @@ describe("a registration mined in this page session: the account's nonce is past
         reason: "nonce-advanced",
       });
       expect(await clickWith(c, 50)).toMatchObject({ reason: "nonce-behind" });
-      vi.setSystemTime(5_030_000);
+      vi.setSystemTime(5_300_000);
       expect(await clickWith(c, 50)).toMatchObject({ reason: "nonce-behind" });
-      vi.setSystemTime(5_060_000);
+      vi.setSystemTime(5_600_000);
       expect(await clickWith(c, 50)).toMatchObject({
         ok: true,
         account: { nonce: 50 },

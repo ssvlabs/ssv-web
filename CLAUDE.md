@@ -162,7 +162,7 @@ Three deployment environments, each triggered by a specific branch:
 |---|---|---|
 | `stage` | Staging | app.stage.ssv.network |
 | `main-preview` | Preview | preview.app.ssv.network |
-| `temporary-hoodi-deploy` | Production (Hoodi) | app.ssv.network |
+| `main` | Production (mainnet and Hoodi) | app.ssv.network |
 
 **Stage contract addresses** are job-level env vars (`STAGE_SETTER_CONTRACT_ADDRESS`, `STAGE_GETTER_CONTRACT_ADDRESS`), referenced in both the `Set stage SSV networks config` step and `Check ABI compatibility` step.
 
@@ -176,7 +176,7 @@ The `Check ABI compatibility` step runs on every `stage` push and verifies local
 
 - **Working branch**: `stage` (primary development branch)
 - Create feature branches off `stage`, then PR back
-- Semantic release runs on `stage` and `main` pushes
+- Semantic release is turned off (its step in `build_deploy.yml` is commented out), so a push makes no version, changelog or tag
 - Commit messages follow Conventional Commits (enforced by Commitizen)
 
 ## Code Generation Rules

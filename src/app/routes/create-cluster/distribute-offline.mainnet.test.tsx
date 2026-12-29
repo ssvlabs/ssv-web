@@ -302,4 +302,27 @@ describe("the offline DKG command on mainnet", () => {
     await next();
     expect(shown()).not.toContain("the ceremony summary page");
   });
+
+  it("goes on from regular withdrawals whatever the hidden compounding balance is", async () => {
+    await withCommand();
+    select(/^Compounding$/);
+    const balance = await page.waitFor(() => {
+      const found = document.querySelector<HTMLInputElement>(
+        'input[name="effectiveBalance"]',
+      );
+      expect(found).toBeTruthy();
+      return found!;
+    });
+    page.fireEvent.input(balance, { target: { value: "1" } });
+    await page.waitFor(() =>
+      expect(shown()).toContain("Effective balance must be at least 32 ETH"),
+    );
+    expect(command()).toBeUndefined();
+
+    select(/^Regular Withdrawals$/);
+    await commandWhere((text) => !text.includes(COMPOUNDING));
+    await copied();
+    await next();
+    expect(shown()).toContain("the ceremony summary page");
+  });
 });

@@ -103,10 +103,8 @@ const useInitForm = (network: "mainnet" | "hoodi") => {
       effectiveBalance: MIN_EFFECTIVE_BALANCE_GWEI,
       hasConfirmed: false,
     },
-    // On Hoodi a regular init never uses the hidden compounding balance.
-    resolver: zodResolver(
-      network === "hoodi" && !isCompounding ? regularSchema : schema,
-    ),
+    // A regular init never uses the hidden compounding balance.
+    resolver: zodResolver(isCompounding ? schema : regularSchema),
   });
 
   return { form, dkgCeremonyState, isCompounding, tab, setTab };

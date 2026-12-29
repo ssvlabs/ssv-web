@@ -25,12 +25,12 @@ import { installDom } from "@/test/dom";
 
 const HOODI = 560048;
 const REGISTRY = "0x80b1D93D1b27d0C2f6Bf11F8A29337537De575d2";
-const API = "https://api.hoodi.ssv.network/api/v4/hoodi";
+const API = "https://api.ssv.network/api/v4/hoodi";
 const entry = {
   networkId: HOODI,
   apiVersion: "v4",
   apiNetwork: "hoodi",
-  api: "https://api.hoodi.ssv.network/api",
+  api: "https://api.ssv.network/api",
   explorerUrl: "https://explorer.hoodi.ssv.network/",
   insufficientBalanceUrl: "https://faucet.ssv.network",
   setterContractAddress: REGISTRY,

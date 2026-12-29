@@ -69,6 +69,14 @@ export const toWithdrawalCredentials = (
   const addrNoPrefix = address.slice(2).toLowerCase();
   return `0x${prefix}${padding}${addrNoPrefix}` as `0x${string}`;
 };
+/**
+ * Whether the app offers the DKG resign and reshare flow on a network.
+ * Mainnet does not for now: the flow does not complete from the production
+ * app today, and it is offered there again in a later release.
+ */
+export const offersResignAndReshare = (networkId: number | undefined) =>
+  networkId !== 1;
+
 const NETWORKS = {
   MAINNET: 1,
   HOODI: 560048,

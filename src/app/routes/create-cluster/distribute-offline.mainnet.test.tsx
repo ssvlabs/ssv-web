@@ -177,9 +177,11 @@ describe("the offline DKG command on mainnet", () => {
   const button = (name: RegExp) =>
     page.screen.queryByRole<HTMLButtonElement>("button", { name });
   const click = (name: RegExp) => page.fireEvent.click(button(name)!);
-  const tab = (name: RegExp) =>
-    page.screen.getByRole<HTMLButtonElement>("tab", { name });
-  const select = (name: RegExp) => page.fireEvent.mouseDown(tab(name));
+  const validators = (count: string) =>
+    page.fireEvent.input(
+      document.querySelector<HTMLInputElement>('input[name="validators"]')!,
+      { target: { value: count } },
+    );
   const shown = () => document.body.textContent ?? "";
   /** The command as the page shows it, if it shows one. */
   const command = () =>
@@ -222,14 +224,9 @@ describe("the offline DKG command on mainnet", () => {
     page.fireEvent.submit(document.querySelector("form")!);
     return quiet();
   };
-  const COMPOUNDING = "--compounding --amount";
 
-  it("opens on regular withdrawals, with today's command and no notice", async () => {
+  it("shows today's command, with no tabs and no notice", async () => {
     const text = await withCommand();
-    expect(tab(/^Regular Withdrawals$/).getAttribute("aria-selected")).toBe(
-      "true",
-    );
-    expect(tab(/^Compounding$/).getAttribute("aria-selected")).toBe("false");
     expect(text).toBe(
       'docker pull ssvlabs/ssv-dkg:v3.1.1 && docker run --rm -v "$(pwd)":/ssv-dkg/data' +
         ' -it "ssvlabs/ssv-dkg:v3.1.1" init' +
@@ -246,45 +243,38 @@ describe("the offline DKG command on mainnet", () => {
         " --logFilePath ./data/debug.log --outputPath ./data --tlsInsecure",
     );
     expect(shown()).not.toContain("yet to be audited");
-    expect(shown()).toContain("Maximum effective balance of 32 ETH");
+    expect(shown()).not.toContain("Maximum effective balance");
   });
 
-  it("makes a compounding command only when the owner picks Compounding, with the notice", async () => {
-    await withCommand();
-    select(/^Compounding$/);
-    const text = await commandWhere((found) => found.includes(COMPOUNDING));
-    expect(text).toContain(`${COMPOUNDING} 32000000000 `);
-    expect(shown()).toContain("yet to be audited");
-    select(/^Regular Withdrawals$/);
-    await commandWhere((found) => !found.includes(COMPOUNDING));
-    expect(shown()).not.toContain("yet to be audited");
+  it("does not offer a compounding validator", async () => {
+    const text = await withCommand();
+    expect(page.screen.queryAllByRole("tab")).toEqual([]);
+    expect(document.querySelector('input[name="effectiveBalance"]')).toBeNull();
+    expect(text).not.toContain("--compounding");
+    expect(text).not.toContain("--amount");
   });
 
   it("counts a copy only for the command now shown", async () => {
-    const regular = await withCommand();
+    const one = await withCommand();
     await copied();
-    expect(writes).toEqual([regular]);
+    expect(writes).toEqual([one]);
     expect(button(/^Next$/)!.disabled).toBe(false);
 
-    select(/^Compounding$/);
-    const compounding = await commandWhere((text) =>
-      text.includes(COMPOUNDING),
-    );
+    validators("2");
+    const two = await commandWhere((text) => text.includes("--validators 2 "));
     expect(button(/^Copied$/)).toBeNull();
     expect(button(/^Copy$/)).toBeTruthy();
     expect(button(/^Next$/)!.disabled).toBe(true);
-    await next();
-    expect(shown()).not.toContain("the ceremony summary page");
 
     // back on the command that was copied, the copy counts again
-    select(/^Regular Withdrawals$/);
-    await commandWhere((text) => text === regular);
+    validators("1");
+    await commandWhere((text) => text === one);
     expect(button(/^Copied$/)).toBeTruthy();
 
-    select(/^Compounding$/);
-    await commandWhere((text) => text === compounding);
+    validators("2");
+    await commandWhere((text) => text === two);
     await copied();
-    expect(writes).toEqual([regular, compounding]);
+    expect(writes).toEqual([one, two]);
     await next();
     expect(shown()).toContain("the ceremony summary page");
   });
@@ -292,37 +282,11 @@ describe("the offline DKG command on mainnet", () => {
   it("does not count a copy after the number of validators changes", async () => {
     await withCommand();
     await copied();
-    page.fireEvent.input(
-      document.querySelector<HTMLInputElement>('input[name="validators"]')!,
-      { target: { value: "2" } },
-    );
+    validators("2");
     await commandWhere((text) => text.includes("--validators 2 "));
     expect(button(/^Copied$/)).toBeNull();
     expect(button(/^Next$/)!.disabled).toBe(true);
     await next();
     expect(shown()).not.toContain("the ceremony summary page");
-  });
-
-  it("goes on from regular withdrawals whatever the hidden compounding balance is", async () => {
-    await withCommand();
-    select(/^Compounding$/);
-    const balance = await page.waitFor(() => {
-      const found = document.querySelector<HTMLInputElement>(
-        'input[name="effectiveBalance"]',
-      );
-      expect(found).toBeTruthy();
-      return found!;
-    });
-    page.fireEvent.input(balance, { target: { value: "1" } });
-    await page.waitFor(() =>
-      expect(shown()).toContain("Effective balance must be at least 32 ETH"),
-    );
-    expect(command()).toBeUndefined();
-
-    select(/^Regular Withdrawals$/);
-    await commandWhere((text) => !text.includes(COMPOUNDING));
-    await copied();
-    await next();
-    expect(shown()).toContain("the ceremony summary page");
   });
 });

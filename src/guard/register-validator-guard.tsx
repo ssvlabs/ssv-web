@@ -1,7 +1,10 @@
 import type { ClusterSize } from "@/components/operator/operator-picker/operator-cluster-size-picker";
 import { createGuard } from "@/guard/create-guard";
 import { useCluster } from "@/hooks/cluster/use-cluster";
-import { useMemo } from "react";
+import { useEffect, useMemo, useState, type FC, type ReactNode } from "react";
+import { useNavigate } from "react-router-dom";
+import { useChainId } from "wagmi";
+import { useAccount } from "@/hooks/account/use-account";
 import { useClusterPageParams } from "@/hooks/cluster/use-cluster-page-params";
 import { sortNumbers } from "@/lib/utils/number";
 import { getOperatorIds } from "@/lib/utils/operator";
@@ -24,7 +27,7 @@ import {
 
 const startingRoutes = ["online", "offline", "keyshares", "select-operators"];
 
-export const [RegisterValidatorGuard, useRegisterValidatorContext] =
+export const [RegisterValidatorStateGuard, useRegisterValidatorContext] =
   createGuard(
     {
       started: false,
@@ -126,6 +129,44 @@ export const [RegisterValidatorGuard, useRegisterValidatorContext] =
       },
     },
   );
+
+/**
+ * The wizard's state is for one account on one network: the operators chosen,
+ * the shares made or imported and the funding all belong to it. When the
+ * wallet moves to another network or account, the wizard starts over rather
+ * than carry any of it across.
+ */
+const WizardWalletScope: FC<{ children: ReactNode }> = ({ children }) => {
+  const { address } = useAccount();
+  const chainId = useChainId();
+  const navigate = useNavigate();
+  const inCluster = Boolean(useClusterPageParams().clusterHash);
+  const wallet = address ? `${chainId}|${address.toLowerCase()}` : null;
+  const [seen, setSeen] = useState(wallet);
+  const moved = wallet !== null && seen !== null && seen !== wallet;
+
+  useEffect(() => {
+    if (wallet === null) return;
+    if (moved) {
+      useRegisterValidatorContext.resetState();
+      navigate(inCluster ? "/clusters" : "/join/validator", { replace: true });
+    }
+    setSeen(wallet);
+    // only a change of the wallet's network or account starts over
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wallet]);
+
+  // no page of the wizard renders with the new wallet and the old state
+  return moved ? null : <>{children}</>;
+};
+
+export const RegisterValidatorGuard: FC<{ children: ReactNode }> = ({
+  children,
+}) => (
+  <RegisterValidatorStateGuard>
+    <WizardWalletScope>{children}</WizardWalletScope>
+  </RegisterValidatorStateGuard>
+);
 
 export const useSelectedOperatorIds = () => {
   const inCluster = Boolean(useClusterPageParams().clusterHash);

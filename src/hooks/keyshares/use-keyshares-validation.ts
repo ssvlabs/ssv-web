@@ -62,7 +62,7 @@ export const useKeysharesValidation = (
         ),
       );
 
-      const operators = await queryFetchOperators(selectedOperatorIds)
+      const operators = await queryFetchOperators(selectedOperatorIds, chainId)
         .then((operators) => {
           if (operators.some((operator) => operator.is_deleted)) {
             throw new KeysharesValidationError(

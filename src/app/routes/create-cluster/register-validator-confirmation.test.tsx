@@ -1026,6 +1026,18 @@ describe("the Register Validator button", () => {
       });
     });
 
+    it("sends nothing with no shares left, as after Back to the upload page and Forward", async () => {
+      onMainnet();
+      select({ shares: [], selectedValidatorsCount: 0, depositAmount: 0n });
+      page.open();
+      click();
+      await sees(/No key shares are selected/);
+      await quiet();
+      expect(world.todayWrite).not.toHaveBeenCalled();
+      expect(world.todayBulkWrite).not.toHaveBeenCalled();
+      expect(world.log).not.toContain("wallet request");
+    });
+
     it.each<[string, () => Wizard["shares"], number]>([
       [
         "one validator",

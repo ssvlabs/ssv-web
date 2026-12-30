@@ -1,8 +1,9 @@
 /**
  * What the registration wizard keeps when the wallet moves to another
  * network or account, and when the owner returns to the upload page. The
- * wallet and the cluster are stand-ins; the guard, its state and the router
- * are the real ones.
+ * wallet, the cluster and the pending transaction are stand-ins; the guard,
+ * its state and the router are the real ones, with the dashboard's block on
+ * navigation while a transaction is pending.
  */
 import {
   afterAll,
@@ -26,33 +27,71 @@ const OWNER = "0x00000000000000000000000000000000000000aa";
 const OTHER = "0x00000000000000000000000000000000000000bb";
 const proofShares = `0x${"01".repeat(96 + 400 * 4)}`;
 
-const world = vi.hoisted(() => ({
-  chainId: 560048,
-  address: undefined as string | undefined,
-  clusterHash: undefined as string | undefined,
-}));
+const world = vi.hoisted(() => {
+  const listeners = new Set<() => void>();
+  const now = {
+    chainId: 560048,
+    address: undefined as string | undefined,
+    /** A transaction of the page is with the wallet or waiting to be mined. */
+    pending: false,
+    clusterHash: undefined as string | undefined,
+  };
+  let version = 0;
+  return {
+    now,
+    version: () => version,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+    /** Changes the wallet or the transaction, as the hooks then report it. */
+    set: (patch: Partial<typeof now>) => {
+      Object.assign(now, patch);
+      version += 1;
+      listeners.forEach((listener) => listener());
+    },
+  };
+});
 
-vi.mock("wagmi", async (original) => ({
-  ...(await original<object>()),
-  useChainId: () => world.chainId,
-}));
-vi.mock("@/hooks/account/use-account", () => ({
-  useAccount: () => ({ address: world.address }),
-}));
+/** Hooks that follow `world`, so a change renders like the real ones. */
+const follow = async () => {
+  const { useSyncExternalStore } = await import("react");
+  return () => useSyncExternalStore(world.subscribe, world.version);
+};
+
+vi.mock("wagmi", async (original) => {
+  const useWorld = await follow();
+  return {
+    ...(await original<object>()),
+    useChainId: () => (useWorld(), world.now.chainId),
+  };
+});
+vi.mock("@/hooks/account/use-account", async () => {
+  const useWorld = await follow();
+  return { useAccount: () => (useWorld(), { address: world.now.address }) };
+});
+vi.mock("@/hooks/app/use-transaction-state", async () => {
+  const useWorld = await follow();
+  return {
+    useActiveTransactionState: () => (
+      useWorld(), { isPending: world.now.pending }
+    ),
+  };
+});
 vi.mock("@wagmi/core", () => ({
-  getAccount: () => ({ address: world.address, isConnected: true }),
-  getChainId: () => world.chainId,
+  getAccount: () => ({ address: world.now.address, isConnected: true }),
+  getChainId: () => world.now.chainId,
 }));
 vi.mock("@/wagmi/config", () => ({ config: {} }));
 vi.mock("@/hooks/use-ssv-network-details", () => ({
-  getSSVNetworkDetails: () => ({ networkId: world.chainId }),
-  useSSVNetworkDetails: () => ({ networkId: world.chainId }),
+  getSSVNetworkDetails: () => ({ networkId: world.now.chainId }),
+  useSSVNetworkDetails: () => ({ networkId: world.now.chainId }),
 }));
 vi.mock("@/hooks/cluster/use-cluster", () => ({
   useCluster: () => ({ data: undefined }),
 }));
 vi.mock("@/hooks/cluster/use-cluster-page-params", () => ({
-  useClusterPageParams: () => ({ clusterHash: world.clusterHash }),
+  useClusterPageParams: () => ({ clusterHash: world.now.clusterHash }),
 }));
 vi.mock("@/lib/utils/router.ts", () => ({ isFrom: () => false }));
 vi.mock("@/hooks/keyshares/use-keyshares-schema-validation", () => ({
@@ -66,75 +105,79 @@ describe("the registration wizard", () => {
   let guard: Guard;
   let library: typeof Testing;
   let router: typeof Router;
-  let h: typeof React.createElement;
-  let StrictMode: typeof React.StrictMode;
+  let react: typeof React;
+  let pending: () => { isPending: boolean };
 
   beforeAll(async () => {
     const dom = await installDom();
     restore = dom.restore;
-    ({ createElement: h, StrictMode } = await import("react"));
+    react = await import("react");
     library = await import("@testing-library/react");
     router = await import("react-router-dom");
     guard = await import("./register-validator-guard");
+    ({ useActiveTransactionState: pending } = await import(
+      "@/hooks/app/use-transaction-state"
+    ));
   }, 30_000);
   afterAll(() => restore());
 
   beforeEach(() => {
-    world.chainId = HOODI;
-    world.address = OWNER;
-    world.clusterHash = undefined;
+    world.set({
+      chainId: HOODI,
+      address: OWNER,
+      pending: false,
+      clusterHash: undefined,
+    });
     guard.useRegisterValidatorContext.resetState();
   });
   afterEach(() => library.cleanup());
 
   const state = () => guard.useRegisterValidatorContext.state;
   const shown = () => document.body.textContent ?? "";
-  /** The wizard as an owner on Hoodi left it mid-way, on `path`. */
+  const set = (patch: Parameters<typeof world.set>[0]) =>
+    library.act(() => world.set(patch));
+  const settle = () =>
+    library.act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+
+  /** The dashboard: no navigation while a transaction is pending. */
+  const Dashboard = () => {
+    router.useBlocker(pending().isPending);
+    return react.createElement(router.Outlet);
+  };
   const tree = (path: string) => {
-    const { MemoryRouter, Routes, Route, Outlet } = router;
+    const h = react.createElement;
     const page = (text: string) => h("p", null, text);
-    return h(
-      StrictMode,
-      null,
-      h(
-        MemoryRouter,
-        { initialEntries: [path] },
-        h(
-          Routes,
-          null,
-          h(
-            Route,
+    const routes = router.createMemoryRouter(
+      [
+        {
+          element: h(Dashboard),
+          children: [
             {
               path: "/join/validator",
-              element: h(guard.RegisterValidatorGuard, null, h(Outlet)),
+              element: h(guard.RegisterValidatorGuard, null, h(router.Outlet)),
+              children: [
+                { index: true, element: page("start") },
+                { path: "online", element: page("enter key") },
+                { path: "keyshares", element: page("upload") },
+                {
+                  path: ":clusterHash/online",
+                  element: page("enter key in cluster"),
+                },
+              ],
             },
-            h(Route, { index: true, element: page("start") }),
-            h(Route, { path: "online", element: page("enter key") }),
-            h(Route, { path: "keyshares", element: page("upload") }),
-            h(Route, {
-              path: "confirmation",
-              element: page("confirmation"),
-            }),
-            h(Route, {
-              path: ":clusterHash/online",
-              element: page("enter key in cluster"),
-            }),
-          ),
-          h(Route, { path: "/clusters", element: page("my clusters") }),
-        ),
-      ),
+            { path: "/clusters", element: page("my clusters") },
+          ],
+        },
+      ],
+      { initialEntries: [path] },
+    );
+    return h(
+      react.StrictMode,
+      null,
+      h(router.RouterProvider, { router: routes }),
     );
   };
-  /**
-   * Opens `path` and then fills the wizard: the guard resets its state when
-   * it unmounts, which StrictMode's extra first mount also runs.
-   */
-  const open = (path: string, address: string | undefined = OWNER) => {
-    world.address = address;
-    const view = library.render(tree(path));
-    library.act(() => midWizard());
-    return view;
-  };
+  /** The wizard as an owner on Hoodi left it mid-way. */
   const midWizard = () => {
     const s = state();
     s.started = true;
@@ -147,6 +190,19 @@ describe("the registration wizard", () => {
     s.depositAmount = 10n ** 18n;
     s.effectiveBalance = 32n;
   };
+  /**
+   * Opens `path` and then fills the wizard: the guard resets its state when
+   * it unmounts, which StrictMode's extra first mount also runs.
+   */
+  const open = (path: string, address: string | undefined = OWNER) => {
+    world.set({ address });
+    library.render(tree(path));
+    library.act(() => midWizard());
+  };
+  const kept = () => {
+    expect(state().shares).toHaveLength(1);
+    expect(state().selectedOperatorsIds).toEqual([1, 2, 3, 4]);
+  };
   const empty = () => {
     const s = state();
     expect(s.shares).toEqual([]);
@@ -158,17 +214,16 @@ describe("the registration wizard", () => {
   };
 
   it.each<[string, () => void]>([
-    ["network", () => (world.chainId = MAINNET)],
-    ["account", () => (world.address = OTHER)],
+    ["network", () => set({ chainId: MAINNET })],
+    ["account", () => set({ address: OTHER })],
   ])(
     "starts over when the wallet moves to another %s, with nothing of the old selection",
     async (_, move) => {
-      const view = open("/join/validator/online");
+      open("/join/validator/online");
       expect(shown()).toBe("enter key");
-      expect(state().shares).toHaveLength(1);
+      kept();
 
       move();
-      view.rerender(tree("/join/validator/online"));
       // no page renders with the new wallet and the old operators and shares
       expect(shown()).not.toContain("enter key");
       await library.waitFor(() => expect(shown()).toBe("start"));
@@ -178,48 +233,72 @@ describe("the registration wizard", () => {
   );
 
   it("leaves a cluster's wizard for the clusters list, since the cluster is the other network's", async () => {
-    world.clusterHash = "0xabc";
-    const view = open("/join/validator/0xabc/online");
+    world.set({ clusterHash: "0xabc" });
+    open("/join/validator/0xabc/online");
     expect(shown()).toBe("enter key in cluster");
 
-    world.chainId = MAINNET;
-    view.rerender(tree("/join/validator/0xabc/online"));
+    set({ chainId: MAINNET });
     await library.waitFor(() => expect(shown()).toBe("my clusters"));
     empty();
   });
 
   it("keeps the wizard when the wallet connects, reconnects or stays where it is", async () => {
-    const view = open("/join/validator/online", undefined);
-    world.address = OWNER;
-    view.rerender(tree("/join/validator/online"));
+    open("/join/validator/online", undefined);
+    set({ address: OWNER });
     // a wallet that drops out and comes back as the same account and network
-    world.address = undefined;
-    view.rerender(tree("/join/validator/online"));
-    world.address = OWNER;
-    view.rerender(tree("/join/validator/online"));
-    await library.act(() => new Promise((r) => setTimeout(r, 20)));
+    set({ address: undefined });
+    set({ address: OWNER });
+    await settle();
     expect(shown()).toBe("enter key");
-    expect(state().shares).toHaveLength(1);
-    expect(state().selectedOperatorsIds).toEqual([1, 2, 3, 4]);
+    kept();
   });
 
   it("starts over when the wallet comes back as another account after dropping out", async () => {
-    const view = open("/join/validator/online");
-    world.address = undefined;
-    view.rerender(tree("/join/validator/online"));
-    world.address = OTHER;
-    view.rerender(tree("/join/validator/online"));
+    open("/join/validator/online");
+    set({ address: undefined });
+    set({ address: OTHER });
     await library.waitFor(() => expect(shown()).toBe("start"));
     empty();
   });
 
+  describe("while a transaction is pending", () => {
+    it.each<[string, () => void]>([
+      ["network", () => set({ chainId: MAINNET })],
+      ["account", () => set({ address: OTHER })],
+    ])(
+      "keeps the page when the wallet moves to another %s, and starts over once the transaction settles",
+      async (_, move) => {
+        open("/join/validator/online");
+        set({ pending: true });
+
+        move();
+        await settle();
+        // the page that closes the transaction modal is still there
+        expect(shown()).toBe("enter key");
+        kept();
+
+        set({ pending: false });
+        await library.waitFor(() => expect(shown()).toBe("start"));
+        empty();
+      },
+    );
+
+    it("keeps the wizard when the wallet is back on its account before the transaction settles", async () => {
+      open("/join/validator/online");
+      set({ pending: true });
+      set({ address: OTHER });
+      set({ address: OWNER });
+      set({ pending: false });
+      await settle();
+      expect(shown()).toBe("enter key");
+      kept();
+    });
+  });
+
   it("keeps nothing of an import on the upload page: Back, then Forward, leaves no shares without their binding", () => {
-    // on the page after the upload, with an import selected
-    const view = open("/join/validator/confirmation");
-    expect(state().shares).toHaveLength(1);
-    view.unmount();
-    // the guard's own reset on leaving the wizard is not what is tested here
+    // what an import and the pages after it left in the wizard
     midWizard();
+    const h = react.createElement;
     library.render(
       h(
         router.MemoryRouter,

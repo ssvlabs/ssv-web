@@ -151,6 +151,8 @@ const TodayRegisterValidatorConfirmation: FC<{
     registerValidator.isPending || bulkRegisterValidator.isPending;
 
   const handleRegisterValidator = () => {
+    if (shares.length === 0)
+      return setOwnRefusal(submissionRefusalText("no-shares"));
     // This page sends the shares as they are. Shares with proofs were made
     // for a registration on a network that checks them (what Back, then
     // Forward, and a network change leave of an import), never for this one.

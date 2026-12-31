@@ -75,6 +75,21 @@ const layoutOf = (sharesData: string, operators: number) => {
   return null;
 };
 
+/**
+ * True when any of the shares is in the layout with share proofs. Such shares
+ * are made for one registration on a network that checks proofs, so a page
+ * that sends shares as they are (mainnet today) must refuse them.
+ */
+export const carriesShareProofs = (
+  shares: readonly {
+    sharesData: string;
+    operatorIds?: readonly number[];
+  }[],
+) =>
+  shares.some(
+    (s) => layoutOf(s.sharesData, (s.operatorIds ?? []).length) === "pop",
+  );
+
 const ascending = (ids: readonly number[]) =>
   [...ids].map(Number).sort((a, b) => a - b);
 const sameList = (a: readonly number[], b: readonly number[]) =>
@@ -278,10 +293,7 @@ export const submissionIntent = (input: IntentInput): IntentResult => {
   if (input.sharesBinding) return fromGenerated(input, input.sharesBinding);
   // shares with proofs are bound by construction: without a binding they
   // are what Back, then Forward, leaves of an import
-  const layouts = shares.map((s) =>
-    layoutOf(s.sharesData, (s.operatorIds ?? []).length),
-  );
-  if (layouts.some((l) => l === "pop")) return refuseIntent("unbound-shares");
+  if (carriesShareProofs(shares)) return refuseIntent("unbound-shares");
   if (shares.some((s) => !HEX.test(s.sharesData)))
     return refuseIntent("layout");
   return finish({

@@ -910,13 +910,25 @@ export const selectedOperatorIdsFrom = (input: {
           : input.legacyShares?.[0].payload.operatorIds ?? [],
   );
 
-/** On the upload page, no earlier selection or binding is kept. */
+/**
+ * On the upload page, nothing of an earlier selection is kept: not its
+ * binding, and not the shares, count and funding that came with it. Shares
+ * left without their binding would look like today's file to the pages after.
+ */
 export const clearImportSelection = (state: {
   sharesBinding: unknown;
   sharesImport: unknown;
+  shares: unknown[];
+  selectedValidatorsCount: number;
+  depositAmount: bigint;
+  effectiveBalance: bigint;
 }) => {
   state.sharesBinding = null;
   state.sharesImport = null;
+  state.shares = [];
+  state.selectedValidatorsCount = 0;
+  state.depositAmount = 0n;
+  state.effectiveBalance = 0n;
 };
 
 /**

@@ -1002,4 +1002,70 @@ describe("the Register Validator button", () => {
       expect(world.log).not.toContain("wallet request");
     });
   });
+
+  describe("on mainnet, where the page sends the shares as they are", () => {
+    const MAINNET = 1;
+    const onMainnet = () => {
+      world.entry = { ...entry, networkId: MAINNET, apiNetwork: "mainnet" };
+      world.wallet.chainId = MAINNET;
+      world.wallet.saysChain = "0x1";
+    };
+
+    it("sends shares without proofs from today's file", async () => {
+      onMainnet();
+      select({
+        shares: [{ publicKey, operatorIds, sharesData: legacyShares }],
+      });
+      page.open();
+      click();
+      await page.waitFor(() =>
+        expect(world.todayWrite).toHaveBeenCalledTimes(1),
+      );
+      expect(world.todayWrite.mock.calls[0][0]).toMatchObject({
+        args: { publicKey, sharesData: legacyShares },
+      });
+    });
+
+    it("sends nothing with no shares left, as after Back to the upload page and Forward", async () => {
+      onMainnet();
+      select({ shares: [], selectedValidatorsCount: 0, depositAmount: 0n });
+      page.open();
+      click();
+      await sees(/No key shares are selected/);
+      await quiet();
+      expect(world.todayWrite).not.toHaveBeenCalled();
+      expect(world.todayBulkWrite).not.toHaveBeenCalled();
+      expect(world.log).not.toContain("wallet request");
+    });
+
+    it.each<[string, () => Wizard["shares"], number]>([
+      [
+        "one validator",
+        () => [{ publicKey, operatorIds, sharesData: proofShares("01") }],
+        1,
+      ],
+      [
+        "two validators, one of them",
+        () => [
+          { publicKey, operatorIds, sharesData: legacyShares },
+          { publicKey: otherKey, operatorIds, sharesData: proofShares("02") },
+        ],
+        2,
+      ],
+    ])(
+      "sends nothing for shares with proofs that lost their binding (%s): what Back, then Forward, and a switch from Hoodi leave of an import",
+      async (_, shares, count) => {
+        onMainnet();
+        select({ shares: shares(), selectedValidatorsCount: count });
+        page.open();
+        click();
+        await sees(/no longer tied to the keyshares file/);
+        await quiet();
+        expect(world.todayWrite).not.toHaveBeenCalled();
+        expect(world.todayBulkWrite).not.toHaveBeenCalled();
+        expect(world.write).not.toHaveBeenCalled();
+        expect(world.log).not.toContain("wallet request");
+      },
+    );
+  });
 });

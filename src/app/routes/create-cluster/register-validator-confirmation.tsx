@@ -84,6 +84,7 @@ import {
   sendFromOwner,
   submissionIntent,
   submissionPathFor,
+  carriesShareProofs,
   submissionRefusalText,
   submissionScope,
   submissionTelemetry,
@@ -113,8 +114,10 @@ const TodayRegisterValidatorConfirmation: FC<{
   /** Hoodi before the hold: the chain's mode, read at the click. */
   lastCheck?: LastCheck;
   refusal?: string | null;
-}> = ({ lastCheck, refusal }) => {
+}> = ({ lastCheck, refusal: lastCheckRefusal }) => {
   const inCluster = Boolean(useClusterPageParams().clusterHash);
+  const [ownRefusal, setOwnRefusal] = useState<string | null>(null);
+  const refusal = lastCheckRefusal ?? ownRefusal;
 
   const navigate = useNavigate();
   const accountClusters = usePaginatedAccountClusters();
@@ -148,6 +151,13 @@ const TodayRegisterValidatorConfirmation: FC<{
     registerValidator.isPending || bulkRegisterValidator.isPending;
 
   const handleRegisterValidator = () => {
+    if (shares.length === 0)
+      return setOwnRefusal(submissionRefusalText("no-shares"));
+    // This page sends the shares as they are. Shares with proofs were made
+    // for a registration on a network that checks them (what Back, then
+    // Forward, and a network change leave of an import), never for this one.
+    if (!lastCheck && carriesShareProofs(shares))
+      return setOwnRefusal(submissionRefusalText("unbound-shares"));
     const clusterData = clusterQuery.data
       ? toSolidityCluster(clusterQuery.data)
       : getDefaultClusterData();

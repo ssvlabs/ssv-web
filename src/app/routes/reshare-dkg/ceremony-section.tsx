@@ -1,3 +1,4 @@
+import { WindowsCommandLengthNotice } from "@/components/offline-generation/windows-command-length-notice";
 import { Card, CardHeader } from "@/components/ui/card.tsx";
 import { Text } from "@/components/ui/text.tsx";
 import { Button } from "@/components/ui/button.tsx";
@@ -6,16 +7,19 @@ import { LuCheck, LuCopy } from "react-icons/lu";
 import CeremonySummary from "@/app/routes/create-cluster/ceremony-summary.tsx";
 import { useChainedQuery } from "@/hooks/react-query/use-chained-query";
 import { stringifyBigints } from "@/lib/utils/bigint.ts";
-import { generateSSVKeysDockerCMD } from "@/lib/utils/keyshares.ts";
+import {
+  DKG_VERSIONS,
+  generateSSVKeysDockerCMD,
+} from "@/lib/utils/keyshares.ts";
+import type { ReshareInputs } from "@/hooks/operator/use-reshare-signature-payload";
 import type { Address } from "viem";
 import { useAccount } from "@/hooks/account/use-account.ts";
 import { useSSVAccount } from "@/hooks/use-ssv-account.ts";
 import { useBulkActionContext } from "@/guard/bulk-action-guard.tsx";
-import { useReshareDkg } from "@/hooks/use-reshare-dkg.ts";
 import { CompletedBadge } from "@/components/ui/completed-badge.tsx";
 import { getOwnerNonce } from "@/api/account.ts";
 import { Spinner } from "@/components/ui/spinner.tsx";
-import { ReshareSteps } from "@/lib/utils/dkg.ts";
+import { type CeremonyValidator, ReshareSteps } from "@/lib/utils/dkg.ts";
 import type { CopyToClipboardState } from "react-use/lib/useCopyToClipboard";
 
 const VALIDATOR_COUNT_THRESHOLD = 0;
@@ -26,29 +30,37 @@ const CeremonySection = ({
   isReshare,
   selectedOs,
   ownerAddress,
-  withdrawalAddress,
+  inputs,
+  validators,
   signatures,
   nextStep,
   activateStep,
   copyState,
   copy,
+  copyBlocked,
+  checkingCredentials,
+  retryCredentials,
 }: {
   isEnabled: boolean;
   isCompletedStep: boolean;
   isReshare: boolean;
   selectedOs: string;
   ownerAddress: Address;
-  withdrawalAddress: Address;
+  inputs?: ReshareInputs;
+  validators: CeremonyValidator[];
   signatures: string;
   nextStep: () => void;
   activateStep: (step: ReshareSteps, callback?: () => void) => void;
   copyState: CopyToClipboardState;
   copy: (value: string) => void;
+  /** The withdrawal credentials are not confirmed now: nothing is copied. */
+  copyBlocked: boolean;
+  checkingCredentials: boolean;
+  retryCredentials: () => void;
 }) => {
   const account = useAccount();
   const ssvAccount = useSSVAccount();
   const context = useBulkActionContext();
-  const reshareContext = useReshareDkg();
 
   const cmd = useChainedQuery({
     queryKey: stringifyBigints([
@@ -61,17 +73,17 @@ const CeremonySection = ({
       context.dkgReshareState.newOperators,
       signatures,
       isReshare,
+      DKG_VERSIONS.NEW,
+      ownerAddress,
+      inputs,
     ]),
     queryFn: async () => {
+      if (!inputs) throw new Error("Missing withdrawal credentials");
+      const { withdrawalAddress, compounding, effectiveBalanceGwei } = inputs;
       const proofsString =
-        (reshareContext.proofsQuery.data?.validators || []).length >
-        VALIDATOR_COUNT_THRESHOLD
+        validators.length > VALIDATOR_COUNT_THRESHOLD
           ? undefined
-          : JSON.stringify(
-              (reshareContext.proofsQuery?.data?.validators || []).map(
-                ({ proofs }) => proofs,
-              ),
-            );
+          : JSON.stringify(validators.map(({ proofs }) => proofs));
       const nonce = await getOwnerNonce(ownerAddress);
       return generateSSVKeysDockerCMD(
         stringifyBigints({
@@ -84,10 +96,12 @@ const CeremonySection = ({
           isReshare,
           os: context.dkgReshareState.selectedOs,
           proofsString,
+          compounding,
+          effectiveBalanceGwei,
         }),
       );
     },
-    enabled: isEnabled,
+    enabled: isEnabled && !!inputs,
   });
 
   return (
@@ -129,8 +143,7 @@ const CeremonySection = ({
                       </Button>{" "}
                       on the machine hosting the DKG client
                     </Text>
-                    {(reshareContext.proofsQuery.data?.validators || [])
-                      .length > VALIDATOR_COUNT_THRESHOLD && (
+                    {validators.length > VALIDATOR_COUNT_THRESHOLD && (
                       <Alert variant="warning">
                         <AlertDescription>
                           Please ensure you run the provided command from the
@@ -149,15 +162,31 @@ const CeremonySection = ({
                         </AlertDescription>
                       </Alert>
                     )}
+                    {copyBlocked && !checkingCredentials && (
+                      <Alert variant="error">
+                        <AlertDescription>
+                          We could not confirm the withdrawal credentials again,
+                          so the command cannot be copied yet.{" "}
+                          <Button
+                            type="button"
+                            variant="link"
+                            onClick={retryCredentials}
+                          >
+                            Retry
+                          </Button>
+                        </AlertDescription>
+                      </Alert>
+                    )}
                   </div>
                 )}
                 <div>
-                  <div className="flex justify-between">
+                  <div className="flex justify-between pb-2">
                     <Text className="text-gray-500 text-[14px]">
                       Ceremony Command
                     </Text>
                     <div className="flex gap-1">
                       <Button
+                        data-testid="reshare-dkg-ceremony-os-windows-btn"
                         size="sm"
                         onClick={() =>
                           (useBulkActionContext.state.dkgReshareState.selectedOs =
@@ -171,6 +200,7 @@ const CeremonySection = ({
                         Windows
                       </Button>
                       <Button
+                        data-testid="reshare-dkg-ceremony-os-mac-btn"
                         size="sm"
                         className="font-bold text-xs h-auto py-1 px-4"
                         onClick={() =>
@@ -182,6 +212,7 @@ const CeremonySection = ({
                         MacOS
                       </Button>
                       <Button
+                        data-testid="reshare-dkg-ceremony-os-linux-btn"
                         size="sm"
                         className="font-bold text-xs h-auto py-1 px-4"
                         onClick={() =>
@@ -196,14 +227,20 @@ const CeremonySection = ({
                       </Button>
                     </div>
                   </div>
+                  <WindowsCommandLengthNotice
+                    command={cmd.data}
+                    os={selectedOs}
+                  />
                   <div className="flex bg-gray-700 text-gray-50 text-sm p-4 py-2 pr-2 rounded-lg items-center gap-4 w-full overflow-hidden">
                     <Text className="flex-1 overflow-hidden text-ellipsis whitespace-nowrap max-w-full">
                       {cmd.isLoading ? <Spinner /> : cmd.data}
                     </Text>
                     <Button
+                      data-testid="reshare-dkg-ceremony-copy-cmd-btn"
                       size="sm"
                       className="h-8"
                       variant={copyState.value ? "success" : "secondary"}
+                      disabled={copyBlocked}
                       onClick={() => copy(cmd.data ?? "")}
                     >
                       <Text>{copyState.value ? "Copied" : "Copy"}</Text>
@@ -244,7 +281,12 @@ const CeremonySection = ({
         }
       />
       {isEnabled && (
-        <Button size="xl" disabled={!copyState.value} onClick={nextStep}>
+        <Button
+          data-testid="reshare-dkg-ceremony-initiated-btn"
+          size="xl"
+          disabled={!copyState.value}
+          onClick={nextStep}
+        >
           DKG Ceremony Initiated
         </Button>
       )}

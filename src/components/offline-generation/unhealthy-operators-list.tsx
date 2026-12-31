@@ -8,11 +8,38 @@ import {
 import type { BadgeVariants } from "@/components/ui/badge";
 import { Badge } from "@/components/ui/badge";
 import type { EnrichedOperatorDKGHealthResponse } from "@/hooks/operator/use-operator-dkg-health";
+import type { PopDkgOperatorIssue } from "@/lib/utils/keyshares";
 
 type Props = {
   operators: OperatorDetailsProps["operator"][];
   health: EnrichedOperatorDKGHealthResponse[];
   isMultiSigFlow?: boolean;
+  /** Issues found by the share-proof check, keyed by operator ID. When set, these decide the badges. */
+  popIssues?: Record<number, PopDkgOperatorIssue>;
+};
+
+const popBadgeInfo = (
+  issue: PopDkgOperatorIssue | undefined,
+): { variant: BadgeVariants["variant"]; text: string } => {
+  switch (issue) {
+    case undefined:
+      return { variant: "success", text: "DKG Enabled" };
+    case "no-address":
+      return { variant: "error", text: "No DKG Endpoint" };
+    case "id-mismatch":
+      return { variant: "error", text: "ID/IP Mismatch" };
+    case "unhealthy":
+      return { variant: "error", text: "DKG Disabled" };
+    case "outdated":
+    case "version-old":
+      return { variant: "warning", text: "DKG Outdated" };
+    case "version-missing":
+      return { variant: "warning", text: "DKG Version Unknown" };
+    case "version-other-release":
+      return { variant: "warning", text: "DKG Version Not Supported" };
+    case "version-mixed":
+      return { variant: "warning", text: "DKG Version Differs" };
+  }
 };
 
 const getBadgeInfo = (
@@ -63,7 +90,7 @@ const getBadgeInfo = (
 
 export const UnhealthyOperatorsList: FC<
   ComponentPropsWithRef<"div"> & Props
-> = ({ className, operators, health, isMultiSigFlow, ...props }) => {
+> = ({ className, operators, health, isMultiSigFlow, popIssues, ...props }) => {
   return (
     <div className={cn("flex flex-col gap-2", className)} {...props}>
       <Alert variant="error">
@@ -78,10 +105,12 @@ export const UnhealthyOperatorsList: FC<
             (h) => h.id === operator.id.toString(),
           );
 
-          const { variant: badgeVariant, text: badgeText } = getBadgeInfo(
-            healthData || ({} as EnrichedOperatorDKGHealthResponse),
-            isMultiSigFlow,
-          );
+          const { variant: badgeVariant, text: badgeText } = popIssues
+            ? popBadgeInfo(popIssues[operator.id])
+            : getBadgeInfo(
+                healthData || ({} as EnrichedOperatorDKGHealthResponse),
+                isMultiSigFlow,
+              );
 
           return (
             <div

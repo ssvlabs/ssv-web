@@ -15,6 +15,7 @@ import type {
   TaggedValidators,
   ValidatorShareWithStatus,
 } from "@/hooks/keyshares/use-keyshares-validators-state-validation";
+import { proofRowBadge, type ImportRow } from "@/lib/registration/selection";
 
 export type ValidatorsSelectionTableProps = {
   taggedValidators: TaggedValidators;
@@ -145,3 +146,46 @@ export const ValidatorsSelectionTable: FC<ValidatorsSelectionTableProps> = ({
     </div>
   );
 };
+
+export type ProofValidatorsSelectionTableProps = {
+  /** In nonce order; the rows marked selected are exactly what Next hands on. */
+  rows: readonly ImportRow[];
+};
+
+export const ProofValidatorsSelectionTable: FC<
+  ProofValidatorsSelectionTableProps
+> = ({ rows }) => (
+  <Table gridTemplateColumns="1fr auto auto" className="flex-1 max-h-[580px]">
+    <TableHeader className="sticky z-10 top-0 bg-gray-50">
+      <TableCell>Public key</TableCell>
+      <TableCell>Nonce</TableCell>
+      <TableCell>Status</TableCell>
+    </TableHeader>
+    {rows.map((row, i) => (
+      <TableRow
+        key={row.publicKey}
+        data-selected={row.selected ? "true" : "false"}
+        data-public-key={row.publicKey}
+        className={cn({
+          "bg-primary-50 font-bold border border-primary-500": row.selected,
+          "border-t-0": row.selected && i > 0 && rows[i - 1].selected,
+          "bg-gray-100": row.status === "registered",
+          "bg-red-400/10": row.status === "incorrect",
+        })}
+      >
+        <TableCell className="flex gap-1 items-center">
+          <Text variant="body-2-medium">{shortenAddress(row.publicKey)}</Text>
+          <CopyBtn className="z-0" text={row.publicKey} />
+        </TableCell>
+        <TableCell>
+          <Text variant="body-2-medium">{row.ownerNonce}</Text>
+        </TableCell>
+        <TableCell>
+          <Badge size="sm" variant={proofRowBadge(row).variant}>
+            {proofRowBadge(row).text}
+          </Badge>
+        </TableCell>
+      </TableRow>
+    ))}
+  </Table>
+);

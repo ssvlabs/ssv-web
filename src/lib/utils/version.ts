@@ -14,6 +14,30 @@ export const parseVersion = (
   return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
 };
 
+export const isVersionGTE = (
+  v: string | undefined,
+  target: string,
+): boolean => {
+  if (!v) return false;
+  const [a, b, c] = parseVersion(v);
+  const [x, y, z] = parseVersion(target);
+  if (a !== x) return a > x;
+  if (b !== y) return b > y;
+  return c >= z;
+};
+
+export const isVersionLTE = (
+  v: string | undefined,
+  target: string,
+): boolean => {
+  if (!v) return false;
+  const [a, b, c] = parseVersion(v);
+  const [x, y, z] = parseVersion(target);
+  if (a !== x) return a < x;
+  if (b !== y) return b < y;
+  return c <= z;
+};
+
 /** `false` for a missing version — an absent version is never "older than". */
 export const isVersionLT = (
   v: string | undefined | null,

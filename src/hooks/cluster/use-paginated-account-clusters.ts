@@ -40,8 +40,11 @@ export const getPaginatedAccountClustersQueryOptions = (
         page: page,
         perPage,
         ordering: orderBy,
+        chainId,
       });
-      response.clusters.forEach(seedClusterCache);
+      response.clusters.forEach((cluster) =>
+        seedClusterCache(cluster, chainId),
+      );
       return response;
     },
     enabled: boolify(account) && enabled(options?.enabled),

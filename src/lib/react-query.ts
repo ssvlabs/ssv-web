@@ -20,13 +20,14 @@ import { deserialize, serialize } from "wagmi";
 const storageKey = "ssv:query-client-offline-cache";
 const versionKey = "ssv:web-app-version";
 
+// Bump when entries written by an older build must not be read again. The
+// operators list was keyed without its network before this version.
+const cacheVersion = "operators-keyed-by-network-2026-12-30";
+
 const prevVersion = window.localStorage.getItem(versionKey);
-if (prevVersion !== "hoodi-contracts-redeployed-2026-12-10") {
+if (prevVersion !== cacheVersion) {
   window.localStorage.removeItem(storageKey);
-  window.localStorage.setItem(
-    versionKey,
-    "hoodi-contracts-redeployed-2026-12-10",
-  );
+  window.localStorage.setItem(versionKey, cacheVersion);
   console.log("cleared cache");
 }
 

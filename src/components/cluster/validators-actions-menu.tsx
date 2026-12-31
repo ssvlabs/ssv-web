@@ -18,6 +18,8 @@ import { useClusterPageParams } from "@/hooks/cluster/use-cluster-page-params";
 import { useCluster } from "@/hooks/cluster/use-cluster";
 import { useOperators } from "@/hooks/operator/use-operators";
 import { dgkURLSchema } from "@/lib/zod";
+import { useSSVNetworkDetails } from "@/hooks/use-ssv-network-details";
+import { offersResignAndReshare } from "@/lib/utils/dkg";
 
 type Props = {
   isLiquidated: boolean;
@@ -43,6 +45,11 @@ export const ValidatorsActionsMenu: FC<ButtonProps & Props> = ({
     operators.data?.every(
       (op) => dgkURLSchema.safeParse(op.dkg_address ?? "").success,
     ) ?? false;
+
+  const network = useSSVNetworkDetails();
+  const offersDkgActions =
+    allOperatorsHaveValidDkgAddress &&
+    offersResignAndReshare(network?.networkId);
 
   const location = useLocation();
   const navigate = useNavigate();
@@ -88,7 +95,7 @@ export const ValidatorsActionsMenu: FC<ButtonProps & Props> = ({
             </DropdownMenuItem>
           </div>
         </Tooltip>
-        {allOperatorsHaveValidDkgAddress ? (
+        {offersDkgActions ? (
           <>
             <div className="w-full h-[1px] bg-gray-300" />
             <div className="h-9 flex items-center text-gray-500 text-xs	font-semibold pl-[16px]">

@@ -1,4 +1,4 @@
-import { endpoint } from "@/api";
+import { endpoint, endpointFor } from "@/api";
 import { api } from "@/lib/api-client";
 import {
   validatorsSearchParamsSerializer,
@@ -30,6 +30,8 @@ export type GetPaginatedAccountClusters = {
   page?: number;
   perPage?: number;
   ordering?: `${OrderBy}:${Sort}`;
+  /** The network the list is for; the active one when left out. */
+  chainId?: number;
 };
 
 export const getPaginatedAccountClusters = ({
@@ -37,10 +39,12 @@ export const getPaginatedAccountClusters = ({
   page = 1,
   perPage = 10,
   ordering = "id:asc",
+  chainId,
 }: GetPaginatedAccountClusters) => {
   return api
     .get<GetPaginatedClustersResponse>(
-      endpoint(
+      endpointFor(
+        chainId,
         "clusters/owner",
         account,
         `?${new URLSearchParams({

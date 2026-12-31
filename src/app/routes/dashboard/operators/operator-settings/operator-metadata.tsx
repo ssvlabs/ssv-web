@@ -8,7 +8,7 @@ import {
   FormField,
   FormItem,
   FormLabel,
-  FormMessage
+  FormMessage,
 } from "@/components/ui/form";
 import { Input, inputVariants } from "@/components/ui/input";
 import { NavigateBackBtn } from "@/components/ui/navigate-back-btn";
@@ -23,7 +23,7 @@ import { useOperatorNodeClients } from "@/hooks/operator/use-all-operator-nodes"
 import {
   getMevRelaysOptions,
   SORTED_OPERATOR_METADATA_FIELDS,
-  type OperatorMetadataFields
+  type OperatorMetadataFields,
 } from "@/lib/utils/operator";
 import { cn } from "@/lib/utils/tw";
 import { dgkURLSchema, httpsURLSchema } from "@/lib/zod";
@@ -41,7 +41,7 @@ import { operatorLogoSchema } from "@/lib/zod/operator.ts";
 import ImgCropUpload from "@/components/ui/ImgCropUpload.tsx";
 
 const sanitizedString = z.string().regex(/^[a-zA-Z0-9_!$#’|\s]*$/, {
-  message: "Only letters, numbers, and special characters are allowed."
+  message: "Only letters, numbers, and special characters are allowed.",
 });
 
 export const metadataScheme = z.object({
@@ -60,13 +60,13 @@ export const metadataScheme = z.object({
   twitter_url: z.union([z.literal(""), httpsURLSchema]),
   website_url: z.union([z.literal(""), httpsURLSchema]),
   linkedin_url: z.union([z.literal(""), httpsURLSchema]),
-  dkg_address: z.union([z.literal(""), dgkURLSchema])
+  dkg_address: z.union([z.literal(""), dgkURLSchema]),
 }) satisfies z.ZodObject<Record<OperatorMetadataFields, z.ZodTypeAny>>;
 
 export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
-                                                                        className,
-                                                                        ...props
-                                                                      }) => {
+  className,
+  ...props
+}) => {
   const navigate = useNavigate();
   const sign = useSignOperatorMetadata();
 
@@ -81,7 +81,7 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
       operator?.mev_relays
         ?.split(",")
         .map((val) => val.trim())
-        .filter(Boolean) ?? []
+        .filter(Boolean) ?? [],
   };
 
   const form = useForm<
@@ -89,7 +89,7 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
   >({
     mode: "all",
     defaultValues: defaults,
-    resolver: zodResolver(metadataScheme)
+    resolver: zodResolver(metadataScheme),
   });
 
   const isChange = !isEqual(defaults, form.getValues());
@@ -110,15 +110,20 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
     sign
       .submit(operator!.id.toString(), {
         message,
-        metadata
+        metadata,
       })
       .then(() => {
         navigate("..");
       });
   };
   return (
-    <Container variant="vertical" className={cn(className, "py-6")} {...props}>
-      <NavigateBackBtn />
+    <Container
+      data-testid="dashboard-operator-metadata-page"
+      variant="vertical"
+      className={cn(className, "py-6")}
+      {...props}
+    >
+      <NavigateBackBtn data-testid="dashboard-operator-metadata-back-btn" />
       <Form {...form}>
         <Card as="form" className="w-full" onSubmit={form.handleSubmit(submit)}>
           <FormField
@@ -128,7 +133,11 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
               <FormItem>
                 <FormLabel>Operator name</FormLabel>
                 <FormControl>
-                  <Input placeholder="" {...field} />
+                  <Input
+                    data-testid="dashboard-operator-metadata-name-input"
+                    placeholder=""
+                    {...field}
+                  />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -167,7 +176,11 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
               <FormItem>
                 <FormLabel>Description</FormLabel>
                 <FormControl>
-                  <Textarea placeholder="Description" {...field} />
+                  <Textarea
+                    data-testid="dashboard-operator-metadata-description-input"
+                    placeholder="Description"
+                    {...field}
+                  />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -180,7 +193,11 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
               <FormItem>
                 <FormLabel>Cloud Provider</FormLabel>
                 <FormControl>
-                  <Input placeholder="AWS, Azure, Google Cloud..." {...field} />
+                  <Input
+                    data-testid="dashboard-operator-metadata-setup-provider-input"
+                    placeholder="AWS, Azure, Google Cloud..."
+                    {...field}
+                  />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -217,7 +234,7 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
                     placeholder="Select your server geolocation"
                     options={(operatorLocations.data || []).map((country) => ({
                       value: country.name,
-                      label: `${country.name} (${country["alpha-3"]})`
+                      label: `${country.name} (${country["alpha-3"]})`,
                     }))}
                   />
                 </FormControl>
@@ -240,8 +257,8 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
                     options={(operatorNodeClients.data?.ssv_client || []).map(
                       (node) => ({
                         value: node,
-                        label: node
-                      })
+                        label: node,
+                      }),
                     )}
                     className={inputVariants({ className: "text-base" })}
                   />
@@ -262,12 +279,12 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
                     value={field.value}
                     onChange={(value) => field.onChange(value)}
                     placeholder="Geth, Nethermind, Besu..."
-                    options={(operatorNodeClients.data?.eth1_node_client || []).map(
-                      (node) => ({
-                        value: node,
-                        label: node
-                      })
-                    )}
+                    options={(
+                      operatorNodeClients.data?.eth1_node_client || []
+                    ).map((node) => ({
+                      value: node,
+                      label: node,
+                    }))}
                     className={inputVariants({ className: "text-base" })}
                   />
                 </FormControl>
@@ -286,12 +303,12 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
                     value={field.value}
                     onChange={(value) => field.onChange(value)}
                     placeholder="Prism, Lighthouse, Teku..."
-                    options={(operatorNodeClients.data?.eth2_node_client || []).map(
-                      (node) => ({
-                        value: node,
-                        label: node
-                      })
-                    )}
+                    options={(
+                      operatorNodeClients.data?.eth2_node_client || []
+                    ).map((node) => ({
+                      value: node,
+                      label: node,
+                    }))}
                     className={inputVariants({ className: "text-base" })}
                   />
                 </FormControl>
@@ -306,7 +323,11 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
               <FormItem>
                 <FormLabel>Website Link</FormLabel>
                 <FormControl>
-                  <Input placeholder="Enter your Website Link" {...field} />
+                  <Input
+                    data-testid="dashboard-operator-metadata-website-input"
+                    placeholder="Enter your Website Link"
+                    {...field}
+                  />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -320,7 +341,11 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
                 <FormItem>
                   <FormLabel>Twitter</FormLabel>
                   <FormControl>
-                    <Input placeholder="Enter your Twitter Link" {...field} />
+                    <Input
+                      data-testid="dashboard-operator-metadata-twitter-input"
+                      placeholder="Enter your Twitter Link"
+                      {...field}
+                    />
                   </FormControl>
                   <FormMessage />
                 </FormItem>
@@ -335,7 +360,11 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
               <FormItem>
                 <FormLabel>Linkedin</FormLabel>
                 <FormControl>
-                  <Input placeholder="Enter your Linkedin Link" {...field} />
+                  <Input
+                    data-testid="dashboard-operator-metadata-linkedin-input"
+                    placeholder="Enter your Linkedin Link"
+                    {...field}
+                  />
                 </FormControl>
                 <FormMessage />
               </FormItem>
@@ -355,13 +384,18 @@ export const OperatorMetadata: FC<ComponentPropsWithoutRef<"div">> = ({
                   </FormLabel>
                 </Tooltip>
                 <FormControl>
-                  <Input placeholder="Enter your Website Link" {...field} />
+                  <Input
+                    data-testid="dashboard-operator-metadata-dkg-address-input"
+                    placeholder="Enter your Website Link"
+                    {...field}
+                  />
                 </FormControl>
                 <FormMessage />
               </FormItem>
             )}
           />
           <Button
+            data-testid="dashboard-operator-metadata-submit-btn"
             size="xl"
             isLoading={sign.isPending}
             type="submit"

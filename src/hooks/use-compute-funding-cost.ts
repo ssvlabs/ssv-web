@@ -45,14 +45,12 @@ export type UseFundingCostArgs = {
   fundingDays: number;
   /** Effective balance in ETH (human-readable). Examples: 32n (1 validator), 64n (2 validators) */
   effectiveBalance: bigint;
-  ignoreRemovedOperators?: boolean;
 };
 
 export const useFundingCostETH = ({
   operators,
   fundingDays,
   effectiveBalance,
-  ignoreRemovedOperators = false,
 }: UseFundingCostArgs) => {
   const {
     isSuccess,
@@ -74,11 +72,10 @@ export const useFundingCostETH = ({
       })),
       fundingDays,
       effectiveBalance,
-      ignoreRemovedOperators,
     ]),
     queryFn: async () =>
       computeFundingCost({
-        operatorsFee: sumOperatorsFee(operators, "eth", ignoreRemovedOperators),
+        operatorsFee: sumOperatorsFee(operators, "eth"),
         fundingDays,
         networkFee: ssvNetworkFee.data!,
         liquidationCollateralPeriod: liquidationThresholdPeriod.data!,

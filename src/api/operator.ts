@@ -1,4 +1,4 @@
-import { endpoint } from "@/api";
+import { endpoint, endpointFor } from "@/api";
 import { api } from "@/lib/api-client";
 import { mapBeaconChainStatus } from "@/lib/utils/validator-status-mapping";
 import type {
@@ -50,8 +50,15 @@ export const searchOperators = (params: SearchOperatorsParams) => {
   );
 };
 
-export const getOperators = (params: Partial<OperatorsSearchSchema>) => {
-  const url = endpoint("operators", operatorSearchParamsSerializer(params));
+export const getOperators = (
+  params: Partial<OperatorsSearchSchema>,
+  chainId?: number,
+) => {
+  const url = endpointFor(
+    chainId,
+    "operators",
+    operatorSearchParamsSerializer(params),
+  );
   return api.get<OperatorsSearchResponse>(url);
 };
 

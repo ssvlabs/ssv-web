@@ -8,20 +8,32 @@ export const retryPromiseUntilSuccess = async (
   { delay = ms(1, "seconds"), timeout = ms(1, "minutes") } = {},
 ): Promise<void> => {
   return new Promise((resolve) => {
-    setTimeout(resolve, timeout);
+    let finished = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeoutTimer);
+      clearTimeout(retryTimer);
+      resolve();
+    };
+
+    const timeoutTimer = setTimeout(finish, timeout);
     const retry = async () => {
       try {
         if (await promise()) {
-          resolve();
-        } else {
-          wait(delay).then(retry);
+          finish();
+          return;
         }
       } catch (error) {
+        if (finished) return;
         console.error("Error in promise:", error);
-        wait(delay).then(retry);
       }
+
+      if (!finished) retryTimer = setTimeout(retry, delay);
     };
 
-    retry();
+    void retry();
   });
 };

@@ -62,6 +62,12 @@ import {
   manualWithdrawalScope,
 } from "./manual-withdrawal";
 import {
+  checkCeremonyOperators,
+  leavingOperators,
+  type CeremonyOperatorIssue,
+  type OperatorsCheck,
+} from "./ceremony-operators";
+import {
   ManualWithdrawalForm,
   ManualWithdrawalValues,
 } from "./manual-withdrawal-form";
@@ -90,10 +96,8 @@ import {
 } from "@/lib/utils/dkg.ts";
 import {
   ACCOUNT_BEHIND_TEXT,
-  checkPopDkgOperators,
   DKG_POP_VERSIONS,
   type FurtherCheckResult,
-  type PopDkgOperatorIssue,
 } from "@/lib/utils/keyshares.ts";
 import { shortenAddress } from "@/lib/utils/strings.ts";
 import type { Operator } from "@/types/api.ts";
@@ -105,7 +109,8 @@ import type { Operator } from "@/types/api.ts";
  * the owner, the full nonce, the withdrawal credentials, both operator sets
  * and every proof, and the ceremony command is built from exactly that
  * signed request. Every operator of the old and the new cluster must run the
- * proof release. Any change after signing asks for a new signature, and a
+ * proof release, except that a reshare can do without a few of the operators
+ * that leave the cluster (see ceremony-operators.ts). Any change after signing asks for a new signature, and a
  * copy or Next acts only on what is still current when it takes effect: the
  * same signed request and inputs, a fresh account read with the same
  * nonce, a fresh operators' health reply and the command still shown. For a
@@ -115,44 +120,9 @@ import type { Operator } from "@/types/api.ts";
 
 type Registration = ReturnType<typeof useRegistrationContext>;
 
-type OperatorsCheck =
-  | { ok: true; version: string }
-  | {
-      ok: false;
-      reason: "health-unavailable" | "health-malformed" | "health-partial";
-    }
-  | {
-      ok: false;
-      reason: "operator-issue";
-      issues: Record<number, PopDkgOperatorIssue | "eth-client">;
-    };
-
-/**
- * Whether every operator of both sets can join the ceremony: the proof
- * release on each, and each with its Ethereum client connected (the
- * operators check the owner's signature on chain for a contract wallet).
- */
-const checkCeremonyOperators = (
-  operators: Operator[],
-  reply: unknown,
-): OperatorsCheck => {
-  const check = checkPopDkgOperators(operators, reply);
-  const issues: Record<number, PopDkgOperatorIssue | "eth-client"> =
-    !check.ok && check.reason === "operator-issue" ? { ...check.issues } : {};
-  if (!check.ok && check.reason !== "operator-issue") return check;
-  for (const row of reply as { id: string; isEthClientConnected?: unknown }[]) {
-    if (row.isEthClientConnected !== true && !issues[Number(row.id)]) {
-      issues[Number(row.id)] = "eth-client";
-    }
-  }
-  return Object.keys(issues).length || !check.ok
-    ? { ok: false, reason: "operator-issue", issues }
-    : { ok: true, version: check.version };
-};
-
 const POP_VERSIONS_TEXT = DKG_POP_VERSIONS.join(" or ");
 
-const ISSUE_TEXT: Record<PopDkgOperatorIssue | "eth-client", string> = {
+const ISSUE_TEXT: Record<CeremonyOperatorIssue, string> = {
   "no-address": "has no DKG endpoint",
   "id-mismatch": "answers with another operator ID",
   unhealthy: "is not reachable",
@@ -209,6 +179,11 @@ const NOTICE = {
       : "We could not check the operators' DKG nodes, so you cannot continue yet. Try again in a moment.",
   operators: (issues: Record<number, string>, at?: "copy" | "next") =>
     `The proof DKG method is unavailable: ${issueList(issues)}. Every operator of the old and the new cluster must run the same ssv-dkg release (${POP_VERSIONS_TEXT})${at === "copy" ? ", so nothing was copied" : at === "next" ? ", so you cannot continue yet" : ""}.`,
+  without: (issues: Record<number, string>) => {
+    const many = Object.keys(issues).length > 1;
+    const list = issueList(issues);
+    return `${list.charAt(0).toUpperCase()}${list.slice(1)}. The reshare can run without ${many ? "them, because they leave" : "it, because it leaves"} the cluster. Every other operator must take part: if one more of the current operators cannot, the ceremony fails.`;
+  },
   changedDuring: (at: "copy" | "next") =>
     at === "copy"
       ? "The command changed while it was being copied, so nothing was copied. Copy the command shown now."
@@ -308,6 +283,10 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
   const isReshare = newOperators.length > 0;
   const allOperators = useMemo(
     () => ceremonyOperatorUnion(oldOperators, newOperators),
+    [oldOperators, newOperators],
+  );
+  const leaving = useMemo(
+    () => leavingOperators(oldOperators, newOperators),
     [oldOperators, newOperators],
   );
   const os = bulk.dkgReshareState.selectedOs as "windows" | "mac" | "linux";
@@ -595,7 +574,12 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       : checkCeremonyOperators(
           allOperators,
           health.isSuccess ? health.reply : undefined,
+          leaving,
         );
+  const withoutNotice =
+    gate?.ok && Object.keys(gate.without).length > 0 ? (
+      <NoticeBox notice={{ text: NOTICE.without(gate.without) }} />
+    ) : null;
 
   // ----- the command for the signed request
   let command: string | null = null;
@@ -968,7 +952,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
       // its reply is as new as it can be when the click takes effect
       const fresh = await health.readFresh(allOperators);
       const operators: OperatorsCheck = fresh.ok
-        ? checkCeremonyOperators(allOperators, fresh.reply)
+        ? checkCeremonyOperators(allOperators, fresh.reply, leaving)
         : { ok: false, reason: "health-unavailable" };
       const checked: FurtherCheckResult = {
         // the operators must still be on the release the shown command runs
@@ -992,7 +976,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
         operators,
       };
     },
-    [health, allOperators, manual, confirmInputs, send, setCopied],
+    [health, allOperators, leaving, manual, confirmInputs, send, setCopied],
   );
 
   const holdNotice = useCallback(
@@ -1352,6 +1336,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
                 />
               )}
               <NoticeBox notice={shownNotice} />
+              {withoutNotice}
               {!manual && withdrawal && gate?.ok && context?.mode === "pop" && (
                 <div className="flex flex-col gap-1">
                   <Text variant="body-3-medium">
@@ -1407,6 +1392,7 @@ const ProofReshare = ({ registration }: { registration: Registration }) => {
                         file you signed for.
                       </Text>
                       <NoticeBox notice={shownNotice} />
+                      {withoutNotice}
                       {!gate?.ok && signArea}
                       {commandError && (
                         <NoticeBox notice={{ text: commandError }} />

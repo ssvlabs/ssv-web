@@ -502,6 +502,64 @@ describe("resign and reshare with credentials from the API", () => {
       expect(text).toContain(` --signatures ${signature.slice(2)} `);
     });
 
+    it("signs a reshare without one of the operators that leave, and says so", async () => {
+      reshare();
+      api.health = healthOf([...operators, ...others], {
+        id: "42",
+        isHealthy: false,
+      });
+      api.credentials.mockResolvedValue(credential("0x01"));
+      api.account.mockResolvedValue({
+        ok: true,
+        contextKey: "context",
+        nonce: 12,
+      });
+      page.open();
+      await ready();
+      expect(shown()).toMatch(
+        /Operator 42 is not reachable\. The reshare can run without it, because it leaves the cluster\./,
+      );
+      expect(shown()).not.toMatch(/The proof DKG method is unavailable/);
+      const text = await signed();
+      expect(text).toContain(
+        " --operatorIDs 11,25,37,42 --newOperatorIDs 51,52,53,54 ",
+      );
+      expect(text).toContain('"ip":"https://operator-42:3030"');
+    });
+
+    it.each<[string, { id: number }[], Partial<Row> & { id: string }]>([
+      ["an operator that joins", others, { id: "52", isHealthy: false }],
+      [
+        "an operator that leaves and answers with another ID",
+        operators,
+        { id: "42", isMismatchId: true },
+      ],
+    ])(
+      "offers no Sign for a reshare when %s cannot take part",
+      async (_, __, change) => {
+        reshare();
+        api.health = healthOf([...operators, ...others], change);
+        page.open();
+        await quiet();
+        expect(shown()).toMatch(/The proof DKG method is unavailable/);
+        expect(shown()).not.toMatch(/can run without/);
+        expect(button(/^Sign$/)).toBeNull();
+      },
+    );
+
+    it("offers no Sign for a reshare when two of four leaving operators cannot take part", async () => {
+      reshare();
+      api.health = healthOf([...operators, ...others]).map((row) =>
+        row.id === "37" || row.id === "42" ? { ...row, isHealthy: false } : row,
+      );
+      page.open();
+      await quiet();
+      expect(shown()).toMatch(
+        /The proof DKG method is unavailable: operator 37 is not reachable; operator 42 is not reachable/,
+      );
+      expect(button(/^Sign$/)).toBeNull();
+    });
+
     it.each<[string, () => void]>([
       [
         "the account read fails",

